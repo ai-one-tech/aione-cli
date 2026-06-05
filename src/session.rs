@@ -164,7 +164,8 @@ impl SessionManager {
         }
         self.send(id, &format!("export {}={}", key, shell_escape(&value)))
             .await?;
-        Ok(session.meta.read().await.clone())
+        let meta = session.meta.read().await.clone();
+        Ok(meta)
     }
 
     pub async fn destroy(&self, id: &str) -> anyhow::Result<()> {

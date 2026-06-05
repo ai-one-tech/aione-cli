@@ -1,4 +1,5 @@
 mod api;
+mod action;
 mod command;
 mod config;
 mod db;

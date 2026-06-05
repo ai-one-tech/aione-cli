@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,10 +12,14 @@ use axum::{Json, Router};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
+use uuid::Uuid;
 
+use crate::action::{ActionRunManager, ActionRunRequest};
 use crate::command::{run_defined_command, RunRequest};
-use crate::config::{self, AppConfig, CommandDefinition, Paths};
+use crate::config::{self, ActionType, AppConfig, CommandDefinition, ParserDefinition, Paths};
 use crate::db::Database;
 use crate::session::{CreateSessionRequest, SendCommandRequest, SessionManager, SetEnvRequest};
 
@@ -25,9 +30,10 @@ pub struct AppState {
 
 pub struct AppStateInner {
     pub paths: Paths,
-    pub config: AppConfig,
+    pub config: RwLock<AppConfig>,
     pub db: Database,
     pub sessions: SessionManager,
+    pub action_runs: ActionRunManager,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +57,26 @@ pub struct GroupsResponse {
     groups: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ActionDefinitionRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_action_type", rename = "type", alias = "action_type")]
+    pub action_type: ActionType,
+    pub command: String,
+}
+
+fn default_action_type() -> ActionType {
+    ActionType::Shell
+}
+
 impl AppState {
     pub async fn new(
         config_path: Option<PathBuf>,
@@ -62,12 +88,14 @@ impl AppState {
         }
         let db = Database::open(&paths.database)?;
         let sessions = SessionManager::new(db.clone());
+        let action_runs = ActionRunManager::new(db.clone());
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 paths,
-                config,
+                config: RwLock::new(config),
                 db,
                 sessions,
+                action_runs,
             }),
         })
     }
@@ -81,12 +109,25 @@ pub fn router(state: AppState) -> Router {
         .route("/api/commands/groups", get(command_groups))
         .route("/api/commands/:id", get(get_command))
         .route("/api/commands/:id/run", post(run_command))
+        .route("/api/actions", get(list_actions).post(create_action))
+        .route("/api/actions/groups", get(action_groups))
+        .route(
+            "/api/actions/:id",
+            get(get_action).put(update_action).delete(delete_action),
+        )
+        .route("/api/actions/:id/run", post(run_action))
+        .route("/api/action-runs", get(list_action_runs))
+        .route("/api/action-runs/:id", get(get_action_run))
+        .route("/api/action-runs/:id/stop", post(stop_action_run))
+        .route("/api/action-runs/:id/restart", post(restart_action_run))
+        .route("/api/action-runs/:id/events", get(action_run_events))
         .route("/api/runs", get(list_runs))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id/send", post(send_session_command))
         .route("/api/sessions/:id/env", post(set_session_env))
         .route("/api/sessions/:id/events", get(session_events))
         .route("/api/sessions/:id", delete(delete_session))
+        .nest_service("/assets", ServeDir::new("web/dist/assets"))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -96,11 +137,12 @@ async fn index() -> Html<&'static str> {
 }
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let config = state.inner.config.read().await;
     Json(json!({
         "ok": true,
         "config": state.inner.paths.config,
         "database": state.inner.paths.database,
-        "commands": state.inner.config.commands.len()
+        "commands": config.commands.len()
     }))
 }
 
@@ -108,9 +150,8 @@ async fn list_commands(
     State(state): State<AppState>,
     Query(query): Query<ListCommandsQuery>,
 ) -> Json<Vec<CommandDefinition>> {
-    let commands = state
-        .inner
-        .config
+    let config = state.inner.config.read().await;
+    let commands = config
         .commands
         .iter()
         .filter(|cmd| {
@@ -125,12 +166,11 @@ async fn list_commands(
 }
 
 async fn command_groups(State(state): State<AppState>) -> Json<GroupsResponse> {
-    let mut groups = state
-        .inner
-        .config
+    let config = state.inner.config.read().await;
+    let mut groups = config
         .commands
         .iter()
-        .map(|cmd| cmd.group.clone())
+        .map(action_group_name)
         .collect::<Vec<_>>();
     groups.sort();
     groups.dedup();
@@ -141,9 +181,8 @@ async fn get_command(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<CommandDefinition>, ApiError> {
-    state
-        .inner
-        .config
+    let config = state.inner.config.read().await;
+    config
         .commands
         .iter()
         .find(|cmd| cmd.id == id)
@@ -157,9 +196,171 @@ async fn run_command(
     Path(id): Path<String>,
     Json(req): Json<RunRequest>,
 ) -> Result<Json<crate::command::RunResponse>, ApiError> {
-    let run = run_defined_command(&state.inner.config, &id, req).await?;
+    let config = state.inner.config.read().await.clone();
+    let run = run_defined_command(&config, &id, req).await?;
     state.inner.db.insert_run(&run)?;
     Ok(Json(run))
+}
+
+async fn list_actions(
+    State(state): State<AppState>,
+    Query(query): Query<ListCommandsQuery>,
+) -> Json<Vec<CommandDefinition>> {
+    list_commands(State(state), Query(query)).await
+}
+
+async fn action_groups(State(state): State<AppState>) -> Json<GroupsResponse> {
+    command_groups(State(state)).await
+}
+
+async fn get_action(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CommandDefinition>, ApiError> {
+    get_command(State(state), Path(id)).await
+}
+
+async fn create_action(
+    State(state): State<AppState>,
+    Json(req): Json<ActionDefinitionRequest>,
+) -> Result<Json<CommandDefinition>, ApiError> {
+    let mut config = state.inner.config.write().await;
+    let action = action_from_request(req, &config, None)?;
+    config.commands.push(action.clone());
+    config::save_config(&state.inner.paths.config, &config)?;
+    Ok(Json(action))
+}
+
+async fn update_action(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ActionDefinitionRequest>,
+) -> Result<Json<CommandDefinition>, ApiError> {
+    let mut config = state.inner.config.write().await;
+    let index = config
+        .commands
+        .iter()
+        .position(|cmd| cmd.id == id)
+        .ok_or_else(|| ApiError::not_found("action not found"))?;
+    let existing = config
+        .commands
+        .get(index)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("action not found"))?;
+    let action = action_from_request(req, &config, Some(&existing))?;
+    config.commands[index] = action.clone();
+    config::save_config(&state.inner.paths.config, &config)?;
+    Ok(Json(action))
+}
+
+async fn delete_action(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.inner.action_runs.stop_action(&id).await?;
+    let mut config = state.inner.config.write().await;
+    let len_before = config.commands.len();
+    config.commands.retain(|cmd| cmd.id != id);
+    if config.commands.len() == len_before {
+        return Err(ApiError::not_found("action not found"));
+    }
+    config::save_config(&state.inner.paths.config, &config)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn run_action(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ActionRunRequest>,
+) -> Result<Json<crate::action::ActionRunSnapshot>, ApiError> {
+    let action = {
+        let config = state.inner.config.read().await;
+        config
+            .commands
+            .iter()
+            .find(|cmd| cmd.id == id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("action not found"))?
+    };
+    Ok(Json(state.inner.action_runs.run(action, req).await?))
+}
+
+async fn list_action_runs(
+    State(state): State<AppState>,
+) -> Json<Vec<crate::action::ActionRunSnapshot>> {
+    Json(state.inner.action_runs.list().await)
+}
+
+async fn get_action_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::action::ActionRunSnapshot>, ApiError> {
+    Ok(Json(state.inner.action_runs.get(&id).await?))
+}
+
+async fn stop_action_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::action::ActionRunSnapshot>, ApiError> {
+    Ok(Json(state.inner.action_runs.stop(&id).await?))
+}
+
+async fn restart_action_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::action::ActionRunSnapshot>, ApiError> {
+    let old = state.inner.action_runs.get(&id).await?;
+    let action_id = old.meta.action_id.clone();
+    let _ = state.inner.action_runs.stop(&id).await?;
+    for _ in 0..20 {
+        let current = state.inner.action_runs.get(&id).await?;
+        if current.meta.status != crate::action::ActionRunStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let action = {
+        let config = state.inner.config.read().await;
+        config
+            .commands
+            .iter()
+            .find(|cmd| cmd.id == action_id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("action not found"))?
+    };
+    Ok(Json(
+        state
+            .inner
+            .action_runs
+            .run(action, ActionRunRequest::default())
+            .await?,
+    ))
+}
+
+async fn action_run_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, ApiError> {
+    let mut rx = state.inner.action_runs.subscribe(&id).await?;
+    let stream = async_stream::stream! {
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let sse_event = Event::default()
+                        .json_data(event)
+                        .unwrap_or_else(|_| Event::default().data("{}"));
+                    yield Ok::<_, axum::Error>(sse_event);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    ))
 }
 
 async fn list_runs(
@@ -253,6 +454,98 @@ impl ApiError {
     fn not_found(message: &str) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
+            message: message.to_string(),
+        }
+    }
+}
+
+fn action_from_request(
+    req: ActionDefinitionRequest,
+    config: &AppConfig,
+    existing: Option<&CommandDefinition>,
+) -> Result<CommandDefinition, ApiError> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("action name is required"));
+    }
+    if req.command.trim().is_empty() {
+        return Err(ApiError::bad_request("shell command is required"));
+    }
+    let id = existing
+        .map(|action| action.id.clone())
+        .or(req.id)
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| generated_action_id(&req.name));
+    if existing.is_none() && config.commands.iter().any(|cmd| cmd.id == id) {
+        return Err(ApiError::bad_request("action id already exists"));
+    }
+    if let Some(existing) = existing {
+        if config
+            .commands
+            .iter()
+            .any(|cmd| cmd.id == id && cmd.id != existing.id)
+        {
+            return Err(ApiError::bad_request("action id already exists"));
+        }
+    }
+    let existing = existing.cloned();
+    Ok(CommandDefinition {
+        id,
+        name: req.name.trim().to_string(),
+        group: action_group_value(&req.group),
+        action_type: req.action_type,
+        description: existing
+            .as_ref()
+            .map(|action| action.description.clone())
+            .unwrap_or_default(),
+        cwd: req.cwd,
+        env: req.env,
+        command: req.command,
+        params: existing
+            .as_ref()
+            .map(|action| action.params.clone())
+            .unwrap_or_default(),
+        parser: existing
+            .map(|action| action.parser)
+            .unwrap_or(ParserDefinition::Raw),
+    })
+}
+
+fn generated_action_id(name: &str) -> String {
+    let mut slug = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    let slug = slug.trim_matches('-');
+    let base = if slug.is_empty() { "action" } else { slug };
+    format!("{base}-{}", Uuid::new_v4().simple().to_string()[..8].to_string())
+}
+
+fn action_group_value(group: &str) -> String {
+    let group = group.trim();
+    if group.is_empty() {
+        "default".to_string()
+    } else {
+        group.to_string()
+    }
+}
+
+fn action_group_name(command: &CommandDefinition) -> String {
+    action_group_value(&command.group)
+}
+
+impl ApiError {
+    fn bad_request(message: &str) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
             message: message.to_string(),
         }
     }

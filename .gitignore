@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+
+# Web dependencies and build output
+/web/node_modules/
+/web/dist/
+
+# TypeScript incremental build cache
+*.tsbuildinfo
+
+# Local runtime data and configuration
+/.aione-cli/
+
+# Logs and temporary files
+*.log
+.DS_Store
+Thumbs.db
+
+# Local environment files
+.env
+.env.*
+!.env.example

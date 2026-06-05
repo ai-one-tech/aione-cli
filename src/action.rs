@@ -1,0 +1,457 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Context};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
+use uuid::Uuid;
+
+use crate::command::{render_command, RunResponse};
+use crate::config::CommandDefinition;
+use crate::db::Database;
+use crate::parser;
+
+#[derive(Clone)]
+pub struct ActionRunManager {
+    runs: Arc<RwLock<HashMap<String, Arc<ManagedActionRun>>>>,
+    active_by_action: Arc<RwLock<HashMap<String, String>>>,
+    db: Database,
+}
+
+struct ManagedActionRun {
+    meta: RwLock<ActionRunMeta>,
+    logs: Mutex<Vec<ActionRunEvent>>,
+    stdout: Mutex<String>,
+    stderr: Mutex<String>,
+    stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    sender: broadcast::Sender<ActionRunEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionRunStatus {
+    Running,
+    Exited,
+    Failed,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionRunMeta {
+    pub id: String,
+    pub action_id: String,
+    pub action_name: String,
+    pub group: String,
+    pub rendered_command: String,
+    pub cwd: Option<PathBuf>,
+    pub status: ActionRunStatus,
+    pub exit_code: Option<i32>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionRunSnapshot {
+    #[serde(flatten)]
+    pub meta: ActionRunMeta,
+    pub logs: Vec<ActionRunEvent>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionRunEvent {
+    pub run_id: String,
+    pub action_id: String,
+    pub kind: String,
+    pub stream: String,
+    pub data: String,
+    pub status: Option<ActionRunStatus>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ActionRunRequest {
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl Default for ActionRunRequest {
+    fn default() -> Self {
+        Self {
+            params: BTreeMap::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+        }
+    }
+}
+
+impl ActionRunManager {
+    pub fn new(db: Database) -> Self {
+        Self {
+            runs: Arc::new(RwLock::new(HashMap::new())),
+            active_by_action: Arc::new(RwLock::new(HashMap::new())),
+            db,
+        }
+    }
+
+    pub async fn run(
+        &self,
+        action: CommandDefinition,
+        request: ActionRunRequest,
+    ) -> anyhow::Result<ActionRunSnapshot> {
+        if let Some(run_id) = self.active_by_action.read().await.get(&action.id).cloned() {
+            if let Some(existing) = self.runs.read().await.get(&run_id).cloned() {
+                if existing.meta.read().await.status == ActionRunStatus::Running {
+                    return Ok(snapshot(&existing).await);
+                }
+            }
+        }
+
+        let rendered_command = render_command(&action, &request.params)?;
+        let cwd = request.cwd.or_else(|| action.cwd.clone());
+        let mut env = action.env.clone();
+        env.extend(request.env);
+
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(&rendered_command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(cwd) = &cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.envs(&env);
+
+        let mut child = cmd.spawn().context("starting action")?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("action stdout unavailable"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("action stderr unavailable"))?;
+
+        let run_id = Uuid::new_v4().to_string();
+        let (sender, _) = broadcast::channel(1024);
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let run = Arc::new(ManagedActionRun {
+            meta: RwLock::new(ActionRunMeta {
+                id: run_id.clone(),
+                action_id: action.id.clone(),
+                action_name: action.name.clone(),
+                group: action.group.clone(),
+                rendered_command,
+                cwd,
+                status: ActionRunStatus::Running,
+                exit_code: None,
+                started_at: Utc::now(),
+                finished_at: None,
+            }),
+            logs: Mutex::new(Vec::new()),
+            stdout: Mutex::new(String::new()),
+            stderr: Mutex::new(String::new()),
+            stop_tx: Mutex::new(Some(stop_tx)),
+            sender,
+        });
+
+        self.runs
+            .write()
+            .await
+            .insert(run_id.clone(), Arc::clone(&run));
+        self.active_by_action
+            .write()
+            .await
+            .insert(action.id.clone(), run_id.clone());
+
+        let stdout_task = spawn_reader(Arc::clone(&run), "stdout", stdout);
+        let stderr_task = spawn_reader(Arc::clone(&run), "stderr", stderr);
+        spawn_waiter(
+            Arc::clone(&run),
+            child,
+            stop_rx,
+            stdout_task,
+            stderr_task,
+            self.db.clone(),
+            Arc::clone(&self.active_by_action),
+        );
+
+        Ok(snapshot(&run).await)
+    }
+
+    pub async fn list(&self) -> Vec<ActionRunSnapshot> {
+        let runs = self.runs.read().await;
+        let mut snapshots = Vec::new();
+        for run in runs.values() {
+            snapshots.push(snapshot(run).await);
+        }
+        snapshots.sort_by(|a, b| b.meta.started_at.cmp(&a.meta.started_at));
+        snapshots
+    }
+
+    pub async fn get(&self, run_id: &str) -> anyhow::Result<ActionRunSnapshot> {
+        let run = self
+            .runs
+            .read()
+            .await
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown action run `{run_id}`"))?;
+        Ok(snapshot(&run).await)
+    }
+
+    pub async fn stop(&self, run_id: &str) -> anyhow::Result<ActionRunSnapshot> {
+        let run = self
+            .runs
+            .read()
+            .await
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown action run `{run_id}`"))?;
+        if run.meta.read().await.status == ActionRunStatus::Running {
+            if let Some(tx) = run.stop_tx.lock().await.take() {
+                let _ = tx.send(());
+            }
+        }
+        Ok(snapshot(&run).await)
+    }
+
+    pub async fn stop_action(&self, action_id: &str) -> anyhow::Result<()> {
+        if let Some(run_id) = self.active_by_action.read().await.get(action_id).cloned() {
+            let _ = self.stop(&run_id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn subscribe(
+        &self,
+        run_id: &str,
+    ) -> anyhow::Result<broadcast::Receiver<ActionRunEvent>> {
+        let run = self
+            .runs
+            .read()
+            .await
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown action run `{run_id}`"))?;
+        Ok(run.sender.subscribe())
+    }
+}
+
+fn spawn_reader<R>(
+    run: Arc<ManagedActionRun>,
+    stream: &'static str,
+    reader: R,
+) -> tokio::task::JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    if stream == "stdout" {
+                        let mut stdout = run.stdout.lock().await;
+                        stdout.push_str(&line);
+                        stdout.push('\n');
+                    } else {
+                        let mut stderr = run.stderr.lock().await;
+                        stderr.push_str(&line);
+                        stderr.push('\n');
+                    }
+                    push_event(&run, stream, line, None).await;
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    push_event(&run, "error", err.to_string(), None).await;
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn spawn_waiter(
+    run: Arc<ManagedActionRun>,
+    mut child: tokio::process::Child,
+    stop_rx: oneshot::Receiver<()>,
+    stdout_task: tokio::task::JoinHandle<()>,
+    stderr_task: tokio::task::JoinHandle<()>,
+    db: Database,
+    active_by_action: Arc<RwLock<HashMap<String, String>>>,
+) {
+    tokio::spawn(async move {
+        let stopped = tokio::select! {
+            status = child.wait() => {
+                let code = status.ok().and_then(|status| status.code()).unwrap_or(-1);
+                finish_run(&run, code, false).await;
+                false
+            }
+            _ = stop_rx => {
+                let _ = child.kill().await;
+                let code = child.wait().await.ok().and_then(|status| status.code()).unwrap_or(-1);
+                finish_run(&run, code, true).await;
+                true
+            }
+        };
+
+        let _ = stdout_task.await;
+        let _ = stderr_task.await;
+        persist_run(&run, db).await;
+
+        let meta = run.meta.read().await.clone();
+        let mut active = active_by_action.write().await;
+        if active.get(&meta.action_id) == Some(&meta.id) {
+            active.remove(&meta.action_id);
+        }
+
+        if stopped {
+            push_event(&run, "status", "stopped".to_string(), Some(ActionRunStatus::Stopped)).await;
+        }
+    });
+}
+
+async fn finish_run(run: &Arc<ManagedActionRun>, exit_code: i32, stopped: bool) {
+    let status = if stopped {
+        ActionRunStatus::Stopped
+    } else if exit_code == 0 {
+        ActionRunStatus::Exited
+    } else {
+        ActionRunStatus::Failed
+    };
+
+    {
+        let mut meta = run.meta.write().await;
+        meta.status = status.clone();
+        meta.exit_code = Some(exit_code);
+        meta.finished_at = Some(Utc::now());
+    }
+    push_event(run, "status", format!("{status:?}"), Some(status)).await;
+}
+
+async fn persist_run(run: &Arc<ManagedActionRun>, db: Database) {
+    let meta = run.meta.read().await.clone();
+    let stdout = run.stdout.lock().await.clone();
+    let stderr = run.stderr.lock().await.clone();
+    let parsed = parser::parse_output(&crate::config::ParserDefinition::Raw, &stdout)
+        .unwrap_or_else(|_| serde_json::json!({ "type": "raw", "text": stdout }));
+    let response = RunResponse {
+        id: meta.id,
+        command_id: meta.action_id,
+        rendered_command: meta.rendered_command,
+        cwd: meta.cwd,
+        stdout,
+        stderr,
+        status: meta.exit_code.unwrap_or(-1),
+        parsed,
+    };
+    let _ = db.insert_run(&response);
+}
+
+async fn push_event(
+    run: &Arc<ManagedActionRun>,
+    stream: &str,
+    data: String,
+    status: Option<ActionRunStatus>,
+) {
+    let meta = run.meta.read().await;
+    let event = ActionRunEvent {
+        run_id: meta.id.clone(),
+        action_id: meta.action_id.clone(),
+        kind: if status.is_some() { "status" } else { "log" }.to_string(),
+        stream: stream.to_string(),
+        data,
+        status,
+        created_at: Utc::now(),
+    };
+    drop(meta);
+    run.logs.lock().await.push(event.clone());
+    let _ = run.sender.send(event);
+}
+
+async fn snapshot(run: &Arc<ManagedActionRun>) -> ActionRunSnapshot {
+    ActionRunSnapshot {
+        meta: run.meta.read().await.clone(),
+        logs: run.logs.lock().await.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ActionType, ParserDefinition};
+
+    fn action(command: &str) -> CommandDefinition {
+        CommandDefinition {
+            id: "test-action".into(),
+            name: "Test Action".into(),
+            group: "test".into(),
+            action_type: ActionType::Shell,
+            description: String::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            command: command.into(),
+            params: BTreeMap::new(),
+            parser: ParserDefinition::Raw,
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_shell_action_and_captures_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ActionRunManager::new(Database::open(&dir.path().join("db.sqlite")).unwrap());
+        let started = manager
+            .run(action("echo hello"), ActionRunRequest::default())
+            .await
+            .unwrap();
+
+        let finished = wait_for_status(&manager, &started.meta.id, ActionRunStatus::Exited).await;
+        assert_eq!(
+            finished.meta.status,
+            ActionRunStatus::Exited,
+            "exit={:?} logs={:?}",
+            finished.meta.exit_code,
+            finished.logs
+        );
+        assert!(finished.logs.iter().any(|event| event.data == "hello"));
+    }
+
+    #[tokio::test]
+    async fn stops_running_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ActionRunManager::new(Database::open(&dir.path().join("db.sqlite")).unwrap());
+        let started = manager
+            .run(action("sleep 5"), ActionRunRequest::default())
+            .await
+            .unwrap();
+
+        manager.stop(&started.meta.id).await.unwrap();
+        let stopped = wait_for_status(&manager, &started.meta.id, ActionRunStatus::Stopped).await;
+        assert_eq!(stopped.meta.status, ActionRunStatus::Stopped);
+    }
+
+    async fn wait_for_status(
+        manager: &ActionRunManager,
+        run_id: &str,
+        status: ActionRunStatus,
+    ) -> ActionRunSnapshot {
+        for _ in 0..50 {
+            let snapshot = manager.get(run_id).await.unwrap();
+            if snapshot.meta.status == status {
+                return snapshot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        manager.get(run_id).await.unwrap()
+    }
+}

@@ -39,6 +39,8 @@ pub struct CommandDefinition {
     pub name: String,
     #[serde(default)]
     pub group: String,
+    #[serde(default, rename = "type")]
+    pub action_type: ActionType,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -50,6 +52,18 @@ pub struct CommandDefinition {
     pub params: BTreeMap<String, ParamDefinition>,
     #[serde(default)]
     pub parser: ParserDefinition,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionType {
+    Shell,
+}
+
+impl Default for ActionType {
+    fn default() -> Self {
+        Self::Shell
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,7 +98,11 @@ impl Default for ParserDefinition {
 
 pub fn ensure_home_layout(config_override: Option<&Path>) -> anyhow::Result<()> {
     let paths = Paths::resolve(config_override.map(Path::to_path_buf), None)?;
-    fs::create_dir_all(&paths.home).context("creating aione home directory")?;
+    let config_dir = paths
+        .config
+        .parent()
+        .unwrap_or_else(|| paths.home.as_path());
+    fs::create_dir_all(config_dir).context("creating aione config directory")?;
     if !paths.config.exists() {
         fs::write(&paths.config, templates::default_config_yaml())
             .with_context(|| format!("writing default config to {}", paths.config.display()))?;
@@ -100,4 +118,43 @@ pub fn load_config(config: Option<PathBuf>) -> anyhow::Result<(Paths, AppConfig)
     let parsed: AppConfig = serde_yaml::from_str(&content)
         .with_context(|| format!("parsing config {}", paths.config.display()))?;
     Ok((paths, parsed))
+}
+
+pub fn save_config(path: &Path, config: &AppConfig) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("creating config directory")?;
+    }
+    let content = serde_yaml::to_string(config).context("serializing config")?;
+    fs::write(path, content).with_context(|| format!("writing config {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_and_loads_action_type_with_legacy_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(
+            &path,
+            r#"commands:
+  - id: sample
+    name: Sample
+    group: tools
+    command: echo ok
+"#,
+        )
+        .unwrap();
+
+        let (_, mut config) = load_config(Some(path.clone())).unwrap();
+        assert_eq!(config.commands[0].action_type, ActionType::Shell);
+        config.commands[0].env.insert("A".into(), "B".into());
+        save_config(&path, &config).unwrap();
+
+        let (_, saved) = load_config(Some(path)).unwrap();
+        assert_eq!(saved.commands[0].action_type, ActionType::Shell);
+        assert_eq!(saved.commands[0].env["A"], "B");
+    }
 }
