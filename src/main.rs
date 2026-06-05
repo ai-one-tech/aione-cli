@@ -1,0 +1,78 @@
+mod api;
+mod command;
+mod config;
+mod db;
+mod parser;
+mod session;
+mod templates;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use tower_http::trace::TraceLayer;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "aione-cli",
+    version,
+    about = "Local-first CLI/session manager service"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Start the local API and Web UI server.
+    Serve {
+        /// Host/IP address to bind.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// TCP port to bind.
+        #[arg(short, long, default_value_t = 37891)]
+        port: u16,
+        /// Override the YAML command configuration path.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override the SQLite database path.
+        #[arg(long)]
+        database: Option<PathBuf>,
+    },
+    /// Print resolved local paths used by the service.
+    Paths,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Serve {
+            host,
+            port,
+            config,
+            database,
+        } => {
+            config::ensure_home_layout(config.as_deref()).context("initializing ~/.aione-cli")?;
+            let state = api::AppState::new(config, database).await?;
+            let app = api::router(state).layer(TraceLayer::new_for_http());
+            let addr: SocketAddr = format!("{host}:{port}").parse()?;
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            println!("aione-cli listening on http://{addr}");
+            axum::serve(listener, app).await?;
+        }
+        Commands::Paths => {
+            let paths = config::Paths::resolve(None, None)?;
+            println!("config: {}", paths.config.display());
+            println!("database: {}", paths.database.display());
+            println!("home: {}", paths.home.display());
+        }
+    }
+    Ok(())
+}

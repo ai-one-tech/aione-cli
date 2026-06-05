@@ -1,1 +1,78 @@
 # aione-cli
+
+Aione CLI is a local-first CLI/session management service. The executable intentionally keeps its own command surface small: it starts a local API + Web UI service and accepts only basic runtime parameters such as bind address, port, config path, and database path.
+
+## What it manages
+
+- Persistent shell sessions that can be created, destroyed, sent additional commands, assigned working directories, and updated with environment variables.
+- One-shot configured command execution for any CLI or script that can be represented as a shell command.
+- Simple `{{placeholder}}` command parameters.
+- Raw command output storage plus optional JSON-oriented parsing.
+- Local command definitions in `~/.aione-cli/config.yaml`.
+- Local history/session metadata in SQLite at `~/.aione-cli/aione.sqlite`.
+- A React + Tailwind + TanStack Query Web UI served by the Rust service.
+
+## Run
+
+```bash
+cargo run -- serve --host 127.0.0.1 --port 37891
+```
+
+Then open <http://127.0.0.1:37891>.
+
+Show resolved local paths:
+
+```bash
+cargo run -- paths
+```
+
+## Default config
+
+On first start, `aione-cli` creates `~/.aione-cli/config.yaml` with starter templates for:
+
+- `pm2`
+- `codex`
+- `claude`
+
+Example command definition:
+
+```yaml
+commands:
+  - id: pm2-logs
+    name: PM2 Logs
+    group: pm2
+    description: Show PM2 logs for an app.
+    command: pm2 logs {{app}}
+    params:
+      app:
+        type: string
+        required: true
+        description: PM2 app name or id.
+    parser:
+      type: raw
+```
+
+## API overview
+
+- `GET /api/health`
+- `GET /api/commands?group=pm2`
+- `GET /api/commands/groups`
+- `GET /api/commands/{id}`
+- `POST /api/commands/{id}/run`
+- `GET /api/runs?command_id=pm2-logs&limit=50`
+- `GET /api/sessions`
+- `POST /api/sessions`
+- `POST /api/sessions/{id}/send`
+- `POST /api/sessions/{id}/env`
+- `GET /api/sessions/{id}/events` for Server-Sent Events stream output
+- `DELETE /api/sessions/{id}`
+
+## Parser types
+
+The parser always returns JSON to API clients. First-version parser definitions include:
+
+- `raw`: `{ "type": "raw", "text": "..." }`
+- `json`: parses stdout directly as JSON
+- `lines`: `{ "type": "lines", "items": [...] }`
+- `regex`: uses named capture groups and returns JSON rows
+- `table`: best-effort table rows from whitespace or pipe-delimited output
