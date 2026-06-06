@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::config::{AppConfig, CommandDefinition};
 use crate::parser;
+use crate::shell;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RunRequest {
@@ -91,8 +91,7 @@ pub async fn run_defined_command(
     let mut env = def.env.clone();
     env.extend(request.env);
 
-    let mut cmd = Command::new("sh");
-    cmd.arg("-lc").arg(&rendered_command);
+    let mut cmd = shell::command(&rendered_command);
     if let Some(cwd) = &cwd {
         cmd.current_dir(cwd);
     }

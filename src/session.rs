@@ -7,11 +7,12 @@ use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{broadcast, Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::db::Database;
+use crate::shell;
 
 #[derive(Clone)]
 pub struct SessionManager {
@@ -73,9 +74,8 @@ impl SessionManager {
 
     pub async fn create(&self, req: CreateSessionRequest) -> anyhow::Result<SessionMeta> {
         let id = Uuid::new_v4().to_string();
-        let mut cmd = Command::new("sh");
-        cmd.arg("-i")
-            .stdin(Stdio::piped())
+        let mut cmd = shell::interactive_command();
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .envs(&req.env);
@@ -162,7 +162,7 @@ impl SessionManager {
                 &serde_json::to_string(&meta.env)?,
             )?;
         }
-        self.send(id, &format!("export {}={}", key, shell_escape(&value)))
+        self.send(id, &shell::set_env_command(&key, &value)?)
             .await?;
         let meta = session.meta.read().await.clone();
         Ok(meta)
@@ -228,15 +228,4 @@ fn spawn_reader<R>(
             }
         }
     });
-}
-
-fn shell_escape(input: &str) -> String {
-    if input
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "_+-./:=@".contains(c))
-    {
-        input.to_string()
-    } else {
-        format!("'{}'", input.replace('\'', "'\\''"))
-    }
 }

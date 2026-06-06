@@ -16,6 +16,7 @@ use crate::command::{render_command, RunResponse};
 use crate::config::CommandDefinition;
 use crate::db::Database;
 use crate::parser;
+use crate::shell;
 
 const ACTION_STOP_GRACE_PERIOD: Duration = Duration::from_millis(500);
 
@@ -129,10 +130,8 @@ impl ActionRunManager {
         let mut env = action.env.clone();
         env.extend(request.env);
 
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(&rendered_command)
-            .stdin(Stdio::null())
+        let mut cmd = shell::command(&rendered_command);
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         configure_action_process(&mut cmd);

@@ -7,6 +7,7 @@ mod parser;
 mod pm2;
 mod service;
 mod session;
+mod shell;
 mod templates;
 
 use std::net::SocketAddr;
@@ -44,7 +45,7 @@ enum Commands {
         #[arg(long)]
         database: Option<PathBuf>,
     },
-    /// Install a user-level systemd service for local service mode.
+    /// Install and enable the local service for the current operating system.
     Install {
         /// Host/IP address to bind when the service starts.
         #[arg(long, default_value = "127.0.0.1")]
@@ -59,15 +60,15 @@ enum Commands {
         #[arg(long)]
         database: Option<PathBuf>,
     },
-    /// Uninstall the user-level systemd service.
+    /// Uninstall the local service.
     Uninstall,
-    /// Start the installed user-level service.
+    /// Start the installed local service.
     Start,
-    /// Stop the installed user-level service.
+    /// Stop the installed local service.
     Stop,
-    /// Restart the installed user-level service.
+    /// Restart the installed local service.
     Restart,
-    /// Show the installed user-level service status.
+    /// Show the installed local service status.
     Status,
     /// Print resolved local paths used by the service.
     Paths,

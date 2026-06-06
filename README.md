@@ -22,7 +22,7 @@ Then open <http://127.0.0.1:37891>.
 
 ## Local service mode
 
-On Linux hosts with user-level systemd, install and manage Aione CLI as a local service:
+Install and manage Aione CLI as a per-user autostart service:
 
 ```bash
 aione-cli install --host 127.0.0.1 --port 37891
@@ -33,7 +33,13 @@ aione-cli stop
 aione-cli uninstall
 ```
 
-`install` writes `~/.config/systemd/user/aione-cli.service` and stores the selected `serve` parameters in `ExecStart`. Optional `--config` and `--database` paths are also supported.
+`install` stores the selected `serve` parameters and enables autostart for the current user. Optional `--config` and `--database` paths are also supported.
+
+Platform service backends:
+
+- Linux: user-level systemd unit at `~/.config/systemd/user/aione-cli.service`, enabled with `systemctl --user enable`.
+- macOS: LaunchAgent at `~/Library/LaunchAgents/com.aione-cli.plist`, loaded with `launchctl`.
+- Windows: current-user Scheduled Task named `Aione CLI`, triggered on logon with `schtasks.exe`.
 
 Show resolved local paths:
 
