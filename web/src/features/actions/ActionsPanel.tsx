@@ -1,0 +1,151 @@
+import type { MutableRefObject } from 'react'
+import Plus from 'lucide-react/dist/esm/icons/plus'
+import { Button } from '../../components/ui/button'
+import { Card } from '../../components/ui/card'
+import { Checkbox } from '../../components/ui/checkbox'
+import { groupName, statusFilters } from '../../lib/actions'
+import type { ActionDefinition, ActionRun, ActionStatusFilter } from '../../types'
+import { ActionCard } from './ActionCard'
+
+export function ActionsPanel({
+  actions,
+  visibleActions,
+  groups,
+  selectedGroups,
+  selectedStatuses,
+  actionsLoadFailed,
+  logRefs,
+  stickyLogRefs,
+  clearLogsPending,
+  latestRun,
+  onOpenCreate,
+  onToggleGroup,
+  onClearGroups,
+  onToggleStatus,
+  onClearStatuses,
+  onSelectAction,
+  onEditAction,
+  onDeleteAction,
+  onRunAction,
+  onRestartAction,
+  onStopRun,
+  onScrollLogToBottom,
+  onClearLogs,
+  onExpandLogs,
+}: {
+  actions: ActionDefinition[]
+  visibleActions: ActionDefinition[]
+  groups: string[]
+  selectedGroups: string[]
+  selectedStatuses: ActionStatusFilter[]
+  actionsLoadFailed: boolean
+  logRefs: MutableRefObject<Record<string, HTMLDivElement | null>>
+  stickyLogRefs: MutableRefObject<Record<string, boolean>>
+  clearLogsPending: boolean
+  latestRun: (actionId: string) => ActionRun | undefined
+  onOpenCreate: () => void
+  onToggleGroup: (group: string) => void
+  onClearGroups: () => void
+  onToggleStatus: (status: ActionStatusFilter) => void
+  onClearStatuses: () => void
+  onSelectAction: (action: ActionDefinition, run?: ActionRun) => void
+  onEditAction: (action: ActionDefinition) => void
+  onDeleteAction: (action: ActionDefinition) => void
+  onRunAction: (actionId: string) => void
+  onRestartAction: (action: ActionDefinition, run?: ActionRun) => void
+  onStopRun: (runId: string) => void
+  onScrollLogToBottom: (actionId: string) => void
+  onClearLogs: (actionId: string, runId: string) => void
+  onExpandLogs: (runId: string) => void
+}) {
+  return (
+    <section className="space-y-4 pb-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold text-slate-100">Actions</h2>
+          <p className="text-xs text-slate-500">Configured shell actions and their latest logs.</p>
+        </div>
+        <Button onClick={onOpenCreate}>
+          <Plus className="h-4 w-4" />
+          Add Action
+        </Button>
+      </div>
+
+      <section className="grid gap-4 lg:grid-cols-2">
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <h3 className="text-sm font-medium text-slate-200">分组</h3>
+            {selectedGroups.length > 0 && (
+              <Button variant="ghost" className="h-7 px-2 text-xs" onClick={onClearGroups}>
+                Clear
+              </Button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {groups.map((group) => (
+              <label
+                key={group}
+                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-slate-800 bg-slate-900 px-3 text-sm text-slate-200 transition-colors hover:bg-slate-800"
+              >
+                <Checkbox checked={selectedGroups.includes(group)} onChange={() => onToggleGroup(group)} />
+                <span>{group}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <h3 className="text-sm font-medium text-slate-200">运行状态</h3>
+            {selectedStatuses.length > 0 && (
+              <Button variant="ghost" className="h-7 px-2 text-xs" onClick={onClearStatuses}>
+                Clear
+              </Button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {statusFilters.map((status) => (
+              <label
+                key={status}
+                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-slate-800 bg-slate-900 px-3 text-sm text-slate-200 transition-colors hover:bg-slate-800"
+              >
+                <Checkbox checked={selectedStatuses.includes(status)} onChange={() => onToggleStatus(status)} />
+                <span>{status}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section className="grid content-start gap-4 lg:grid-cols-2">
+        {visibleActions.map((action) => (
+          <ActionCard
+            key={action.id}
+            action={action}
+            run={latestRun(action.id)}
+            logRefs={logRefs}
+            stickyLogRefs={stickyLogRefs}
+            clearLogsPending={clearLogsPending}
+            onSelect={onSelectAction}
+            onEdit={onEditAction}
+            onDelete={onDeleteAction}
+            onRun={onRunAction}
+            onRestart={onRestartAction}
+            onStop={onStopRun}
+            onScrollLogToBottom={onScrollLogToBottom}
+            onClearLogs={onClearLogs}
+            onExpandLogs={onExpandLogs}
+          />
+        ))}
+        {!visibleActions.length && (
+          <Card className="lg:col-span-2">
+            <p className="text-sm text-slate-400">No actions match the selected filters or search.</p>
+          </Card>
+        )}
+      </section>
+
+      {actionsLoadFailed && (
+        <div className="rounded-md border border-rose-400/40 bg-rose-400/10 p-3 text-sm text-rose-100">Actions failed to load.</div>
+      )}
+    </section>
+  )
+}

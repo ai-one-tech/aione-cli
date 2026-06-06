@@ -20,6 +20,21 @@ cargo run -- serve --host 127.0.0.1 --port 37891
 
 Then open <http://127.0.0.1:37891>.
 
+## Local service mode
+
+On Linux hosts with user-level systemd, install and manage Aione CLI as a local service:
+
+```bash
+aione-cli install --host 127.0.0.1 --port 37891
+aione-cli start
+aione-cli status
+aione-cli restart
+aione-cli stop
+aione-cli uninstall
+```
+
+`install` writes `~/.config/systemd/user/aione-cli.service` and stores the selected `serve` parameters in `ExecStart`. Optional `--config` and `--database` paths are also supported.
+
 Show resolved local paths:
 
 ```bash

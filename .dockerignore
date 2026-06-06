@@ -1,0 +1,10 @@
+.git
+.github
+.codegraph
+target
+web/dist
+web/node_modules
+web/.vite
+*.log
+Dockerfile
+.dockerignore

@@ -8,17 +8,19 @@ export function Dialog({
   title,
   children,
   onClose,
+  className,
 }: {
   open: boolean
   title: string
   children: React.ReactNode
   onClose: () => void
+  className?: string
 }) {
   if (!open) return null
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
-      <div className="max-h-[90vh] w-full max-w-2xl overflow-auto rounded-lg border border-slate-800 bg-slate-900 shadow-xl">
+      <div className={cn('max-h-[90vh] w-full max-w-2xl overflow-auto rounded-lg border border-slate-800 bg-slate-900 shadow-xl', className)}>
         <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
           <h2 className="text-base font-semibold text-slate-100">{title}</h2>
           <Button type="button" variant="ghost" className="h-8 w-8 px-0" onClick={onClose} aria-label="Close">

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
@@ -15,6 +16,8 @@ use crate::command::{render_command, RunResponse};
 use crate::config::CommandDefinition;
 use crate::db::Database;
 use crate::parser;
+
+const ACTION_STOP_GRACE_PERIOD: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct ActionRunManager {
@@ -39,6 +42,12 @@ pub enum ActionRunStatus {
     Exited,
     Failed,
     Stopped,
+}
+
+impl ActionRunStatus {
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,6 +135,7 @@ impl ActionRunManager {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        configure_action_process(&mut cmd);
         if let Some(cwd) = &cwd {
             cmd.current_dir(cwd);
         }
@@ -225,6 +235,20 @@ impl ActionRunManager {
         Ok(snapshot(&run).await)
     }
 
+    pub async fn clear_logs(&self, run_id: &str) -> anyhow::Result<ActionRunSnapshot> {
+        let run = self
+            .runs
+            .read()
+            .await
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown action run `{run_id}`"))?;
+        run.logs.lock().await.clear();
+        run.stdout.lock().await.clear();
+        run.stderr.lock().await.clear();
+        Ok(snapshot(&run).await)
+    }
+
     pub async fn stop_action(&self, action_id: &str) -> anyhow::Result<()> {
         if let Some(run_id) = self.active_by_action.read().await.get(action_id).cloned() {
             let _ = self.stop(&run_id).await?;
@@ -298,7 +322,7 @@ fn spawn_waiter(
                 false
             }
             _ = stop_rx => {
-                let _ = child.kill().await;
+                terminate_action_process(&mut child).await;
                 let code = child.wait().await.ok().and_then(|status| status.code()).unwrap_or(-1);
                 finish_run(&run, code, true).await;
                 true
@@ -316,9 +340,57 @@ fn spawn_waiter(
         }
 
         if stopped {
-            push_event(&run, "status", "stopped".to_string(), Some(ActionRunStatus::Stopped)).await;
+            push_event(
+                &run,
+                "status",
+                "stopped".to_string(),
+                Some(ActionRunStatus::Stopped),
+            )
+            .await;
         }
     });
+}
+
+#[cfg(unix)]
+fn configure_action_process(cmd: &mut Command) {
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_action_process(_cmd: &mut Command) {}
+
+#[cfg(unix)]
+async fn terminate_action_process(child: &mut tokio::process::Child) {
+    let Some(pid) = child.id() else {
+        let _ = child.kill().await;
+        return;
+    };
+
+    let process_group = -(pid as libc::pid_t);
+    signal_process_group(process_group, libc::SIGTERM);
+
+    let deadline = tokio::time::Instant::now() + ACTION_STOP_GRACE_PERIOD;
+    while tokio::time::Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    signal_process_group(process_group, libc::SIGKILL);
+    let _ = child.kill().await;
+}
+
+#[cfg(unix)]
+fn signal_process_group(process_group: libc::pid_t, signal: libc::c_int) {
+    unsafe {
+        libc::kill(process_group, signal);
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminate_action_process(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
 }
 
 async fn finish_run(run: &Arc<ManagedActionRun>, exit_code: i32, stopped: bool) {
@@ -438,6 +510,44 @@ mod tests {
         manager.stop(&started.meta.id).await.unwrap();
         let stopped = wait_for_status(&manager, &started.meta.id, ActionRunStatus::Stopped).await;
         assert_eq!(stopped.meta.status, ActionRunStatus::Stopped);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stops_action_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let heartbeat = dir.path().join("heartbeat");
+        let pidfile = dir.path().join("pid");
+        let command = format!(
+            "while true; do echo tick >> '{}'; sleep 0.1; done & echo $! > '{}'; wait",
+            heartbeat.display(),
+            pidfile.display()
+        );
+        let manager = ActionRunManager::new(Database::open(&dir.path().join("db.sqlite")).unwrap());
+        let started = manager
+            .run(action(&command), ActionRunRequest::default())
+            .await
+            .unwrap();
+
+        for _ in 0..50 {
+            if std::fs::metadata(&heartbeat)
+                .map(|metadata| metadata.len() > 0)
+                .unwrap_or(false)
+                && pidfile.exists()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        manager.stop(&started.meta.id).await.unwrap();
+        let stopped = wait_for_status(&manager, &started.meta.id, ActionRunStatus::Stopped).await;
+        assert_eq!(stopped.meta.status, ActionRunStatus::Stopped);
+
+        let size_after_stop = std::fs::metadata(&heartbeat).unwrap().len();
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let final_size = std::fs::metadata(&heartbeat).unwrap().len();
+        assert_eq!(final_size, size_after_stop);
     }
 
     async fn wait_for_status(

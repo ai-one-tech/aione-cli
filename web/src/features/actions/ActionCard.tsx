@@ -1,0 +1,203 @@
+import type { MutableRefObject } from 'react'
+import ArrowDownToLine from 'lucide-react/dist/esm/icons/arrow-down-to-line'
+import Eraser from 'lucide-react/dist/esm/icons/eraser'
+import Maximize2 from 'lucide-react/dist/esm/icons/maximize-2'
+import Pencil from 'lucide-react/dist/esm/icons/pencil'
+import Play from 'lucide-react/dist/esm/icons/play'
+import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
+import Square from 'lucide-react/dist/esm/icons/square'
+import Terminal from 'lucide-react/dist/esm/icons/terminal'
+import Trash2 from 'lucide-react/dist/esm/icons/trash-2'
+import { Badge } from '../../components/ui/badge'
+import { Button } from '../../components/ui/button'
+import { Card } from '../../components/ui/card'
+import { statusTone } from '../../lib/actions'
+import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
+import type { ActionDefinition, ActionRun } from '../../types'
+
+export function ActionCard({
+  action,
+  run,
+  logRefs,
+  stickyLogRefs,
+  clearLogsPending,
+  onSelect,
+  onEdit,
+  onDelete,
+  onRun,
+  onRestart,
+  onStop,
+  onScrollLogToBottom,
+  onClearLogs,
+  onExpandLogs,
+}: {
+  action: ActionDefinition
+  run?: ActionRun
+  logRefs: MutableRefObject<Record<string, HTMLDivElement | null>>
+  stickyLogRefs: MutableRefObject<Record<string, boolean>>
+  clearLogsPending: boolean
+  onSelect: (action: ActionDefinition, run?: ActionRun) => void
+  onEdit: (action: ActionDefinition) => void
+  onDelete: (action: ActionDefinition) => void
+  onRun: (actionId: string) => void
+  onRestart: (action: ActionDefinition, run?: ActionRun) => void
+  onStop: (runId: string) => void
+  onScrollLogToBottom: (actionId: string) => void
+  onClearLogs: (actionId: string, runId: string) => void
+  onExpandLogs: (runId: string) => void
+}) {
+  const status = run?.status ?? 'not_run'
+  const isRunning = status === 'running'
+  const logs = run?.logs.slice(-500) ?? []
+
+  return (
+    <Card className="flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="truncate text-base font-semibold text-slate-100">{action.name}</h2>
+          <p className="mt-1 truncate text-xs text-slate-400">{action.id}</p>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <Badge tone={statusTone(status)}>{status}</Badge>
+          <Button
+            variant="ghost"
+            className="h-8 w-8 px-0"
+            onClick={(event) => {
+              event.stopPropagation()
+              onEdit(action)
+            }}
+            aria-label="Edit action"
+          >
+            <Pencil className="h-4 w-4" />
+          </Button>
+          <Button
+            variant="ghost"
+            className="h-8 w-8 px-0 text-rose-300 hover:text-rose-100"
+            onClick={(event) => {
+              event.stopPropagation()
+              onDelete(action)
+            }}
+            aria-label="Delete action"
+          >
+            <Trash2 className="h-4 w-4" />
+          </Button>
+        </div>
+      </div>
+      <pre className="max-h-16 shrink-0 overflow-hidden rounded-md bg-slate-950 p-3 text-xs text-slate-300">{action.command}</pre>
+      <div className="grid shrink-0 gap-1 text-xs text-slate-400 sm:grid-cols-2">
+        <p className="truncate">cwd: {action.cwd || '-'}</p>
+        <p className="truncate">env: {Object.keys(action.env ?? {}).length ? Object.keys(action.env).join(', ') : '-'}</p>
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            onClick={(event) => {
+              event.stopPropagation()
+              onRun(action.id)
+            }}
+            disabled={isRunning}
+          >
+            <Play className="h-4 w-4" />
+            Run
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={(event) => {
+              event.stopPropagation()
+              onRestart(action, run)
+            }}
+          >
+            <RefreshCw className="h-4 w-4" />
+            Restart
+          </Button>
+          <Button
+            variant="outline"
+            onClick={(event) => {
+              event.stopPropagation()
+              if (run) onStop(run.id)
+            }}
+            disabled={!isRunning || !run}
+          >
+            <Square className="h-4 w-4" />
+            Stop
+          </Button>
+        </div>
+        <div className="ml-auto flex items-center gap-2">
+          <Button
+            variant="outline"
+            className="h-9 w-9 px-0"
+            onClick={(event) => {
+              event.stopPropagation()
+              onScrollLogToBottom(action.id)
+            }}
+            disabled={!run || !logs.length}
+            aria-label="Scroll log to bottom"
+            title="Scroll log to bottom"
+          >
+            <ArrowDownToLine className="h-4 w-4" />
+          </Button>
+          <Button
+            variant="outline"
+            className="h-9 w-9 px-0"
+            onClick={(event) => {
+              event.stopPropagation()
+              if (run) onClearLogs(action.id, run.id)
+            }}
+            disabled={!run || !logs.length || clearLogsPending}
+            aria-label="Clear logs"
+            title="Clear logs"
+          >
+            <Eraser className="h-4 w-4" />
+          </Button>
+          <Button
+            variant="outline"
+            className="h-9 w-9 px-0"
+            onClick={(event) => {
+              event.stopPropagation()
+              if (run) onExpandLogs(run.id)
+            }}
+            disabled={!run}
+            aria-label="Expand logs"
+            title="Expand logs"
+          >
+            <Maximize2 className="h-4 w-4" />
+          </Button>
+        </div>
+      </div>
+      <div
+        ref={(element) => {
+          logRefs.current[action.id] = element
+          if (element && stickyLogRefs.current[action.id] === undefined) {
+            stickyLogRefs.current[action.id] = true
+          }
+          if (element && stickyLogRefs.current[action.id]) {
+            scrollElementToBottom(element)
+          }
+        }}
+        onScroll={(event) => {
+          stickyLogRefs.current[action.id] = isScrolledToBottom(event.currentTarget)
+        }}
+        className="min-h-0 flex-1 overflow-auto rounded-md border border-slate-800 bg-slate-950 p-3 font-mono text-xs"
+      >
+        <div className="mb-2 flex items-center gap-2 text-slate-500">
+          <Terminal className="h-3.5 w-3.5 text-cyan-300" />
+          <span>Last 500 log lines</span>
+        </div>
+        {logs.length ? (
+          logs.map((event, index) => (
+            <div
+              key={`${event.created_at}-${index}`}
+              className={event.stream === 'stderr' ? 'text-rose-300' : event.kind === 'status' ? 'text-amber-200' : 'text-slate-300'}
+            >
+              <span className="text-slate-600">{new Date(event.created_at).toLocaleTimeString()} </span>
+              <span className="text-slate-500">[{event.stream}] </span>
+              {stripAnsi(event.data)}
+            </div>
+          ))
+        ) : (
+          <p className="text-slate-500">No log output yet.</p>
+        )}
+      </div>
+    </Card>
+  )
+}

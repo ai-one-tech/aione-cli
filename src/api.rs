@@ -21,6 +21,7 @@ use crate::action::{ActionRunManager, ActionRunRequest};
 use crate::command::{run_defined_command, RunRequest};
 use crate::config::{self, ActionType, AppConfig, CommandDefinition, ParserDefinition, Paths};
 use crate::db::Database;
+use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::session::{CreateSessionRequest, SendCommandRequest, SessionManager, SetEnvRequest};
 
 #[derive(Clone)]
@@ -120,7 +121,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/action-runs/:id", get(get_action_run))
         .route("/api/action-runs/:id/stop", post(stop_action_run))
         .route("/api/action-runs/:id/restart", post(restart_action_run))
+        .route("/api/action-runs/:id/clear-logs", post(clear_action_run_logs))
         .route("/api/action-runs/:id/events", get(action_run_events))
+        .route("/api/pm2/processes", get(list_pm2_processes).post(create_pm2_process))
+        .route("/api/pm2/processes/:id/start", post(start_pm2_process))
+        .route("/api/pm2/processes/:id/stop", post(stop_pm2_process))
+        .route("/api/pm2/processes/:id/restart", post(restart_pm2_process))
+        .route("/api/pm2/processes/:id/reload", post(reload_pm2_process))
+        .route("/api/pm2/processes/:id/logs/events", get(pm2_log_events))
+        .route("/api/pm2/processes/:id/logs/flush", post(flush_pm2_process_logs))
+        .route("/api/pm2/processes/:id", delete(delete_pm2_process))
+        .route("/api/pm2/logs/flush", post(flush_pm2_logs))
+        .route("/api/pm2/save", post(save_pm2))
         .route("/api/runs", get(list_runs))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id/send", post(send_session_command))
@@ -305,6 +317,13 @@ async fn stop_action_run(
     Ok(Json(state.inner.action_runs.stop(&id).await?))
 }
 
+async fn clear_action_run_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::action::ActionRunSnapshot>, ApiError> {
+    Ok(Json(state.inner.action_runs.clear_logs(&id).await?))
+}
+
 async fn restart_action_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -346,10 +365,17 @@ async fn action_run_events(
         loop {
             match rx.recv().await {
                 Ok(event) => {
+                    let terminal = event
+                        .status
+                        .as_ref()
+                        .is_some_and(crate::action::ActionRunStatus::is_terminal);
                     let sse_event = Event::default()
                         .json_data(event)
                         .unwrap_or_else(|_| Event::default().data("{}"));
                     yield Ok::<_, axum::Error>(sse_event);
+                    if terminal {
+                        break;
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -357,6 +383,80 @@ async fn action_run_events(
         }
     };
     Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    ))
+}
+
+async fn list_pm2_processes() -> Result<Json<Vec<crate::pm2::Pm2Process>>, ApiError> {
+    Ok(Json(crate::pm2::list_processes().await?))
+}
+
+async fn create_pm2_process(
+    Json(req): Json<Pm2StartRequest>,
+) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(crate::pm2::start_process(req).await?))
+}
+
+async fn start_pm2_process(
+    Path(id): Path<i64>,
+) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(
+        crate::pm2::process_action(id, Pm2ProcessAction::Start).await?,
+    ))
+}
+
+async fn stop_pm2_process(
+    Path(id): Path<i64>,
+) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(
+        crate::pm2::process_action(id, Pm2ProcessAction::Stop).await?,
+    ))
+}
+
+async fn restart_pm2_process(
+    Path(id): Path<i64>,
+) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(
+        crate::pm2::process_action(id, Pm2ProcessAction::Restart).await?,
+    ))
+}
+
+async fn reload_pm2_process(
+    Path(id): Path<i64>,
+) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(
+        crate::pm2::process_action(id, Pm2ProcessAction::Reload).await?,
+    ))
+}
+
+async fn delete_pm2_process(
+    Path(id): Path<i64>,
+) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(
+        crate::pm2::process_action(id, Pm2ProcessAction::Delete).await?,
+    ))
+}
+
+async fn flush_pm2_logs() -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(crate::pm2::flush_logs().await?))
+}
+
+async fn flush_pm2_process_logs(
+    Path(id): Path<i64>,
+) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(crate::pm2::flush_process_logs(id).await?))
+}
+
+async fn save_pm2() -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(crate::pm2::save().await?))
+}
+
+async fn pm2_log_events(
+    Path(id): Path<i64>,
+) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, ApiError> {
+    Ok(Sse::new(crate::pm2::log_stream(id).await?).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keepalive"),
