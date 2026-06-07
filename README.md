@@ -43,12 +43,20 @@ Install and manage Aione CLI as a per-user autostart service:
 aione-cli install --host 127.0.0.1 --port 37891
 aione-cli start
 aione-cli status
+aione-cli env sync
 aione-cli restart
 aione-cli stop
 aione-cli uninstall
 ```
 
 `install` stores the selected `serve` parameters and enables autostart for the current user. Optional `--config` and `--database` paths are also supported.
+
+`install` also writes the current `PATH` and optional `PM2_HOME` into `~/.aione-cli/service.env`. The service loads this file on startup so PM2 and configured actions can find tools installed through nvm, npm, or other user-level toolchains. When your shell `PATH` changes later, run:
+
+```bash
+aione-cli env sync
+aione-cli restart
+```
 
 Platform service backends:
 

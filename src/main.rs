@@ -90,8 +90,19 @@ enum Commands {
     Restart,
     /// Show the installed local service status.
     Status,
+    /// Manage the environment inherited by the local service.
+    Env {
+        #[command(subcommand)]
+        command: EnvCommands,
+    },
     /// Print resolved local paths used by the service.
     Paths,
+}
+
+#[derive(Debug, Subcommand)]
+enum EnvCommands {
+    /// Sync current PATH and PM2_HOME into the service environment file.
+    Sync,
 }
 
 #[tokio::main]
@@ -150,11 +161,18 @@ async fn main() -> anyhow::Result<()> {
         Commands::Status => {
             service::status()?;
         }
+        Commands::Env { command } => match command {
+            EnvCommands::Sync => {
+                let env_path = service::sync_environment()?;
+                println!("synced service environment {}", env_path.display());
+            }
+        },
         Commands::Paths => {
             let paths = config::Paths::resolve(None, None)?;
             println!("config: {}", paths.config.display());
             println!("database: {}", paths.database.display());
             println!("home: {}", paths.home.display());
+            println!("service_env: {}", service::service_env_path()?.display());
         }
     }
     Ok(())
@@ -168,6 +186,9 @@ async fn serve(
     auth_token: Option<String>,
 ) -> anyhow::Result<()> {
     config::ensure_home_layout(config.as_deref()).context("initializing ~/.aione-cli")?;
+    if let Some(env_path) = service::load_synced_environment()? {
+        println!("loaded service environment {}", env_path.display());
+    }
     let auth_token = resolve_auth_token(auth_token);
     let printed_auth_token = auth_token.clone();
     let state = api::AppState::new(config, database, auth_token).await?;
