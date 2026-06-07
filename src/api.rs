@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
-use axum::http::{HeaderMap, Request};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, Request};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLock;
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 use crate::action::{ActionRunManager, ActionRunRequest};
@@ -28,6 +27,8 @@ use crate::db::Database;
 use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::session::{CreateSessionRequest, SendCommandRequest, SessionManager, SetEnvRequest};
 use crate::term_grid::{self, TermGridLinkSummary};
+
+include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 
 const AUTH_COOKIE: &str = "aione_auth";
 
@@ -234,7 +235,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
         .merge(protected)
-        .nest_service("/assets", ServeDir::new("web/dist/assets"))
+        .route("/assets/*path", get(asset))
         .layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::mirror_request())
@@ -253,7 +254,7 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
-    let html = Html(include_str!("../web/dist/index.html"));
+    let html = Html(INDEX_HTML);
     if let Some(token) = query.token.as_deref() {
         if state.inner.auth.enabled && state.inner.auth.token_matches(token) {
             let cookie = format!(
@@ -264,6 +265,22 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
         }
     }
     html.into_response()
+}
+
+async fn asset(Path(path): Path<String>) -> Response {
+    let Some(asset) = EMBEDDED_ASSETS.iter().find(|asset| asset.path == path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mut response = Body::from(asset.bytes).into_response();
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    response
 }
 
 async fn auth_status(
