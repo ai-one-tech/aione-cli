@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import Search from 'lucide-react/dist/esm/icons/search'
+import Plus from 'lucide-react/dist/esm/icons/plus'
+import Unlink from 'lucide-react/dist/esm/icons/unlink'
 import X from 'lucide-react/dist/esm/icons/x'
 import Sun from 'lucide-react/dist/esm/icons/sun'
 import Moon from 'lucide-react/dist/esm/icons/moon'
@@ -19,6 +21,8 @@ import { DeletePm2Dialog } from './features/pm2/DeletePm2Dialog'
 import { Pm2FormDialog } from './features/pm2/Pm2FormDialog'
 import { Pm2LogsDialog } from './features/pm2/Pm2LogsDialog'
 import { Pm2Panel } from './features/pm2/Pm2Panel'
+import { DeleteTermGridLinkDialog } from './features/term-grid/DeleteTermGridLinkDialog'
+import { TermGridLinkDialog } from './features/term-grid/TermGridLinkDialog'
 import { actionMatchesSearch, actionPayload, formFromAction, groupName } from './lib/actions'
 import { api, apiUrl, authStatus, login, logout } from './lib/api'
 import { scrollElementToBottom } from './lib/logs'
@@ -33,14 +37,18 @@ import type {
   Pm2FormState,
   Pm2LogEvent,
   Pm2Process,
+  TermGridLink,
+  TermGridLinkFormState,
   ToastMessage,
   ToastTone,
 } from './types'
-import { emptyForm, emptyPm2Form } from './types'
+import { emptyForm, emptyPm2Form, emptyTermGridLinkForm } from './types'
 
 const emptyActions: ActionDefinition[] = []
 const emptyRuns: ActionRun[] = []
 const emptyPm2Processes: Pm2Process[] = []
+const emptyTermGridLinks: TermGridLink[] = []
+const emptyTermGridActions: ActionDefinition[] = []
 
 function errorMessage(err: unknown, fallback: string) {
   return err instanceof Error ? err.message : fallback
@@ -92,8 +100,19 @@ export function App() {
   const pm2Query = useQuery({
     queryKey: ['pm2-processes'],
     queryFn: ({ signal }) => api<Pm2Process[]>('/api/pm2/processes', { signal }),
-    enabled: isAuthenticated && activePanel === 'pm2',
-    refetchInterval: isAuthenticated && activePanel === 'pm2' ? 3000 : false,
+    enabled: isAuthenticated,
+    refetchInterval: isAuthenticated ? 3000 : false,
+  })
+  const termGridLinksQuery = useQuery({
+    queryKey: ['term-grid-links'],
+    queryFn: ({ signal }) => api<TermGridLink[]>('/api/term-grid/links', { signal }),
+    enabled: isAuthenticated,
+  })
+  const termGridActionsQuery = useQuery({
+    queryKey: ['term-grid-actions'],
+    queryFn: ({ signal }) => api<ActionDefinition[]>('/api/term-grid/actions', { signal }),
+    enabled: isAuthenticated,
+    refetchInterval: isAuthenticated ? 3000 : false,
   })
   const actionHistoryQuery = useQuery({
     queryKey: ['runs', historyAction?.id],
@@ -105,10 +124,21 @@ export function App() {
   const actions = actionsQuery.data ?? emptyActions
   const runs = runsQuery.data ?? emptyRuns
   const pm2Processes = pm2Query.data ?? emptyPm2Processes
+  const termGridLinks = termGridLinksQuery.data ?? emptyTermGridLinks
+  const termGridActions = termGridActionsQuery.data ?? emptyTermGridActions
+  const activeTermGridLinkId = activePanel.startsWith('term-grid:') ? activePanel.slice('term-grid:'.length) : null
+  const activeTermGridLink = termGridLinks.find((link) => link.id === activeTermGridLinkId) ?? null
+  const activeTermGridActions = activeTermGridLinkId
+    ? termGridActions.filter((action) => action.id.startsWith(`term-grid:${activeTermGridLinkId}:`))
+    : emptyTermGridActions
   const groups = useMemo(() => {
     const names = Array.from(new Set(actions.map((action) => groupName(action.group)))).sort()
     return names.length ? names : ['default']
   }, [actions])
+  const termGridGroups = useMemo(() => {
+    const names = Array.from(new Set(activeTermGridActions.map((action) => groupName(action.group)))).sort()
+    return names.length ? names : ['default']
+  }, [activeTermGridActions])
   const [selectedGroups, setSelectedGroups] = useState<string[]>([])
   const [selectedStatuses, setSelectedStatuses] = useState<ActionStatusFilter[]>([])
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
@@ -116,11 +146,15 @@ export function App() {
   const [editingAction, setEditingAction] = useState<ActionDefinition | null>(null)
   const [deletingAction, setDeletingAction] = useState<ActionDefinition | null>(null)
   const [creatingPm2, setCreatingPm2] = useState(false)
+  const [linkingTermGrid, setLinkingTermGrid] = useState(false)
+  const [deletingTermGridLink, setDeletingTermGridLink] = useState<TermGridLink | null>(null)
   const [deletingPm2, setDeletingPm2] = useState<Pm2Process | null>(null)
   const [selectedPm2Statuses, setSelectedPm2Statuses] = useState<string[]>([])
+  const [selectedPm2Namespaces, setSelectedPm2Namespaces] = useState<string[]>([])
   const [expandedPm2Process, setExpandedPm2Process] = useState<Pm2Process | null>(null)
   const [pm2LogsByProcess, setPm2LogsByProcess] = useState<Record<number, Pm2LogEvent[]>>({})
   const [pm2Form, setPm2Form] = useState<Pm2FormState>(emptyPm2Form)
+  const [termGridLinkForm, setTermGridLinkForm] = useState<TermGridLinkFormState>(emptyTermGridLinkForm)
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
   const [form, setForm] = useState<ActionFormState>(emptyForm)
   const [error, setError] = useState<string | null>(null)
@@ -139,10 +173,11 @@ export function App() {
 
   useEffect(() => {
     setSelectedGroups((current) => {
-      const next = current.filter((group) => groups.includes(group))
+      const availableGroups = activePanel.startsWith('term-grid:') ? termGridGroups : groups
+      const next = current.filter((group) => availableGroups.includes(group))
       return next.length === current.length ? current : next
     })
-  }, [groups])
+  }, [activePanel, groups, termGridGroups])
 
   const createMutation = useMutation({
     mutationFn: (payload: ReturnType<typeof actionPayload>) =>
@@ -181,7 +216,11 @@ export function App() {
   })
 
   const runMutation = useMutation({
-    mutationFn: (id: string) => api<ActionRun>(`/api/actions/${id}/run`, { method: 'POST', body: JSON.stringify({}) }),
+    mutationFn: (id: string) =>
+      api<ActionRun>(id.startsWith('term-grid:') ? `/api/term-grid/actions/${id}/run` : `/api/actions/${id}/run`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
     onSuccess: (run) => {
       setSelectedRunId(run.id)
       setSelectedActionId(run.action_id)
@@ -239,12 +278,50 @@ export function App() {
   const createPm2Mutation = useMutation({
     mutationFn: (payload: ReturnType<typeof pm2Payload>) =>
       api('/api/pm2/processes', { method: 'POST', body: JSON.stringify(payload) }),
-    onSuccess: () => {
+    onSuccess: (_, payload) => {
       setCreatingPm2(false)
       setPm2Form(emptyPm2Form)
+      const namespace = payload.namespace
+      if (namespace) {
+        setSelectedPm2Namespaces((current) =>
+          current.length && !current.includes(namespace) ? [...current, namespace] : current,
+        )
+      }
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
     },
     onError: (err) => setError(err instanceof Error ? err.message : 'Create PM2 task failed'),
+  })
+
+  const linkTermGridMutation = useMutation({
+    mutationFn: (payload: TermGridLinkFormState) =>
+      api<TermGridLink>('/api/term-grid/links', { method: 'POST', body: JSON.stringify(payload) }),
+    onSuccess: (link) => {
+      setLinkingTermGrid(false)
+      setTermGridLinkForm(emptyTermGridLinkForm)
+      setActivePanel(`term-grid:${link.id}`)
+      queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
+      queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
+    },
+    onError: (err) => setError(err instanceof Error ? err.message : 'Link TermGrid project failed'),
+  })
+
+  const deleteTermGridLinkMutation = useMutation({
+    mutationFn: (id: string) => api(`/api/term-grid/links/${id}`, { method: 'DELETE' }),
+    onSuccess: (_, id) => {
+      setDeletingTermGridLink(null)
+      setActivePanel((current) => (current === `term-grid:${id}` ? 'actions' : current))
+      setSelectedGroups([])
+      setSelectedStatuses([])
+      queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
+      queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
+      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      showToast('success', 'TermGrid link removed')
+    },
+    onError: (err) => {
+      const message = errorMessage(err, 'Remove TermGrid link failed')
+      setError(message)
+      showToast('error', message)
+    },
   })
 
   const pm2ActionMutation = useMutation({
@@ -324,6 +401,16 @@ export function App() {
     () => Array.from(new Set(pm2Processes.map((process) => process.status))).sort(),
     [pm2Processes],
   )
+  const pm2Namespaces = useMemo(
+    () => Array.from(new Set(pm2Processes.map((process) => process.namespace || 'default'))).sort(),
+    [pm2Processes],
+  )
+  useEffect(() => {
+    setSelectedPm2Namespaces((current) => {
+      const next = current.filter((namespace) => pm2Namespaces.includes(namespace))
+      return next.length === current.length ? current : next
+    })
+  }, [pm2Namespaces])
   const normalizedSearchQuery = searchQuery.trim().toLowerCase()
 
   const visibleActions = actions.filter((action) => {
@@ -336,7 +423,16 @@ export function App() {
 
   const visiblePm2Processes = pm2Processes.filter((process) => {
     const statusMatches = !selectedPm2Statuses.length || selectedPm2Statuses.includes(process.status)
-    return statusMatches && pm2ProcessMatchesSearch(process, normalizedSearchQuery)
+    const namespace = process.namespace || 'default'
+    const namespaceMatches = !selectedPm2Namespaces.length || selectedPm2Namespaces.includes(namespace)
+    return statusMatches && namespaceMatches && pm2ProcessMatchesSearch(process, normalizedSearchQuery)
+  })
+  const visibleTermGridActions = activeTermGridActions.filter((action) => {
+    const group = groupName(action.group)
+    const status = latestRun(action.id)?.status ?? 'not_run'
+    const groupMatches = !selectedGroups.length || selectedGroups.includes(group)
+    const statusMatches = !selectedStatuses.length || selectedStatuses.includes(status)
+    return groupMatches && statusMatches && actionMatchesSearch(action, normalizedSearchQuery)
   })
   const visiblePm2ProcessIds = visiblePm2Processes.map((process) => process.id).join(',')
   const actionLogScrollKey = visibleActions
@@ -408,6 +504,12 @@ export function App() {
     setSelectedPm2Statuses((current) => (current.includes(status) ? current.filter((item) => item !== status) : [...current, status]))
   }
 
+  function togglePm2Namespace(namespace: string) {
+    setSelectedPm2Namespaces((current) =>
+      current.includes(namespace) ? current.filter((item) => item !== namespace) : [...current, namespace],
+    )
+  }
+
   function scrollLogToBottom(actionId: string) {
     stickyLogRefs.current[actionId] = true
     scrollElementToBottom(logRefs.current[actionId])
@@ -428,7 +530,13 @@ export function App() {
   function openCreatePm2() {
     setError(null)
     setCreatingPm2(true)
-    setPm2Form(emptyPm2Form)
+    setPm2Form({ ...emptyPm2Form, namespace: selectedPm2Namespaces[0] ?? '' })
+  }
+
+  function openLinkTermGrid() {
+    setError(null)
+    setLinkingTermGrid(true)
+    setTermGridLinkForm(emptyTermGridLinkForm)
   }
 
   function openEdit(action: ActionDefinition) {
@@ -454,6 +562,12 @@ export function App() {
     createPm2Mutation.mutate(pm2Payload(pm2Form))
   }
 
+  function submitTermGridLinkForm(event: React.FormEvent) {
+    event.preventDefault()
+    setError(null)
+    linkTermGridMutation.mutate({ path: termGridLinkForm.path.trim() })
+  }
+
   const loginMutation = useMutation({
     mutationFn: (token: string) => login(token),
     onSuccess: () => {
@@ -463,6 +577,8 @@ export function App() {
       queryClient.invalidateQueries({ queryKey: ['actions'] })
       queryClient.invalidateQueries({ queryKey: ['action-runs'] })
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
+      queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
+      queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
     },
     onError: (err) => setError(errorMessage(err, 'Login failed')),
   })
@@ -479,6 +595,8 @@ export function App() {
       queryClient.removeQueries({ queryKey: ['actions'] })
       queryClient.removeQueries({ queryKey: ['action-runs'] })
       queryClient.removeQueries({ queryKey: ['pm2-processes'] })
+      queryClient.removeQueries({ queryKey: ['term-grid-links'] })
+      queryClient.removeQueries({ queryKey: ['term-grid-actions'] })
     },
     onError: (err) => setError(errorMessage(err, 'Logout failed')),
   })
@@ -603,6 +721,28 @@ export function App() {
               {runningPm2Count}
             </span>
           </TabsTrigger>
+          {termGridLinks.map((link) => {
+            const runningCount = termGridActions
+              .filter((action) => action.id.startsWith(`term-grid:${link.id}:`))
+              .filter((action) => latestRun(action.id)?.status === 'running').length
+            return (
+              <TabsTrigger
+                key={link.id}
+                active={activePanel === `term-grid:${link.id}`}
+                className="relative pr-6"
+                onClick={() => setActivePanel(`term-grid:${link.id}`)}
+                title={link.path}
+              >
+                {link.name}
+                <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-cyan-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-cyan-300 dark:text-slate-950">
+                  {runningCount}
+                </span>
+              </TabsTrigger>
+            )
+          })}
+          <Button variant="outline" className="h-9 w-11 px-0" onClick={openLinkTermGrid} aria-label="Link TermGrid project" title="Link TermGrid project">
+            <Plus className="h-4 w-4" />
+          </Button>
         </TabsList>
 
         {activePanel === 'actions' && (
@@ -650,7 +790,9 @@ export function App() {
           <Pm2Panel
             visibleProcesses={visiblePm2Processes}
             pm2Statuses={pm2Statuses}
+            pm2Namespaces={pm2Namespaces}
             selectedStatuses={selectedPm2Statuses}
+            selectedNamespaces={selectedPm2Namespaces}
             pm2LoadFailed={pm2Query.isError}
             logsByProcess={pm2LogsByProcess}
             pm2LogRefs={pm2LogRefs}
@@ -664,6 +806,8 @@ export function App() {
             onOpenCreate={openCreatePm2}
             onToggleStatus={togglePm2Status}
             onClearStatuses={() => setSelectedPm2Statuses([])}
+            onToggleNamespace={togglePm2Namespace}
+            onClearNamespaces={() => setSelectedPm2Namespaces([])}
             onAction={(id, action) => pm2ActionMutation.mutate({ id, action })}
             onDelete={(process) => {
               setError(null)
@@ -675,6 +819,61 @@ export function App() {
               flushPm2ProcessLogsMutation.mutate(processId)
             }}
             onExpandLogs={setExpandedPm2Process}
+          />
+        )}
+
+        {activePanel.startsWith('term-grid:') && (
+          <ActionsPanel
+            actions={activeTermGridActions}
+            visibleActions={visibleTermGridActions}
+            groups={termGridGroups}
+            selectedGroups={selectedGroups}
+            selectedStatuses={selectedStatuses}
+            actionsLoadFailed={termGridActionsQuery.isError}
+            logRefs={logRefs}
+            stickyLogRefs={stickyLogRefs}
+            clearLogsPending={clearLogsMutation.isPending}
+            latestRun={latestRun}
+            onOpenCreate={openLinkTermGrid}
+            onToggleGroup={toggleGroup}
+            onClearGroups={() => setSelectedGroups([])}
+            onToggleStatus={toggleStatus}
+            onClearStatuses={() => setSelectedStatuses([])}
+            onSelectAction={(action, run) => {
+              setSelectedActionId(action.id)
+              if (run) setSelectedRunId(run.id)
+            }}
+            onEditAction={() => undefined}
+            onDeleteAction={() => undefined}
+            onRunAction={(actionId) => runMutation.mutate(actionId)}
+            onRestartAction={(action, run) => {
+              run ? restartMutation.mutate(run.id) : runMutation.mutate(action.id)
+            }}
+            onStopRun={(runId) => stopMutation.mutate(runId)}
+            onScrollLogToBottom={scrollLogToBottom}
+            onClearLogs={(actionId, runId) => {
+              stickyLogRefs.current[actionId] = true
+              clearLogsMutation.mutate(runId)
+            }}
+            onExpandLogs={(runId) => setExpandedRunId(runId)}
+            onOpenHistory={(action) => setHistoryAction(action)}
+            readOnly
+            title={activeTermGridLink ? `TermGrid: ${activeTermGridLink.name}` : 'TermGrid'}
+            description={activeTermGridLink ? activeTermGridLink.path : 'Linked .term-grid scripts.'}
+            headerAction={
+              activeTermGridLink ? (
+                <Button
+                  variant="destructive"
+                  onClick={() => {
+                    setError(null)
+                    setDeletingTermGridLink(activeTermGridLink)
+                  }}
+                >
+                  <Unlink className="h-4 w-4" />
+                  解除关联
+                </Button>
+              ) : null
+            }
           />
         )}
       </section>
@@ -718,6 +917,22 @@ export function App() {
         onClose={() => setCreatingPm2(false)}
         onSubmit={submitPm2Form}
         onFormChange={setPm2Form}
+      />
+      <TermGridLinkDialog
+        open={linkingTermGrid}
+        form={termGridLinkForm}
+        error={error}
+        isSaving={linkTermGridMutation.isPending}
+        onClose={() => setLinkingTermGrid(false)}
+        onSubmit={submitTermGridLinkForm}
+        onFormChange={setTermGridLinkForm}
+      />
+      <DeleteTermGridLinkDialog
+        link={deletingTermGridLink}
+        error={error}
+        isDeleting={deleteTermGridLinkMutation.isPending}
+        onClose={() => setDeletingTermGridLink(null)}
+        onConfirm={(link) => deleteTermGridLinkMutation.mutate(link.id)}
       />
       <Pm2LogsDialog
         process={expandedPm2Process}

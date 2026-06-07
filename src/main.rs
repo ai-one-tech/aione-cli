@@ -3,12 +3,14 @@ mod api;
 mod command;
 mod config;
 mod db;
+mod env_file;
 mod parser;
 mod pm2;
 mod service;
 mod session;
 mod shell;
 mod templates;
+mod term_grid;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -169,6 +171,7 @@ async fn serve(
     let auth_token = resolve_auth_token(auth_token);
     let printed_auth_token = auth_token.clone();
     let state = api::AppState::new(config, database, auth_token).await?;
+    let shutdown_state = state.clone();
     let app = api::router(state).layer(TraceLayer::new_for_http());
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -179,8 +182,35 @@ async fn serve(
         println!("web ui: http://{local_addr}/?token={}", url_encode(&token));
         println!("api auth: Authorization: Bearer {token}");
     }
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(shutdown_state))
+        .await?;
     Ok(())
+}
+
+async fn shutdown_signal(state: api::AppState) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            let _ = signal.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+
+    state.shutdown().await;
 }
 
 fn resolve_auth_token(auth_token: Option<String>) -> Option<String> {

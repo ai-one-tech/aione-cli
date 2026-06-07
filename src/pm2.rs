@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 pub struct Pm2Process {
     pub id: i64,
     pub name: String,
+    pub namespace: String,
     pub status: String,
     pub cpu: f64,
     pub memory: u64,
@@ -28,6 +29,8 @@ pub struct Pm2Process {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Pm2StartRequest {
     pub name: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     pub command: String,
@@ -222,6 +225,15 @@ fn build_start_args(req: &Pm2StartRequest) -> anyhow::Result<Vec<String>> {
         "--name".to_string(),
         name.to_string(),
     ];
+    if let Some(namespace) = req
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        args.push("--namespace".to_string());
+        args.push(namespace.to_string());
+    }
     if let Some(cwd) = &req.cwd {
         args.push("--cwd".to_string());
         args.push(cwd.display().to_string());
@@ -249,6 +261,13 @@ fn parse_process(value: &Value) -> Pm2Process {
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("unknown")
+            .to_string(),
+        namespace: env
+            .get("namespace")
+            .or_else(|| value.get("namespace"))
+            .and_then(Value::as_str)
+            .filter(|namespace| !namespace.trim().is_empty())
+            .unwrap_or("default")
             .to_string(),
         cpu: monit.get("cpu").and_then(Value::as_f64).unwrap_or(0.0),
         memory: monit.get("memory").and_then(Value::as_u64).unwrap_or(0),
@@ -284,6 +303,7 @@ mod tests {
                 "monit": { "cpu": 1.5, "memory": 1048576 },
                 "pm2_env": {
                   "status": "online",
+                  "namespace": "backend",
                   "restart_time": 2,
                   "pm_uptime": 1710000000000,
                   "pm_cwd": "/srv/app",
@@ -300,6 +320,7 @@ mod tests {
             Pm2Process {
                 id: 3,
                 name: "api".into(),
+                namespace: "backend".into(),
                 status: "online".into(),
                 cpu: 1.5,
                 memory: 1048576,
@@ -316,6 +337,7 @@ mod tests {
     fn builds_start_args_without_shell_concatenation() {
         let args = build_start_args(&Pm2StartRequest {
             name: "web api".into(),
+            namespace: Some("frontend".into()),
             cwd: Some(PathBuf::from("/srv/web")),
             command: "npm run dev -- --port 3000".into(),
         })
@@ -328,6 +350,8 @@ mod tests {
                 "sh",
                 "--name",
                 "web api",
+                "--namespace",
+                "frontend",
                 "--cwd",
                 "/srv/web",
                 "--",
@@ -341,6 +365,7 @@ mod tests {
     fn validates_start_request() {
         let err = build_start_args(&Pm2StartRequest {
             name: " ".into(),
+            namespace: None,
             cwd: None,
             command: "npm start".into(),
         })
@@ -349,6 +374,7 @@ mod tests {
 
         let err = build_start_args(&Pm2StartRequest {
             name: "api".into(),
+            namespace: None,
             cwd: None,
             command: " ".into(),
         })

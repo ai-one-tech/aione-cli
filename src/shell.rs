@@ -37,6 +37,17 @@ fn shell_script_args(script: &str) -> Vec<&str> {
     }
 }
 
+pub fn supervised_script(script: &str) -> String {
+    if cfg!(windows) {
+        script.to_string()
+    } else {
+        format!(
+            "trap 'trap - TERM INT HUP; kill -TERM -- -$$ 2>/dev/null' TERM INT HUP\n{}",
+            script
+        )
+    }
+}
+
 fn interactive_shell_args() -> Vec<&'static str> {
     if cfg!(windows) {
         Vec::new()

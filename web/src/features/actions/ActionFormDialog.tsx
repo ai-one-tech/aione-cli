@@ -45,6 +45,10 @@ export function ActionFormDialog({
           <Textarea value={form.envText} onChange={(event) => onFormChange({ ...form, envText: event.target.value })} placeholder={'KEY=value\nPORT=3000'} />
         </label>
         <label className="space-y-1 text-sm text-muted-foreground">
+          <span>Environment File</span>
+          <Input value={form.envFile} onChange={(event) => onFormChange({ ...form, envFile: event.target.value })} placeholder=".env.local" />
+        </label>
+        <label className="space-y-1 text-sm text-muted-foreground">
           <span>Operation Type</span>
           <Input value="shell" disabled />
         </label>

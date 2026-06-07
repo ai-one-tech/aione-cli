@@ -33,6 +33,8 @@ pub struct AppConfig {
     pub auth: AuthConfig,
     #[serde(default)]
     pub commands: Vec<CommandDefinition>,
+    #[serde(default)]
+    pub term_grid_links: Vec<TermGridLink>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -57,11 +59,22 @@ pub struct CommandDefinition {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_file: Option<PathBuf>,
+    #[serde(default)]
+    pub env_files: Vec<PathBuf>,
     pub command: String,
     #[serde(default)]
     pub params: BTreeMap<String, ParamDefinition>,
     #[serde(default)]
     pub parser: ParserDefinition,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TermGridLink {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,10 +174,17 @@ mod tests {
         let (_, mut config) = load_config(Some(path.clone())).unwrap();
         assert_eq!(config.commands[0].action_type, ActionType::Shell);
         config.commands[0].env.insert("A".into(), "B".into());
+        config.commands[0].env_file = Some(PathBuf::from(".env"));
+        config.commands[0].env_files = vec![PathBuf::from(".env.local")];
         save_config(&path, &config).unwrap();
 
         let (_, saved) = load_config(Some(path)).unwrap();
         assert_eq!(saved.commands[0].action_type, ActionType::Shell);
         assert_eq!(saved.commands[0].env["A"], "B");
+        assert_eq!(saved.commands[0].env_file, Some(PathBuf::from(".env")));
+        assert_eq!(
+            saved.commands[0].env_files,
+            vec![PathBuf::from(".env.local")]
+        );
     }
 }

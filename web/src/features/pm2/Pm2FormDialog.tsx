@@ -31,6 +31,14 @@ export function Pm2FormDialog({
           <Input value={form.name} onChange={(event) => onFormChange({ ...form, name: event.target.value })} required />
         </label>
         <label className="space-y-1 text-sm text-muted-foreground">
+          <span>Namespace</span>
+          <Input
+            value={form.namespace}
+            onChange={(event) => onFormChange({ ...form, namespace: event.target.value })}
+            placeholder="default"
+          />
+        </label>
+        <label className="space-y-1 text-sm text-muted-foreground">
           <span>Working Directory</span>
           <Input value={form.cwd} onChange={(event) => onFormChange({ ...form, cwd: event.target.value })} placeholder="/path/to/project" />
         </label>

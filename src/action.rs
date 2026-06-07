@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::command::{render_command, RunResponse};
 use crate::config::CommandDefinition;
 use crate::db::Database;
+use crate::env_file;
 use crate::parser;
 use crate::shell;
 
@@ -127,10 +128,15 @@ impl ActionRunManager {
 
         let rendered_command = render_command(&action, &request.params)?;
         let cwd = request.cwd.or_else(|| action.cwd.clone());
-        let mut env = action.env.clone();
+        let mut env = env_file::load_env_files(&action.env_files, cwd.as_deref())?;
+        env.extend(env_file::load_env_file(
+            action.env_file.as_deref(),
+            cwd.as_deref(),
+        )?);
+        env.extend(action.env.clone());
         env.extend(request.env);
 
-        let mut cmd = shell::command(&rendered_command);
+        let mut cmd = shell::command(&shell::supervised_script(&rendered_command));
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -277,6 +283,49 @@ impl ActionRunManager {
         Ok(())
     }
 
+    pub async fn stop_actions_and_wait(&self, action_ids: &[String]) -> anyhow::Result<()> {
+        let active = self.active_by_action.read().await;
+        let run_ids = action_ids
+            .iter()
+            .filter_map(|action_id| active.get(action_id).cloned())
+            .collect::<Vec<_>>();
+        drop(active);
+        self.stop_run_ids_and_wait(&run_ids).await
+    }
+
+    pub async fn stop_all(&self) {
+        let run_ids = self
+            .active_by_action
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let _ = self.stop_run_ids_and_wait(&run_ids).await;
+    }
+
+    async fn stop_run_ids_and_wait(&self, run_ids: &[String]) -> anyhow::Result<()> {
+        for run_id in run_ids {
+            let _ = self.stop(run_id).await;
+        }
+        for _ in 0..100 {
+            let mut all_terminal = true;
+            for run_id in run_ids {
+                if let Some(run) = self.runs.read().await.get(run_id).cloned() {
+                    if !run.meta.read().await.status.is_terminal() {
+                        all_terminal = false;
+                        break;
+                    }
+                }
+            }
+            if all_terminal {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::bail!("timed out waiting for actions to stop");
+    }
+
     pub async fn subscribe(
         &self,
         run_id: &str,
@@ -383,7 +432,26 @@ fn spawn_waiter(
 #[cfg(unix)]
 fn configure_action_process(cmd: &mut Command) {
     cmd.process_group(0);
+    configure_parent_death_signal(cmd);
 }
+
+#[cfg(target_os = "linux")]
+fn configure_parent_death_signal(cmd: &mut Command) {
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() == 1 {
+                libc::kill(libc::getpid(), libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn configure_parent_death_signal(_cmd: &mut Command) {}
 
 #[cfg(not(unix))]
 fn configure_action_process(_cmd: &mut Command) {}
@@ -517,6 +585,8 @@ mod tests {
             description: String::new(),
             cwd: None,
             env: BTreeMap::new(),
+            env_file: None,
+            env_files: Vec::new(),
             command: command.into(),
             params: BTreeMap::new(),
             parser: ParserDefinition::Raw,

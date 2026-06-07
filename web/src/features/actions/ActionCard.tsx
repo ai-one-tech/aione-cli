@@ -32,6 +32,7 @@ export function ActionCard({
   onClearLogs,
   onExpandLogs,
   onOpenHistory,
+  readOnly = false,
 }: {
   action: ActionDefinition
   run?: ActionRun
@@ -48,6 +49,7 @@ export function ActionCard({
   onClearLogs: (actionId: string, runId: string) => void
   onExpandLogs: (runId: string) => void
   onOpenHistory: (action: ActionDefinition) => void
+  readOnly?: boolean
 }) {
   const status = run?.status ?? 'not_run'
   const isRunning = status === 'running'
@@ -62,34 +64,39 @@ export function ActionCard({
         </div>
         <div className="flex shrink-0 items-center gap-1">
           <Badge tone={statusTone(status)}>{status}</Badge>
-          <Button
-            variant="ghost"
-            className="h-8 w-8 px-0"
-            onClick={(event) => {
-              event.stopPropagation()
-              onEdit(action)
-            }}
-            aria-label="Edit action"
-          >
-            <Pencil className="h-4 w-4" />
-          </Button>
-          <Button
-            variant="ghost"
-            className="h-8 w-8 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
-            onClick={(event) => {
-              event.stopPropagation()
-              onDelete(action)
-            }}
-            aria-label="Delete action"
-          >
-            <Trash2 className="h-4 w-4" />
-          </Button>
+          {!readOnly && (
+            <>
+              <Button
+                variant="ghost"
+                className="h-8 w-8 px-0"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onEdit(action)
+                }}
+                aria-label="Edit action"
+              >
+                <Pencil className="h-4 w-4" />
+              </Button>
+              <Button
+                variant="ghost"
+                className="h-8 w-8 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onDelete(action)
+                }}
+                aria-label="Delete action"
+              >
+                <Trash2 className="h-4 w-4" />
+              </Button>
+            </>
+          )}
         </div>
       </div>
       <pre className="max-h-16 shrink-0 overflow-hidden rounded-md bg-muted p-3 text-xs text-muted-foreground">{action.command}</pre>
       <div className="grid shrink-0 gap-1 text-xs text-muted-foreground sm:grid-cols-2">
         <p className="truncate">cwd: {action.cwd || '-'}</p>
         <p className="truncate">env: {Object.keys(action.env ?? {}).length ? Object.keys(action.env).join(', ') : '-'}</p>
+        <p className="truncate sm:col-span-2">env file: {[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}</p>
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-2">

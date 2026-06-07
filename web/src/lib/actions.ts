@@ -16,6 +16,7 @@ export function formFromAction(action?: ActionDefinition): ActionFormState {
     envText: Object.entries(action.env ?? {})
       .map(([key, value]) => `${key}=${value}`)
       .join('\n'),
+    envFile: action.env_file ?? '',
     command: action.command,
   }
 }
@@ -40,6 +41,7 @@ export function actionPayload(form: ActionFormState) {
     group: groupName(form.group),
     cwd: form.cwd.trim() || undefined,
     env: envFromText(form.envText),
+    env_file: form.envFile.trim() || undefined,
     type: 'shell',
     command: form.command,
   }
@@ -60,5 +62,5 @@ function matchesSearch(values: Array<number | string | undefined>, query: string
 
 export function actionMatchesSearch(action: ActionDefinition, query: string) {
   const envValues = Object.entries(action.env ?? {}).flatMap(([key, value]) => [key, value])
-  return matchesSearch([action.name, action.id, action.command, action.cwd, ...envValues], query)
+  return matchesSearch([action.name, action.id, action.command, action.cwd, action.env_file, ...(action.env_files ?? []), ...envValues], query)
 }

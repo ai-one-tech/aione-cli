@@ -1,4 +1,5 @@
-import type { MutableRefObject } from 'react'
+import type { MutableRefObject, ReactNode } from 'react'
+import FilterX from 'lucide-react/dist/esm/icons/filter-x'
 import Plus from 'lucide-react/dist/esm/icons/plus'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
@@ -33,6 +34,10 @@ export function ActionsPanel({
   onClearLogs,
   onExpandLogs,
   onOpenHistory,
+  readOnly = false,
+  title = 'Actions',
+  description = 'Configured shell actions and their latest logs.',
+  headerAction,
 }: {
   actions: ActionDefinition[]
   visibleActions: ActionDefinition[]
@@ -59,29 +64,44 @@ export function ActionsPanel({
   onClearLogs: (actionId: string, runId: string) => void
   onExpandLogs: (runId: string) => void
   onOpenHistory: (action: ActionDefinition) => void
+  readOnly?: boolean
+  title?: string
+  description?: string
+  headerAction?: ReactNode
 }) {
+  const clearGroupsActive = selectedGroups.length > 0
+  const clearStatusesActive = selectedStatuses.length > 0
+
   return (
     <section className="space-y-4 pb-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold">Actions</h2>
-          <p className="text-xs text-muted-foreground">Configured shell actions and their latest logs.</p>
+          <h2 className="text-lg font-semibold">{title}</h2>
+          <p className="text-xs text-muted-foreground">{description}</p>
         </div>
-        <Button onClick={onOpenCreate}>
-          <Plus className="h-4 w-4" />
-          Add Action
-        </Button>
+        {headerAction}
+        {!readOnly && !headerAction && (
+          <Button onClick={onOpenCreate}>
+            <Plus className="h-4 w-4" />
+            Add Action
+          </Button>
+        )}
       </div>
 
       <section className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-2">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex h-7 items-center justify-between gap-3">
             <h3 className="text-sm font-medium">分组</h3>
-            {selectedGroups.length > 0 && (
-              <Button variant="ghost" className="h-7 px-2 text-xs" onClick={onClearGroups}>
-                Clear
-              </Button>
-            )}
+            <Button
+              variant="ghost"
+              className={clearGroupsActive ? 'h-7 w-7 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-7 w-7 px-0'}
+              onClick={onClearGroups}
+              disabled={!clearGroupsActive}
+              aria-label="清除分组筛选"
+              title="清除分组筛选"
+            >
+              <FilterX className="h-4 w-4" />
+            </Button>
           </div>
           <div className="flex flex-wrap gap-2">
             {groups.map((group) => (
@@ -96,13 +116,20 @@ export function ActionsPanel({
           </div>
         </div>
         <div className="space-y-2">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex h-7 items-center justify-between gap-3">
             <h3 className="text-sm font-medium">运行状态</h3>
-            {selectedStatuses.length > 0 && (
-              <Button variant="ghost" className="h-7 px-2 text-xs" onClick={onClearStatuses}>
-                Clear
-              </Button>
-            )}
+            <Button
+              variant="ghost"
+              className={
+                clearStatusesActive ? 'h-7 w-7 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-7 w-7 px-0'
+              }
+              onClick={onClearStatuses}
+              disabled={!clearStatusesActive}
+              aria-label="清除运行状态筛选"
+              title="清除运行状态筛选"
+            >
+              <FilterX className="h-4 w-4" />
+            </Button>
           </div>
           <div className="flex flex-wrap gap-2">
             {statusFilters.map((status) => (
@@ -137,6 +164,7 @@ export function ActionsPanel({
             onClearLogs={onClearLogs}
             onExpandLogs={onExpandLogs}
             onOpenHistory={onOpenHistory}
+            readOnly={readOnly}
           />
         ))}
         {!visibleActions.length && (

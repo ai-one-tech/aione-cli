@@ -6,8 +6,8 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
-use axum::http::{Method, StatusCode};
 use axum::http::{HeaderMap, Request};
+use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -27,6 +27,7 @@ use crate::config::{self, ActionType, AppConfig, CommandDefinition, ParserDefini
 use crate::db::Database;
 use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::session::{CreateSessionRequest, SendCommandRequest, SessionManager, SetEnvRequest};
+use crate::term_grid::{self, TermGridLinkSummary};
 
 const AUTH_COOKIE: &str = "aione_auth";
 
@@ -98,6 +99,8 @@ pub struct ActionDefinitionRequest {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_file: Option<PathBuf>,
     #[serde(
         default = "default_action_type",
         rename = "type",
@@ -105,6 +108,11 @@ pub struct ActionDefinitionRequest {
     )]
     pub action_type: ActionType,
     pub command: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LinkTermGridRequest {
+    pub path: PathBuf,
 }
 
 fn default_action_type() -> ActionType {
@@ -135,6 +143,10 @@ impl AppState {
                 auth,
             }),
         })
+    }
+
+    pub async fn shutdown(&self) {
+        self.inner.action_runs.stop_all().await;
     }
 }
 
@@ -176,6 +188,13 @@ pub fn router(state: AppState) -> Router {
             get(get_action).put(update_action).delete(delete_action),
         )
         .route("/api/actions/:id/run", post(run_action))
+        .route(
+            "/api/term-grid/links",
+            get(list_term_grid_links).post(link_term_grid_project),
+        )
+        .route("/api/term-grid/links/:id", delete(delete_term_grid_link))
+        .route("/api/term-grid/actions", get(list_term_grid_actions))
+        .route("/api/term-grid/actions/:id/run", post(run_term_grid_action))
         .route("/api/action-runs", get(list_action_runs))
         .route("/api/action-runs/:id", get(get_action_run))
         .route("/api/action-runs/:id/stop", post(stop_action_run))
@@ -555,6 +574,88 @@ async fn run_action(
     Ok(Json(state.inner.action_runs.run(action, req).await?))
 }
 
+async fn list_term_grid_links(State(state): State<AppState>) -> Json<Vec<TermGridLinkSummary>> {
+    let config = state.inner.config.read().await;
+    Json(
+        config
+            .term_grid_links
+            .iter()
+            .map(term_grid::summarize_link)
+            .collect(),
+    )
+}
+
+async fn link_term_grid_project(
+    State(state): State<AppState>,
+    Json(req): Json<LinkTermGridRequest>,
+) -> Result<Json<TermGridLinkSummary>, ApiError> {
+    let mut config = state.inner.config.write().await;
+    let link = term_grid::new_link(req.path)?;
+    if config
+        .term_grid_links
+        .iter()
+        .any(|existing| existing.path == link.path)
+    {
+        return Err(ApiError::bad_request("term-grid project is already linked"));
+    }
+    let summary = term_grid::summarize_link(&link);
+    config.term_grid_links.push(link);
+    config::save_config(&state.inner.paths.config, &config)?;
+    Ok(Json(summary))
+}
+
+async fn delete_term_grid_link(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let actions = {
+        let config = state.inner.config.read().await;
+        let link = config
+            .term_grid_links
+            .iter()
+            .find(|link| link.id == id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("term-grid link not found"))?;
+        term_grid::actions_for_link(&link)?
+    };
+    let action_ids = actions
+        .into_iter()
+        .map(|action| action.id)
+        .collect::<Vec<_>>();
+    state
+        .inner
+        .action_runs
+        .stop_actions_and_wait(&action_ids)
+        .await?;
+
+    let mut config = state.inner.config.write().await;
+    let len_before = config.term_grid_links.len();
+    config.term_grid_links.retain(|link| link.id != id);
+    if config.term_grid_links.len() == len_before {
+        return Err(ApiError::not_found("term-grid link not found"));
+    }
+    config::save_config(&state.inner.paths.config, &config)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_term_grid_actions(State(state): State<AppState>) -> Json<Vec<CommandDefinition>> {
+    let config = state.inner.config.read().await;
+    Json(term_grid::actions_for_links(&config.term_grid_links))
+}
+
+async fn run_term_grid_action(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ActionRunRequest>,
+) -> Result<Json<crate::action::ActionRunSnapshot>, ApiError> {
+    let action = {
+        let config = state.inner.config.read().await;
+        term_grid::find_action(&config.term_grid_links, &id)?
+            .ok_or_else(|| ApiError::not_found("term-grid action not found"))?
+    };
+    Ok(Json(state.inner.action_runs.run(action, req).await?))
+}
+
 async fn list_action_runs(
     State(state): State<AppState>,
 ) -> Json<Vec<crate::action::ActionRunSnapshot>> {
@@ -598,12 +699,17 @@ async fn restart_action_run(
     }
     let action = {
         let config = state.inner.config.read().await;
-        config
+        if let Some(action) = config
             .commands
             .iter()
             .find(|cmd| cmd.id == action_id)
             .cloned()
-            .ok_or_else(|| ApiError::not_found("action not found"))?
+        {
+            action
+        } else {
+            term_grid::find_action(&config.term_grid_links, &action_id)?
+                .ok_or_else(|| ApiError::not_found("action not found"))?
+        }
     };
     Ok(Json(
         state
@@ -857,6 +963,8 @@ fn action_from_request(
             .unwrap_or_default(),
         cwd: req.cwd,
         env: req.env,
+        env_file: req.env_file,
+        env_files: Vec::new(),
         command: req.command,
         params: existing
             .as_ref()

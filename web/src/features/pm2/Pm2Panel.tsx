@@ -1,5 +1,6 @@
 import type { MutableRefObject } from 'react'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
+import FilterX from 'lucide-react/dist/esm/icons/filter-x'
 import Plus from 'lucide-react/dist/esm/icons/plus'
 import Save from 'lucide-react/dist/esm/icons/save'
 import { Button } from '../../components/ui/button'
@@ -11,7 +12,9 @@ import { Pm2ProcessCard } from './Pm2ProcessCard'
 export function Pm2Panel({
   visibleProcesses,
   pm2Statuses,
+  pm2Namespaces,
   selectedStatuses,
+  selectedNamespaces,
   pm2LoadFailed,
   logsByProcess,
   pm2LogRefs,
@@ -25,6 +28,8 @@ export function Pm2Panel({
   onOpenCreate,
   onToggleStatus,
   onClearStatuses,
+  onToggleNamespace,
+  onClearNamespaces,
   onAction,
   onDelete,
   onScrollLogToBottom,
@@ -33,7 +38,9 @@ export function Pm2Panel({
 }: {
   visibleProcesses: Pm2Process[]
   pm2Statuses: string[]
+  pm2Namespaces: string[]
   selectedStatuses: string[]
+  selectedNamespaces: string[]
   pm2LoadFailed: boolean
   logsByProcess: Record<number, Pm2LogEvent[]>
   pm2LogRefs: MutableRefObject<Record<number, HTMLDivElement | null>>
@@ -47,12 +54,17 @@ export function Pm2Panel({
   onOpenCreate: () => void
   onToggleStatus: (status: string) => void
   onClearStatuses: () => void
+  onToggleNamespace: (namespace: string) => void
+  onClearNamespaces: () => void
   onAction: (id: number, action: 'start' | 'stop' | 'restart' | 'reload') => void
   onDelete: (process: Pm2Process) => void
   onScrollLogToBottom: (processId: number) => void
   onClearProcessLogs: (processId: number) => void
   onExpandLogs: (process: Pm2Process) => void
 }) {
+  const clearNamespacesActive = selectedNamespaces.length > 0
+  const clearStatusesActive = selectedStatuses.length > 0
+
   return (
     <section className="space-y-4 pb-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -78,13 +90,48 @@ export function Pm2Panel({
 
       <section className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-2">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex h-7 items-center justify-between gap-3">
+            <h3 className="text-sm font-medium">空间</h3>
+            <Button
+              variant="ghost"
+              className={
+                clearNamespacesActive ? 'h-7 w-7 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-7 w-7 px-0'
+              }
+              onClick={onClearNamespaces}
+              disabled={!clearNamespacesActive}
+              aria-label="清除空间筛选"
+              title="清除空间筛选"
+            >
+              <FilterX className="h-4 w-4" />
+            </Button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {(pm2Namespaces.length ? pm2Namespaces : ['default']).map((namespace) => (
+              <label
+                key={namespace}
+                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+              >
+                <Checkbox checked={selectedNamespaces.includes(namespace)} onChange={() => onToggleNamespace(namespace)} />
+                <span>{namespace}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+        <div className="space-y-2">
+          <div className="flex h-7 items-center justify-between gap-3">
             <h3 className="text-sm font-medium">进程状态</h3>
-            {selectedStatuses.length > 0 && (
-              <Button variant="ghost" className="h-7 px-2 text-xs" onClick={onClearStatuses}>
-                Clear
-              </Button>
-            )}
+            <Button
+              variant="ghost"
+              className={
+                clearStatusesActive ? 'h-7 w-7 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-7 w-7 px-0'
+              }
+              onClick={onClearStatuses}
+              disabled={!clearStatusesActive}
+              aria-label="清除进程状态筛选"
+              title="清除进程状态筛选"
+            >
+              <FilterX className="h-4 w-4" />
+            </Button>
           </div>
           <div className="flex flex-wrap gap-2">
             {(pm2Statuses.length ? pm2Statuses : ['online', 'stopped', 'errored']).map((status) => (

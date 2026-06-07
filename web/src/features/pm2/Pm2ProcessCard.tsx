@@ -47,7 +47,9 @@ export function Pm2ProcessCard({
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <h2 className="truncate text-base font-semibold">{process.name}</h2>
-          <p className="mt-1 truncate text-xs text-muted-foreground">pm_id: {process.id}</p>
+          <p className="mt-1 truncate text-xs text-muted-foreground">
+            pm_id: {process.id} · namespace: {process.namespace || 'default'}
+          </p>
         </div>
         <div className="flex shrink-0 items-center gap-1">
           <Badge tone={pm2Tone(process.status)}>{process.status}</Badge>
@@ -68,6 +70,7 @@ export function Pm2ProcessCard({
         <p className="truncate">memory: {formatBytes(process.memory)}</p>
         <p className="truncate">restarts: {process.restarts}</p>
         <p className="truncate">uptime: {formatUptime(process.uptime)}</p>
+        <p className="truncate sm:col-span-2">namespace: {process.namespace || 'default'}</p>
         <p className="truncate sm:col-span-2">cwd: {process.cwd || '-'}</p>
         <p className="truncate sm:col-span-2">script: {process.script || '-'}</p>
         <p className="truncate sm:col-span-2">interpreter: {process.interpreter || '-'}</p>

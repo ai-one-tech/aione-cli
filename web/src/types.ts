@@ -6,12 +6,14 @@ export type ActionDefinition = {
   action_type?: 'shell'
   cwd?: string
   env: Record<string, string>
+  env_file?: string
+  env_files?: string[]
   command: string
 }
 
 export type ActionRunStatus = 'running' | 'exited' | 'failed' | 'stopped'
 export type ActionStatusFilter = ActionRunStatus | 'not_run'
-export type ActivePanel = 'actions' | 'pm2'
+export type ActivePanel = 'actions' | 'pm2' | `term-grid:${string}`
 export type ToastTone = 'success' | 'error'
 
 export type ToastMessage = {
@@ -65,6 +67,7 @@ export type ActionHistoryRecord = {
 export type Pm2Process = {
   id: number
   name: string
+  namespace: string
   status: string
   cpu: number
   memory: number
@@ -85,11 +88,24 @@ export type ActionFormState = {
   group: string
   cwd: string
   envText: string
+  envFile: string
   command: string
+}
+
+export type TermGridLink = {
+  id: string
+  name: string
+  path: string
+  action_count: number
+}
+
+export type TermGridLinkFormState = {
+  path: string
 }
 
 export type Pm2FormState = {
   name: string
+  namespace: string
   cwd: string
   command: string
 }
@@ -99,11 +115,17 @@ export const emptyForm: ActionFormState = {
   group: 'default',
   cwd: '',
   envText: '',
+  envFile: '',
   command: '',
+}
+
+export const emptyTermGridLinkForm: TermGridLinkFormState = {
+  path: '',
 }
 
 export const emptyPm2Form: Pm2FormState = {
   name: '',
+  namespace: '',
   cwd: '',
   command: '',
 }

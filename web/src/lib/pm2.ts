@@ -31,6 +31,7 @@ export function formatUptime(startedAt?: number) {
 export function pm2Payload(form: Pm2FormState) {
   return {
     name: form.name.trim(),
+    namespace: form.namespace.trim() || undefined,
     cwd: form.cwd.trim() || undefined,
     command: form.command.trim(),
   }
@@ -42,7 +43,7 @@ function matchesSearch(values: Array<number | string | undefined>, query: string
 }
 
 export function pm2ProcessMatchesSearch(process: Pm2Process, query: string) {
-  return matchesSearch([process.name, process.id, process.cwd, process.script, process.interpreter], query)
+  return matchesSearch([process.name, process.namespace, process.id, process.cwd, process.script, process.interpreter], query)
 }
 
 export function pm2ActionSuccessMessage(action: 'start' | 'stop' | 'restart' | 'reload') {

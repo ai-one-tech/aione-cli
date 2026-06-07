@@ -7,6 +7,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::config::{AppConfig, CommandDefinition};
+use crate::env_file;
 use crate::parser;
 use crate::shell;
 
@@ -88,7 +89,12 @@ pub async fn run_defined_command(
         .ok_or_else(|| anyhow!("unknown command `{command_id}`"))?;
     let rendered_command = render_command(def, &request.params)?;
     let cwd = request.cwd.or_else(|| def.cwd.clone());
-    let mut env = def.env.clone();
+    let mut env = env_file::load_env_files(&def.env_files, cwd.as_deref())?;
+    env.extend(env_file::load_env_file(
+        def.env_file.as_deref(),
+        cwd.as_deref(),
+    )?);
+    env.extend(def.env.clone());
     env.extend(request.env);
 
     let mut cmd = shell::command(&rendered_command);
