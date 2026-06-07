@@ -173,6 +173,28 @@ impl ActionRunManager {
             sender,
         });
 
+        let started_response = {
+            let meta = run.meta.read().await;
+            RunResponse {
+                id: meta.id.clone(),
+                command_id: meta.action_id.clone(),
+                rendered_command: meta.rendered_command.clone(),
+                cwd: meta.cwd.clone(),
+                stdout: String::new(),
+                stderr: String::new(),
+                status: -1,
+                parsed: serde_json::json!({ "type": "raw", "text": "" }),
+            }
+        };
+        let started_at = run.meta.read().await.started_at;
+        if let Err(err) =
+            self.db
+                .insert_started_run(&started_response, &action.name, &action.group, started_at)
+        {
+            let _ = child.kill().await;
+            return Err(err).context("persisting started action run");
+        }
+
         self.runs
             .write()
             .await
@@ -182,8 +204,8 @@ impl ActionRunManager {
             .await
             .insert(action.id.clone(), run_id.clone());
 
-        let stdout_task = spawn_reader(Arc::clone(&run), "stdout", stdout);
-        let stderr_task = spawn_reader(Arc::clone(&run), "stderr", stderr);
+        let stdout_task = spawn_reader(Arc::clone(&run), self.db.clone(), "stdout", stdout);
+        let stderr_task = spawn_reader(Arc::clone(&run), self.db.clone(), "stderr", stderr);
         spawn_waiter(
             Arc::clone(&run),
             child,
@@ -272,6 +294,7 @@ impl ActionRunManager {
 
 fn spawn_reader<R>(
     run: Arc<ManagedActionRun>,
+    db: Database,
     stream: &'static str,
     reader: R,
 ) -> tokio::task::JoinHandle<()>
@@ -292,10 +315,17 @@ where
                         stderr.push_str(&line);
                         stderr.push('\n');
                     }
+                    persist_output(&run, &db).await;
                     push_event(&run, stream, line, None).await;
                 }
                 Ok(None) => break,
                 Err(err) => {
+                    {
+                        let mut stderr = run.stderr.lock().await;
+                        stderr.push_str(&err.to_string());
+                        stderr.push('\n');
+                    }
+                    persist_output(&run, &db).await;
                     push_event(&run, "error", err.to_string(), None).await;
                     break;
                 }
@@ -330,7 +360,7 @@ fn spawn_waiter(
 
         let _ = stdout_task.await;
         let _ = stderr_task.await;
-        persist_run(&run, db).await;
+        finish_persist_run(&run, db).await;
 
         let meta = run.meta.read().await.clone();
         let mut active = active_by_action.write().await;
@@ -410,23 +440,39 @@ async fn finish_run(run: &Arc<ManagedActionRun>, exit_code: i32, stopped: bool) 
     push_event(run, "status", format!("{status:?}"), Some(status)).await;
 }
 
-async fn persist_run(run: &Arc<ManagedActionRun>, db: Database) {
+async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
     let meta = run.meta.read().await.clone();
     let stdout = run.stdout.lock().await.clone();
     let stderr = run.stderr.lock().await.clone();
     let parsed = parser::parse_output(&crate::config::ParserDefinition::Raw, &stdout)
         .unwrap_or_else(|_| serde_json::json!({ "type": "raw", "text": stdout }));
+    let status = meta.exit_code.unwrap_or(-1);
+    let state = match meta.status {
+        ActionRunStatus::Running => "running",
+        ActionRunStatus::Exited => "exited",
+        ActionRunStatus::Failed => "failed",
+        ActionRunStatus::Stopped => "stopped",
+    };
     let response = RunResponse {
-        id: meta.id,
+        id: meta.id.clone(),
         command_id: meta.action_id,
         rendered_command: meta.rendered_command,
         cwd: meta.cwd,
         stdout,
         stderr,
-        status: meta.exit_code.unwrap_or(-1),
+        status,
         parsed,
     };
-    let _ = db.insert_run(&response);
+    let _ = db.finish_run(&response, state, meta.finished_at.unwrap_or_else(Utc::now));
+}
+
+async fn persist_output(run: &Arc<ManagedActionRun>, db: &Database) {
+    let id = run.meta.read().await.id.clone();
+    let stdout = run.stdout.lock().await.clone();
+    let stderr = run.stderr.lock().await.clone();
+    let parsed = parser::parse_output(&crate::config::ParserDefinition::Raw, &stdout)
+        .unwrap_or_else(|_| serde_json::json!({ "type": "raw", "text": stdout }));
+    let _ = db.update_run_output(&id, &stdout, &stderr, &parsed);
 }
 
 async fn push_event(

@@ -19,6 +19,7 @@ pub struct ServiceInstallOptions {
     pub port: u16,
     pub config: Option<PathBuf>,
     pub database: Option<PathBuf>,
+    pub auth_token: Option<String>,
 }
 
 pub fn install(options: ServiceInstallOptions) -> anyhow::Result<PathBuf> {
@@ -60,6 +61,10 @@ fn serve_args(options: &ServiceInstallOptions) -> Vec<OsString> {
     if let Some(database) = &options.database {
         args.push(OsString::from("--database"));
         args.push(database.as_os_str().to_os_string());
+    }
+    if let Some(auth_token) = &options.auth_token {
+        args.push(OsString::from("--auth-token"));
+        args.push(OsString::from(auth_token));
     }
     args
 }

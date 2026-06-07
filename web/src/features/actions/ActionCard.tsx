@@ -1,6 +1,7 @@
 import type { MutableRefObject } from 'react'
 import ArrowDownToLine from 'lucide-react/dist/esm/icons/arrow-down-to-line'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
+import History from 'lucide-react/dist/esm/icons/history'
 import Maximize2 from 'lucide-react/dist/esm/icons/maximize-2'
 import Pencil from 'lucide-react/dist/esm/icons/pencil'
 import Play from 'lucide-react/dist/esm/icons/play'
@@ -30,6 +31,7 @@ export function ActionCard({
   onScrollLogToBottom,
   onClearLogs,
   onExpandLogs,
+  onOpenHistory,
 }: {
   action: ActionDefinition
   run?: ActionRun
@@ -45,6 +47,7 @@ export function ActionCard({
   onScrollLogToBottom: (actionId: string) => void
   onClearLogs: (actionId: string, runId: string) => void
   onExpandLogs: (runId: string) => void
+  onOpenHistory: (action: ActionDefinition) => void
 }) {
   const status = run?.status ?? 'not_run'
   const isRunning = status === 'running'
@@ -123,6 +126,18 @@ export function ActionCard({
           </Button>
         </div>
         <div className="ml-auto flex items-center gap-2">
+          <Button
+            variant="outline"
+            className="h-9 w-9 px-0"
+            onClick={(event) => {
+              event.stopPropagation()
+              onOpenHistory(action)
+            }}
+            aria-label="Execution history"
+            title="Execution history"
+          >
+            <History className="h-4 w-4" />
+          </Button>
           <Button
             variant="outline"
             className="h-9 w-9 px-0"

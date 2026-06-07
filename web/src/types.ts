@@ -44,6 +44,24 @@ export type ActionRun = {
   logs: ActionRunEvent[]
 }
 
+export type ActionHistoryRecord = {
+  id: string
+  command_id: string
+  action_name?: string
+  group?: string
+  rendered_command: string
+  cwd?: string
+  stdout: string
+  stderr: string
+  status: number
+  state: ActionRunStatus | string
+  parsed: unknown
+  created_at: string
+  started_at: string
+  finished_at?: string
+  updated_at: string
+}
+
 export type Pm2Process = {
   id: number
   name: string

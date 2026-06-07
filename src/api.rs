@@ -3,8 +3,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
+use axum::http::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
 use axum::http::StatusCode;
+use axum::http::{HeaderMap, Request};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -24,6 +28,8 @@ use crate::db::Database;
 use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::session::{CreateSessionRequest, SendCommandRequest, SessionManager, SetEnvRequest};
 
+const AUTH_COOKIE: &str = "aione_auth";
+
 #[derive(Clone)]
 pub struct AppState {
     inner: Arc<AppStateInner>,
@@ -35,6 +41,29 @@ pub struct AppStateInner {
     pub db: Database,
     pub sessions: SessionManager,
     pub action_runs: ActionRunManager,
+    pub auth: AuthSettings,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthSettings {
+    enabled: bool,
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginRequest {
+    token: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthStatusResponse {
+    enabled: bool,
+    authenticated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IndexQuery {
+    token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,7 +98,11 @@ pub struct ActionDefinitionRequest {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    #[serde(default = "default_action_type", rename = "type", alias = "action_type")]
+    #[serde(
+        default = "default_action_type",
+        rename = "type",
+        alias = "action_type"
+    )]
     pub action_type: ActionType,
     pub command: String,
 }
@@ -82,11 +115,13 @@ impl AppState {
     pub async fn new(
         config_path: Option<PathBuf>,
         database_path: Option<PathBuf>,
+        auth_token: Option<String>,
     ) -> anyhow::Result<Self> {
         let (mut paths, config) = config::load_config(config_path)?;
         if let Some(database) = database_path {
             paths.database = database;
         }
+        let auth = AuthSettings::from_config(&config, auth_token)?;
         let db = Database::open(&paths.database)?;
         let sessions = SessionManager::new(db.clone());
         let action_runs = ActionRunManager::new(db.clone());
@@ -97,14 +132,38 @@ impl AppState {
                 db,
                 sessions,
                 action_runs,
+                auth,
             }),
         })
     }
 }
 
+impl AuthSettings {
+    fn from_config(config: &AppConfig, auth_token: Option<String>) -> anyhow::Result<Self> {
+        let token = auth_token.or_else(|| config.auth.token.clone());
+        let enabled = config.auth.enabled || token.is_some();
+        if enabled
+            && token
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            anyhow::bail!("auth is enabled but no auth token is configured");
+        }
+        Ok(Self { enabled, token })
+    }
+
+    fn token_matches(&self, candidate: &str) -> bool {
+        self.token
+            .as_deref()
+            .map(|token| token == candidate)
+            .unwrap_or(false)
+    }
+}
+
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/", get(index))
+    let protected = Router::new()
         .route("/api/health", get(health))
         .route("/api/commands", get(list_commands))
         .route("/api/commands/groups", get(command_groups))
@@ -121,15 +180,24 @@ pub fn router(state: AppState) -> Router {
         .route("/api/action-runs/:id", get(get_action_run))
         .route("/api/action-runs/:id/stop", post(stop_action_run))
         .route("/api/action-runs/:id/restart", post(restart_action_run))
-        .route("/api/action-runs/:id/clear-logs", post(clear_action_run_logs))
+        .route(
+            "/api/action-runs/:id/clear-logs",
+            post(clear_action_run_logs),
+        )
         .route("/api/action-runs/:id/events", get(action_run_events))
-        .route("/api/pm2/processes", get(list_pm2_processes).post(create_pm2_process))
+        .route(
+            "/api/pm2/processes",
+            get(list_pm2_processes).post(create_pm2_process),
+        )
         .route("/api/pm2/processes/:id/start", post(start_pm2_process))
         .route("/api/pm2/processes/:id/stop", post(stop_pm2_process))
         .route("/api/pm2/processes/:id/restart", post(restart_pm2_process))
         .route("/api/pm2/processes/:id/reload", post(reload_pm2_process))
         .route("/api/pm2/processes/:id/logs/events", get(pm2_log_events))
-        .route("/api/pm2/processes/:id/logs/flush", post(flush_pm2_process_logs))
+        .route(
+            "/api/pm2/processes/:id/logs/flush",
+            post(flush_pm2_process_logs),
+        )
         .route("/api/pm2/processes/:id", delete(delete_pm2_process))
         .route("/api/pm2/logs/flush", post(flush_pm2_logs))
         .route("/api/pm2/save", post(save_pm2))
@@ -139,13 +207,190 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions/:id/env", post(set_session_env))
         .route("/api/sessions/:id/events", get(session_events))
         .route("/api/sessions/:id", delete(delete_session))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    Router::new()
+        .route("/", get(index))
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
+        .merge(protected)
         .nest_service("/assets", ServeDir::new("web/dist/assets"))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
-async fn index() -> Html<&'static str> {
-    Html(include_str!("../web/dist/index.html"))
+async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
+    let html = Html(include_str!("../web/dist/index.html"));
+    if let Some(token) = query.token.as_deref() {
+        if state.inner.auth.enabled && state.inner.auth.token_matches(token) {
+            let cookie = format!(
+                "{AUTH_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000",
+                hex_encode(token.as_bytes())
+            );
+            return ([(SET_COOKIE, cookie)], html).into_response();
+        }
+    }
+    html.into_response()
+}
+
+async fn auth_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Json<AuthStatusResponse> {
+    Json(AuthStatusResponse {
+        enabled: state.inner.auth.enabled,
+        authenticated: !state.inner.auth.enabled
+            || request_is_authenticated(&state, &headers, None),
+    })
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    Json(req): Json<LoginRequest>,
+) -> Result<Response, ApiError> {
+    if !state.inner.auth.enabled {
+        return Ok(Json(AuthStatusResponse {
+            enabled: false,
+            authenticated: true,
+        })
+        .into_response());
+    }
+    if !state.inner.auth.token_matches(req.token.trim()) {
+        return Err(ApiError::unauthorized("invalid auth token"));
+    }
+    let cookie = format!(
+        "{AUTH_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000",
+        hex_encode(req.token.trim().as_bytes())
+    );
+    Ok((
+        [(SET_COOKIE, cookie)],
+        Json(AuthStatusResponse {
+            enabled: true,
+            authenticated: true,
+        }),
+    )
+        .into_response())
+}
+
+async fn auth_logout(State(state): State<AppState>) -> Response {
+    let cookie = format!("{AUTH_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    (
+        [(SET_COOKIE, cookie)],
+        Json(AuthStatusResponse {
+            enabled: state.inner.auth.enabled,
+            authenticated: false,
+        }),
+    )
+        .into_response()
+}
+
+async fn require_auth(State(state): State<AppState>, req: Request<Body>, next: Next) -> Response {
+    if !state.inner.auth.enabled {
+        return next.run(req).await;
+    }
+    let headers = req.headers();
+    let query = req.uri().query();
+    if request_is_authenticated(&state, headers, query) {
+        next.run(req).await
+    } else {
+        ApiError::unauthorized("authentication required").into_response()
+    }
+}
+
+fn request_is_authenticated(state: &AppState, headers: &HeaderMap, query: Option<&str>) -> bool {
+    if auth_header_token(headers)
+        .map(|token| state.inner.auth.token_matches(token))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if api_key_header_token(headers)
+        .map(|token| state.inner.auth.token_matches(token))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if cookie_token(headers)
+        .as_deref()
+        .map(|token| state.inner.auth.token_matches(token))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    query_token(query)
+        .map(|token| state.inner.auth.token_matches(token))
+        .unwrap_or(false)
+}
+
+fn auth_header_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+}
+
+fn api_key_header_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+}
+
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookies| {
+            cookies.split(';').find_map(|cookie| {
+                let cookie = cookie.trim();
+                let (name, value) = cookie.split_once('=')?;
+                (name == AUTH_COOKIE).then(|| hex_decode(value)).flatten()
+            })
+        })
+}
+
+fn query_token(query: Option<&str>) -> Option<&str> {
+    query.and_then(|query| {
+        query.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == "token").then_some(value)
+        })
+    })
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(value: &str) -> Option<String> {
+    if value.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let high = hex_value(pair[0])?;
+            let low = hex_value(pair[1])?;
+            Some((high << 4) | low)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -626,7 +871,10 @@ fn generated_action_id(name: &str) -> String {
     }
     let slug = slug.trim_matches('-');
     let base = if slug.is_empty() { "action" } else { slug };
-    format!("{base}-{}", Uuid::new_v4().simple().to_string()[..8].to_string())
+    format!(
+        "{base}-{}",
+        Uuid::new_v4().simple().to_string()[..8].to_string()
+    )
 }
 
 fn action_group_value(group: &str) -> String {
@@ -646,6 +894,13 @@ impl ApiError {
     fn bad_request(message: &str) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            message: message.to_string(),
+        }
+    }
+
+    fn unauthorized(message: &str) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
             message: message.to_string(),
         }
     }

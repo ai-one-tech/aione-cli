@@ -32,6 +32,7 @@ export function ActionsPanel({
   onScrollLogToBottom,
   onClearLogs,
   onExpandLogs,
+  onOpenHistory,
 }: {
   actions: ActionDefinition[]
   visibleActions: ActionDefinition[]
@@ -57,6 +58,7 @@ export function ActionsPanel({
   onScrollLogToBottom: (actionId: string) => void
   onClearLogs: (actionId: string, runId: string) => void
   onExpandLogs: (runId: string) => void
+  onOpenHistory: (action: ActionDefinition) => void
 }) {
   return (
     <section className="space-y-4 pb-5">
@@ -134,6 +136,7 @@ export function ActionsPanel({
             onScrollLogToBottom={onScrollLogToBottom}
             onClearLogs={onClearLogs}
             onExpandLogs={onExpandLogs}
+            onOpenHistory={onOpenHistory}
           />
         ))}
         {!visibleActions.length && (

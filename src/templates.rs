@@ -1,5 +1,8 @@
 pub fn default_config_yaml() -> &'static str {
-    r#"commands:
+    r#"auth:
+  enabled: false
+  token:
+commands:
   - id: pm2-list
     name: PM2 List
     group: pm2

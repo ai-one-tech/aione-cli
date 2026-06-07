@@ -61,7 +61,10 @@ pub async fn start_process(req: Pm2StartRequest) -> anyhow::Result<Pm2CommandRes
     run_pm2(args).await
 }
 
-pub async fn process_action(id: i64, action: Pm2ProcessAction) -> anyhow::Result<Pm2CommandResponse> {
+pub async fn process_action(
+    id: i64,
+    action: Pm2ProcessAction,
+) -> anyhow::Result<Pm2CommandResponse> {
     run_pm2(vec![action.as_arg().to_string(), id.to_string()]).await
 }
 
@@ -77,9 +80,7 @@ pub async fn save() -> anyhow::Result<Pm2CommandResponse> {
     run_pm2(vec!["save".to_string()]).await
 }
 
-pub async fn log_stream(
-    id: i64,
-) -> anyhow::Result<impl Stream<Item = Result<Event, axum::Error>>> {
+pub async fn log_stream(id: i64) -> anyhow::Result<impl Stream<Item = Result<Event, axum::Error>>> {
     let mut child = Command::new("pm2")
         .args(["logs", &id.to_string(), "--raw", "--lines", "200"])
         .stdout(Stdio::piped())
@@ -251,10 +252,7 @@ fn parse_process(value: &Value) -> Pm2Process {
             .to_string(),
         cpu: monit.get("cpu").and_then(Value::as_f64).unwrap_or(0.0),
         memory: monit.get("memory").and_then(Value::as_u64).unwrap_or(0),
-        restarts: env
-            .get("restart_time")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        restarts: env.get("restart_time").and_then(Value::as_u64).unwrap_or(0),
         uptime: env.get("pm_uptime").and_then(Value::as_i64),
         cwd: env
             .get("pm_cwd")
@@ -360,7 +358,9 @@ mod tests {
 
     #[tokio::test]
     async fn log_stream_reads_process_output() {
-        let mut rx = log_receiver_for_test("sh", &["-c", "printf 'hello\\n'"]).await.unwrap();
+        let mut rx = log_receiver_for_test("sh", &["-c", "printf 'hello\\n'"])
+            .await
+            .unwrap();
         let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()

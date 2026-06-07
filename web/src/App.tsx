@@ -4,11 +4,14 @@ import Search from 'lucide-react/dist/esm/icons/search'
 import X from 'lucide-react/dist/esm/icons/x'
 import Sun from 'lucide-react/dist/esm/icons/sun'
 import Moon from 'lucide-react/dist/esm/icons/moon'
+import LockKeyhole from 'lucide-react/dist/esm/icons/lock-keyhole'
+import LogOut from 'lucide-react/dist/esm/icons/log-out'
 import { ToastStack } from './components/ToastStack'
 import { Button } from './components/ui/button'
 import { Input } from './components/ui/input'
 import { TabsList, TabsTrigger } from './components/ui/tabs'
 import { ActionFormDialog } from './features/actions/ActionFormDialog'
+import { ActionHistoryDialog } from './features/actions/ActionHistoryDialog'
 import { ActionLogsDialog } from './features/actions/ActionLogsDialog'
 import { ActionsPanel } from './features/actions/ActionsPanel'
 import { DeleteActionDialog } from './features/actions/DeleteActionDialog'
@@ -17,12 +20,13 @@ import { Pm2FormDialog } from './features/pm2/Pm2FormDialog'
 import { Pm2LogsDialog } from './features/pm2/Pm2LogsDialog'
 import { Pm2Panel } from './features/pm2/Pm2Panel'
 import { actionMatchesSearch, actionPayload, formFromAction, groupName } from './lib/actions'
-import { api } from './lib/api'
+import { api, authStatus, login, logout } from './lib/api'
 import { scrollElementToBottom } from './lib/logs'
 import { pm2ActionSuccessMessage, pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
 import type {
   ActionDefinition,
   ActionFormState,
+  ActionHistoryRecord,
   ActionRun,
   ActionStatusFilter,
   ActivePanel,
@@ -33,6 +37,10 @@ import type {
   ToastTone,
 } from './types'
 import { emptyForm, emptyPm2Form } from './types'
+
+const emptyActions: ActionDefinition[] = []
+const emptyRuns: ActionRun[] = []
+const emptyPm2Processes: Pm2Process[] = []
 
 function errorMessage(err: unknown, fallback: string) {
   return err instanceof Error ? err.message : fallback
@@ -62,23 +70,39 @@ export function App() {
   const pm2LogRefs = useRef<Record<number, HTMLDivElement | null>>({})
   const stickyLogRefs = useRef<Record<string, boolean>>({})
   const stickyPm2LogRefs = useRef<Record<number, boolean>>({})
+  const [historyAction, setHistoryAction] = useState<ActionDefinition | null>(null)
+  const [authToken, setAuthToken] = useState('')
+  const authQuery = useQuery({
+    queryKey: ['auth-status'],
+    queryFn: authStatus,
+  })
+  const isAuthenticated = authQuery.data?.authenticated ?? false
   const actionsQuery = useQuery({
     queryKey: ['actions'],
     queryFn: () => api<ActionDefinition[]>('/api/actions'),
+    enabled: isAuthenticated,
   })
   const runsQuery = useQuery({
     queryKey: ['action-runs'],
     queryFn: () => api<ActionRun[]>('/api/action-runs'),
-    refetchInterval: 2000,
+    enabled: isAuthenticated,
+    refetchInterval: isAuthenticated ? 2000 : false,
   })
   const pm2Query = useQuery({
     queryKey: ['pm2-processes'],
     queryFn: () => api<Pm2Process[]>('/api/pm2/processes'),
-    refetchInterval: 3000,
+    enabled: isAuthenticated,
+    refetchInterval: isAuthenticated ? 3000 : false,
   })
-  const actions = actionsQuery.data ?? []
-  const runs = runsQuery.data ?? []
-  const pm2Processes = pm2Query.data ?? []
+  const actionHistoryQuery = useQuery({
+    queryKey: ['runs', historyAction?.id],
+    queryFn: () => api<ActionHistoryRecord[]>(`/api/runs?command_id=${encodeURIComponent(historyAction?.id ?? '')}&limit=100`),
+    enabled: isAuthenticated && historyAction !== null,
+    refetchInterval: historyAction !== null ? 2000 : false,
+  })
+  const actions = actionsQuery.data ?? emptyActions
+  const runs = runsQuery.data ?? emptyRuns
+  const pm2Processes = pm2Query.data ?? emptyPm2Processes
   const groups = useMemo(() => {
     const names = Array.from(new Set(actions.map((action) => groupName(action.group)))).sort()
     return names.length ? names : ['default']
@@ -113,18 +137,21 @@ export function App() {
   }
 
   useEffect(() => {
-    setSelectedGroups((current) => current.filter((group) => groups.includes(group)))
+    setSelectedGroups((current) => {
+      const next = current.filter((group) => groups.includes(group))
+      return next.length === current.length ? current : next
+    })
   }, [groups])
 
   useEffect(() => {
-    if (!selectedRunId) return
+    if (!isAuthenticated || !selectedRunId) return
     const source = new EventSource(`/api/action-runs/${selectedRunId}/events`)
     source.onmessage = () => {
       queryClient.invalidateQueries({ queryKey: ['action-runs'] })
     }
     source.onerror = () => source.close()
     return () => source.close()
-  }, [queryClient, selectedRunId])
+  }, [isAuthenticated, queryClient, selectedRunId])
 
   const createMutation = useMutation({
     mutationFn: (payload: ReturnType<typeof actionPayload>) =>
@@ -332,6 +359,7 @@ export function App() {
     .join('|')
 
   useEffect(() => {
+    if (!isAuthenticated) return
     const sources = visiblePm2Processes.map((process) => {
       const source = new EventSource(`/api/pm2/processes/${process.id}/logs/events`)
       setPm2LogsByProcess((current) => ({ ...current, [process.id]: [] }))
@@ -354,7 +382,7 @@ export function App() {
     })
     return () => sources.forEach((source) => source.close())
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visiblePm2ProcessIds])
+  }, [isAuthenticated, visiblePm2ProcessIds])
 
   useLayoutEffect(() => {
     visibleActions.forEach((action) => {
@@ -432,6 +460,83 @@ export function App() {
     createPm2Mutation.mutate(pm2Payload(pm2Form))
   }
 
+  const loginMutation = useMutation({
+    mutationFn: (token: string) => login(token),
+    onSuccess: () => {
+      setAuthToken('')
+      setError(null)
+      queryClient.invalidateQueries({ queryKey: ['auth-status'] })
+      queryClient.invalidateQueries({ queryKey: ['actions'] })
+      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
+    },
+    onError: (err) => setError(errorMessage(err, 'Login failed')),
+  })
+
+  const logoutMutation = useMutation({
+    mutationFn: logout,
+    onSuccess: () => {
+      setSelectedRunId(null)
+      setSelectedActionId(null)
+      setExpandedRunId(null)
+      setExpandedPm2Process(null)
+      setPm2LogsByProcess({})
+      queryClient.setQueryData(['auth-status'], { enabled: true, authenticated: false })
+      queryClient.removeQueries({ queryKey: ['actions'] })
+      queryClient.removeQueries({ queryKey: ['action-runs'] })
+      queryClient.removeQueries({ queryKey: ['pm2-processes'] })
+    },
+    onError: (err) => setError(errorMessage(err, 'Logout failed')),
+  })
+
+  function submitLogin(event: React.FormEvent) {
+    event.preventDefault()
+    setError(null)
+    loginMutation.mutate(authToken)
+  }
+
+  if (authQuery.isLoading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-background px-4 text-foreground">
+        <div className="text-sm text-muted-foreground">Loading</div>
+      </main>
+    )
+  }
+
+  if (authQuery.data?.enabled && !isAuthenticated) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-background px-4 text-foreground">
+        <ToastStack toasts={toasts} />
+        <form className="w-full max-w-sm rounded-md border bg-card p-5 shadow-sm" onSubmit={submitLogin}>
+          <div className="mb-5 flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-md bg-primary text-primary-foreground">
+              <LockKeyhole className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-sm font-medium text-primary">Aione CLI</p>
+              <h1 className="text-xl font-semibold tracking-tight">Control Center</h1>
+            </div>
+          </div>
+          <label htmlFor="auth-token" className="mb-2 block text-sm font-medium">
+            Auth token
+          </label>
+          <Input
+            id="auth-token"
+            type="password"
+            value={authToken}
+            onChange={(event) => setAuthToken(event.target.value)}
+            autoComplete="current-password"
+            autoFocus
+          />
+          {error && <p className="mt-3 text-sm text-destructive">{error}</p>}
+          <Button className="mt-5 w-full" disabled={loginMutation.isPending || !authToken.trim()}>
+            {loginMutation.isPending ? 'Signing in' : 'Sign in'}
+          </Button>
+        </form>
+      </main>
+    )
+  }
+
   return (
     <main className="min-h-screen bg-background text-foreground transition-colors duration-300">
       <ToastStack toasts={toasts} />
@@ -467,6 +572,18 @@ export function App() {
             )}
           </div>
           <div className="flex items-center gap-2">
+            {authQuery.data?.enabled && (
+              <Button
+                variant="ghost"
+                className="h-9 w-9 px-0"
+                onClick={() => logoutMutation.mutate()}
+                disabled={logoutMutation.isPending}
+                aria-label="Sign out"
+                title="Sign out"
+              >
+                <LogOut className="h-5 w-5" />
+              </Button>
+            )}
             <Button
               variant="ghost"
               className="h-9 w-9 px-0"
@@ -531,6 +648,7 @@ export function App() {
               clearLogsMutation.mutate(runId)
             }}
             onExpandLogs={(runId) => setExpandedRunId(runId)}
+            onOpenHistory={(action) => setHistoryAction(action)}
           />
         )}
 
@@ -590,6 +708,13 @@ export function App() {
             clearLogsMutation.mutate(expandedRun.id)
           }
         }}
+      />
+      <ActionHistoryDialog
+        action={historyAction}
+        records={actionHistoryQuery.data ?? []}
+        isLoading={actionHistoryQuery.isLoading}
+        isError={actionHistoryQuery.isError}
+        onClose={() => setHistoryAction(null)}
       />
       <Pm2FormDialog
         open={creatingPm2}
