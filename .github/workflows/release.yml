@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: Read version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Read Cargo.toml version
+        id: version
+        shell: bash
+        run: |
+          version="$(cargo pkgid | sed 's/.*[#@]//')"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${version}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            asset_name: aione-cli-linux-x86_64
+            binary_name: aione-cli
+          - name: windows-x86_64
+            os: windows-latest
+            asset_name: aione-cli-windows-x86_64
+            binary_name: aione-cli.exe
+          - name: macos-x86_64
+            os: macos-15-intel
+            asset_name: aione-cli-macos-x86_64
+            binary_name: aione-cli
+          - name: macos-arm64
+            os: macos-latest
+            asset_name: aione-cli-macos-arm64
+            binary_name: aione-cli
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install web dependencies
+        run: npm ci --prefix web
+
+      - name: Build web UI
+        run: npm --prefix web run build
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package asset
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.version }}"
+          $assetName = "${{ matrix.asset_name }}"
+          $binaryName = "${{ matrix.binary_name }}"
+          $packageDir = "dist/$assetName"
+          New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+          Copy-Item "target/release/$binaryName" "$packageDir/$binaryName"
+          Copy-Item "README.md" "$packageDir/README.md"
+          Copy-Item "LICENSE" "$packageDir/LICENSE" -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$packageDir/*" -DestinationPath "dist/$assetName-v$version.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset_name }}-v${{ needs.version.outputs.version }}
+          path: dist/${{ matrix.asset_name }}-v${{ needs.version.outputs.version }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Create release
+    needs:
+      - version
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
+          files: dist/*.zip
+          generate_release_notes: true

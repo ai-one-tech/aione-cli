@@ -1,8 +1,22 @@
+const defaultApiBaseUrl = import.meta.env.DEV ? 'http://127.0.0.1:37891' : ''
+const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? defaultApiBaseUrl).replace(/\/$/, '')
+
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//.test(path)) {
+    return path
+  }
+  return `${apiBaseUrl}${path.startsWith('/') ? path : `/${path}`}`
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
+  const headers = new Headers(init?.headers)
+  if (init?.body !== undefined && !headers.has('content-type')) {
+    headers.set('content-type', 'application/json')
+  }
+  const response = await fetch(apiUrl(path), {
     credentials: 'include',
-    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
+    headers,
   })
   if (!response.ok) {
     const text = await response.text()
@@ -23,8 +37,8 @@ export type AuthStatus = {
   authenticated: boolean
 }
 
-export function authStatus() {
-  return api<AuthStatus>('/api/auth/status')
+export function authStatus(signal?: AbortSignal) {
+  return api<AuthStatus>('/api/auth/status', { signal })
 }
 
 export function login(token: string) {

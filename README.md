@@ -20,6 +20,21 @@ cargo run -- serve --host 127.0.0.1 --port 37891
 
 Then open <http://127.0.0.1:37891>.
 
+## Web development
+
+The Vite dev server calls the API directly instead of proxying `/api` requests. By default it uses `http://127.0.0.1:37891`.
+
+```bash
+cd web
+npm run dev
+```
+
+Override the API origin when needed:
+
+```bash
+VITE_API_BASE_URL=http://127.0.0.1:37891 npm run dev
+```
+
 ## Local service mode
 
 Install and manage Aione CLI as a per-user autostart service:

@@ -20,7 +20,7 @@ import { Pm2FormDialog } from './features/pm2/Pm2FormDialog'
 import { Pm2LogsDialog } from './features/pm2/Pm2LogsDialog'
 import { Pm2Panel } from './features/pm2/Pm2Panel'
 import { actionMatchesSearch, actionPayload, formFromAction, groupName } from './lib/actions'
-import { api, authStatus, login, logout } from './lib/api'
+import { api, apiUrl, authStatus, login, logout } from './lib/api'
 import { scrollElementToBottom } from './lib/logs'
 import { pm2ActionSuccessMessage, pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
 import type {
@@ -70,33 +70,35 @@ export function App() {
   const pm2LogRefs = useRef<Record<number, HTMLDivElement | null>>({})
   const stickyLogRefs = useRef<Record<string, boolean>>({})
   const stickyPm2LogRefs = useRef<Record<number, boolean>>({})
+  const [activePanel, setActivePanel] = useState<ActivePanel>('actions')
   const [historyAction, setHistoryAction] = useState<ActionDefinition | null>(null)
   const [authToken, setAuthToken] = useState('')
   const authQuery = useQuery({
     queryKey: ['auth-status'],
-    queryFn: authStatus,
+    queryFn: ({ signal }) => authStatus(signal),
   })
   const isAuthenticated = authQuery.data?.authenticated ?? false
   const actionsQuery = useQuery({
     queryKey: ['actions'],
-    queryFn: () => api<ActionDefinition[]>('/api/actions'),
+    queryFn: ({ signal }) => api<ActionDefinition[]>('/api/actions', { signal }),
     enabled: isAuthenticated,
   })
   const runsQuery = useQuery({
     queryKey: ['action-runs'],
-    queryFn: () => api<ActionRun[]>('/api/action-runs'),
+    queryFn: ({ signal }) => api<ActionRun[]>('/api/action-runs', { signal }),
     enabled: isAuthenticated,
     refetchInterval: isAuthenticated ? 2000 : false,
   })
   const pm2Query = useQuery({
     queryKey: ['pm2-processes'],
-    queryFn: () => api<Pm2Process[]>('/api/pm2/processes'),
-    enabled: isAuthenticated,
-    refetchInterval: isAuthenticated ? 3000 : false,
+    queryFn: ({ signal }) => api<Pm2Process[]>('/api/pm2/processes', { signal }),
+    enabled: isAuthenticated && activePanel === 'pm2',
+    refetchInterval: isAuthenticated && activePanel === 'pm2' ? 3000 : false,
   })
   const actionHistoryQuery = useQuery({
     queryKey: ['runs', historyAction?.id],
-    queryFn: () => api<ActionHistoryRecord[]>(`/api/runs?command_id=${encodeURIComponent(historyAction?.id ?? '')}&limit=100`),
+    queryFn: ({ signal }) =>
+      api<ActionHistoryRecord[]>(`/api/runs?command_id=${encodeURIComponent(historyAction?.id ?? '')}&limit=100`, { signal }),
     enabled: isAuthenticated && historyAction !== null,
     refetchInterval: historyAction !== null ? 2000 : false,
   })
@@ -109,7 +111,6 @@ export function App() {
   }, [actions])
   const [selectedGroups, setSelectedGroups] = useState<string[]>([])
   const [selectedStatuses, setSelectedStatuses] = useState<ActionStatusFilter[]>([])
-  const [activePanel, setActivePanel] = useState<ActivePanel>('actions')
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null)
   const [editingAction, setEditingAction] = useState<ActionDefinition | null>(null)
@@ -142,16 +143,6 @@ export function App() {
       return next.length === current.length ? current : next
     })
   }, [groups])
-
-  useEffect(() => {
-    if (!isAuthenticated || !selectedRunId) return
-    const source = new EventSource(`/api/action-runs/${selectedRunId}/events`)
-    source.onmessage = () => {
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
-    }
-    source.onerror = () => source.close()
-    return () => source.close()
-  }, [isAuthenticated, queryClient, selectedRunId])
 
   const createMutation = useMutation({
     mutationFn: (payload: ReturnType<typeof actionPayload>) =>
@@ -359,9 +350,12 @@ export function App() {
     .join('|')
 
   useEffect(() => {
-    if (!isAuthenticated) return
+    if (!isAuthenticated || activePanel !== 'pm2') {
+      setPm2LogsByProcess({})
+      return
+    }
     const sources = visiblePm2Processes.map((process) => {
-      const source = new EventSource(`/api/pm2/processes/${process.id}/logs/events`)
+      const source = new EventSource(apiUrl(`/api/pm2/processes/${process.id}/logs/events`), { withCredentials: true })
       setPm2LogsByProcess((current) => ({ ...current, [process.id]: [] }))
       source.onmessage = (event) => {
         try {
@@ -382,7 +376,7 @@ export function App() {
     })
     return () => sources.forEach((source) => source.close())
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAuthenticated, visiblePm2ProcessIds])
+  }, [activePanel, isAuthenticated, visiblePm2ProcessIds])
 
   useLayoutEffect(() => {
     visibleActions.forEach((action) => {
