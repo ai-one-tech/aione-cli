@@ -39,8 +39,8 @@ export function ActionLogsDialog({
     >
       <div className="space-y-3">
         <div className="flex items-center gap-2">
-          <div className="min-w-0 flex-1 rounded-md border border-slate-800 bg-slate-950 px-3 py-2">
-            <p className="truncate text-xs text-slate-400">{run?.rendered_command ?? 'No run selected'}</p>
+          <div className="min-w-0 flex-1 rounded-md border border-border bg-muted px-3 py-2">
+            <p className="truncate text-xs text-muted-foreground">{run?.rendered_command ?? 'No run selected'}</p>
           </div>
           <Button
             type="button"
@@ -68,20 +68,20 @@ export function ActionLogsDialog({
             <Eraser className="h-4 w-4" />
           </Button>
         </div>
-        <div ref={logRef} className="max-h-[65vh] overflow-auto rounded-md border border-slate-800 bg-slate-950 p-4 font-mono text-xs">
+        <div ref={logRef} className="max-h-[65vh] overflow-auto rounded-md border border-border bg-slate-950 p-4 font-mono text-xs">
           {run?.logs.length ? (
             run.logs.map((event, index) => (
               <div
                 key={`${event.created_at}-${index}`}
-                className={event.stream === 'stderr' ? 'whitespace-pre-wrap text-rose-300' : event.kind === 'status' ? 'whitespace-pre-wrap text-amber-200' : 'whitespace-pre-wrap text-slate-300'}
+                className={event.stream === 'stderr' ? 'whitespace-pre-wrap text-rose-400' : event.kind === 'status' ? 'whitespace-pre-wrap text-amber-400' : 'whitespace-pre-wrap text-slate-300'}
               >
-                <span className="text-slate-600">{new Date(event.created_at).toLocaleTimeString()} </span>
-                <span className="text-slate-500">[{event.stream}] </span>
+                <span className="text-muted-foreground/50">{new Date(event.created_at).toLocaleTimeString()} </span>
+                <span className="text-muted-foreground/80">[{event.stream}] </span>
                 {stripAnsi(event.data)}
               </div>
             ))
           ) : (
-            <p className="text-slate-500">No log output yet.</p>
+            <p className="text-muted-foreground/80">No log output yet.</p>
           )}
         </div>
       </div>

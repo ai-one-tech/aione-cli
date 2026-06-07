@@ -25,30 +25,30 @@ export function ActionFormDialog({
   return (
     <Dialog open={editingAction !== null} title={editingAction?.id ? 'Edit Action' : 'Add Action'} onClose={onClose}>
       <form className="space-y-4" onSubmit={onSubmit}>
-        {error && <div className="rounded-md border border-rose-400/40 bg-rose-400/10 p-3 text-sm text-rose-100">{error}</div>}
+        {error && <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
         <div className="grid gap-3 md:grid-cols-2">
-          <label className="space-y-1 text-sm text-slate-300">
+          <label className="space-y-1 text-sm text-muted-foreground">
             <span>Name</span>
             <Input value={form.name} onChange={(event) => onFormChange({ ...form, name: event.target.value })} required />
           </label>
-          <label className="space-y-1 text-sm text-slate-300">
+          <label className="space-y-1 text-sm text-muted-foreground">
             <span>Group</span>
             <Input value={form.group} onChange={(event) => onFormChange({ ...form, group: event.target.value })} />
           </label>
         </div>
-        <label className="space-y-1 text-sm text-slate-300">
+        <label className="space-y-1 text-sm text-muted-foreground">
           <span>Working Directory</span>
           <Input value={form.cwd} onChange={(event) => onFormChange({ ...form, cwd: event.target.value })} placeholder="/path/to/project" />
         </label>
-        <label className="space-y-1 text-sm text-slate-300">
+        <label className="space-y-1 text-sm text-muted-foreground">
           <span>Environment Variables</span>
           <Textarea value={form.envText} onChange={(event) => onFormChange({ ...form, envText: event.target.value })} placeholder={'KEY=value\nPORT=3000'} />
         </label>
-        <label className="space-y-1 text-sm text-slate-300">
+        <label className="space-y-1 text-sm text-muted-foreground">
           <span>Operation Type</span>
           <Input value="shell" disabled />
         </label>
-        <label className="space-y-1 text-sm text-slate-300">
+        <label className="space-y-1 text-sm text-muted-foreground">
           <span>Shell Command</span>
           <Textarea value={form.command} onChange={(event) => onFormChange({ ...form, command: event.target.value })} required />
         </label>

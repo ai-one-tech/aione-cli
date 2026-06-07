@@ -62,8 +62,8 @@ export function ActionsPanel({
     <section className="space-y-4 pb-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-100">Actions</h2>
-          <p className="text-xs text-slate-500">Configured shell actions and their latest logs.</p>
+          <h2 className="text-lg font-semibold">Actions</h2>
+          <p className="text-xs text-muted-foreground">Configured shell actions and their latest logs.</p>
         </div>
         <Button onClick={onOpenCreate}>
           <Plus className="h-4 w-4" />
@@ -74,7 +74,7 @@ export function ActionsPanel({
       <section className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-3">
-            <h3 className="text-sm font-medium text-slate-200">分组</h3>
+            <h3 className="text-sm font-medium">分组</h3>
             {selectedGroups.length > 0 && (
               <Button variant="ghost" className="h-7 px-2 text-xs" onClick={onClearGroups}>
                 Clear
@@ -85,7 +85,7 @@ export function ActionsPanel({
             {groups.map((group) => (
               <label
                 key={group}
-                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-slate-800 bg-slate-900 px-3 text-sm text-slate-200 transition-colors hover:bg-slate-800"
+                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
               >
                 <Checkbox checked={selectedGroups.includes(group)} onChange={() => onToggleGroup(group)} />
                 <span>{group}</span>
@@ -95,7 +95,7 @@ export function ActionsPanel({
         </div>
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-3">
-            <h3 className="text-sm font-medium text-slate-200">运行状态</h3>
+            <h3 className="text-sm font-medium">运行状态</h3>
             {selectedStatuses.length > 0 && (
               <Button variant="ghost" className="h-7 px-2 text-xs" onClick={onClearStatuses}>
                 Clear
@@ -106,7 +106,7 @@ export function ActionsPanel({
             {statusFilters.map((status) => (
               <label
                 key={status}
-                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-slate-800 bg-slate-900 px-3 text-sm text-slate-200 transition-colors hover:bg-slate-800"
+                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
               >
                 <Checkbox checked={selectedStatuses.includes(status)} onChange={() => onToggleStatus(status)} />
                 <span>{status}</span>
@@ -138,13 +138,13 @@ export function ActionsPanel({
         ))}
         {!visibleActions.length && (
           <Card className="lg:col-span-2">
-            <p className="text-sm text-slate-400">No actions match the selected filters or search.</p>
+            <p className="text-sm text-muted-foreground">No actions match the selected filters or search.</p>
           </Card>
         )}
       </section>
 
       {actionsLoadFailed && (
-        <div className="rounded-md border border-rose-400/40 bg-rose-400/10 p-3 text-sm text-rose-100">Actions failed to load.</div>
+        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">Actions failed to load.</div>
       )}
     </section>
   )

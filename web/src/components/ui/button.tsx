@@ -4,11 +4,11 @@ import { cn } from '../../lib/utils'
 type ButtonVariant = 'default' | 'secondary' | 'outline' | 'ghost' | 'destructive'
 
 const variants: Record<ButtonVariant, string> = {
-  default: 'bg-cyan-400 text-slate-950 hover:bg-cyan-300',
-  secondary: 'bg-slate-800 text-slate-100 hover:bg-slate-700',
-  outline: 'border border-slate-700 bg-transparent text-slate-100 hover:bg-slate-800',
-  ghost: 'bg-transparent text-slate-300 hover:bg-slate-800 hover:text-slate-100',
-  destructive: 'bg-rose-500 text-white hover:bg-rose-400',
+  default: 'bg-primary text-primary-foreground hover:bg-primary/90',
+  secondary: 'bg-secondary text-secondary-foreground hover:bg-secondary/80',
+  outline: 'border border-input bg-background hover:bg-accent hover:text-accent-foreground',
+  ghost: 'hover:bg-accent hover:text-accent-foreground',
+  destructive: 'bg-destructive text-destructive-foreground hover:bg-destructive/90',
 }
 
 export function Button({

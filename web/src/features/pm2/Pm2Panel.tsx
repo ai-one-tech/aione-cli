@@ -57,8 +57,8 @@ export function Pm2Panel({
     <section className="space-y-4 pb-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-100">PM2</h2>
-          <p className="text-xs text-slate-500">Managed PM2 processes and lifecycle controls.</p>
+          <h2 className="text-lg font-semibold">PM2</h2>
+          <p className="text-xs text-muted-foreground">Managed PM2 processes and lifecycle controls.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" onClick={onFlushAll} disabled={flushAllPending}>
@@ -79,7 +79,7 @@ export function Pm2Panel({
       <section className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-3">
-            <h3 className="text-sm font-medium text-slate-200">进程状态</h3>
+            <h3 className="text-sm font-medium">进程状态</h3>
             {selectedStatuses.length > 0 && (
               <Button variant="ghost" className="h-7 px-2 text-xs" onClick={onClearStatuses}>
                 Clear
@@ -90,7 +90,7 @@ export function Pm2Panel({
             {(pm2Statuses.length ? pm2Statuses : ['online', 'stopped', 'errored']).map((status) => (
               <label
                 key={status}
-                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-slate-800 bg-slate-900 px-3 text-sm text-slate-200 transition-colors hover:bg-slate-800"
+                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
               >
                 <Checkbox checked={selectedStatuses.includes(status)} onChange={() => onToggleStatus(status)} />
                 <span>{status}</span>
@@ -119,7 +119,7 @@ export function Pm2Panel({
         ))}
         {!visibleProcesses.length && (
           <Card className="lg:col-span-2">
-            <p className="text-sm text-slate-400">
+            <p className="text-sm text-muted-foreground">
               {pm2LoadFailed ? 'PM2 processes failed to load.' : 'No PM2 processes match the selected filters or search.'}
             </p>
           </Card>

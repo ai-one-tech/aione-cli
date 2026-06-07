@@ -54,8 +54,8 @@ export function ActionCard({
     <Card className="flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="truncate text-base font-semibold text-slate-100">{action.name}</h2>
-          <p className="mt-1 truncate text-xs text-slate-400">{action.id}</p>
+          <h2 className="truncate text-base font-semibold">{action.name}</h2>
+          <p className="mt-1 truncate text-xs text-muted-foreground">{action.id}</p>
         </div>
         <div className="flex shrink-0 items-center gap-1">
           <Badge tone={statusTone(status)}>{status}</Badge>
@@ -72,7 +72,7 @@ export function ActionCard({
           </Button>
           <Button
             variant="ghost"
-            className="h-8 w-8 px-0 text-rose-300 hover:text-rose-100"
+            className="h-8 w-8 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
             onClick={(event) => {
               event.stopPropagation()
               onDelete(action)
@@ -83,8 +83,8 @@ export function ActionCard({
           </Button>
         </div>
       </div>
-      <pre className="max-h-16 shrink-0 overflow-hidden rounded-md bg-slate-950 p-3 text-xs text-slate-300">{action.command}</pre>
-      <div className="grid shrink-0 gap-1 text-xs text-slate-400 sm:grid-cols-2">
+      <pre className="max-h-16 shrink-0 overflow-hidden rounded-md bg-muted p-3 text-xs text-muted-foreground">{action.command}</pre>
+      <div className="grid shrink-0 gap-1 text-xs text-muted-foreground sm:grid-cols-2">
         <p className="truncate">cwd: {action.cwd || '-'}</p>
         <p className="truncate">env: {Object.keys(action.env ?? {}).length ? Object.keys(action.env).join(', ') : '-'}</p>
       </div>
@@ -177,17 +177,17 @@ export function ActionCard({
         onScroll={(event) => {
           stickyLogRefs.current[action.id] = isScrolledToBottom(event.currentTarget)
         }}
-        className="min-h-0 flex-1 overflow-auto rounded-md border border-slate-800 bg-slate-950 p-3 font-mono text-xs"
+        className="min-h-0 flex-1 overflow-auto rounded-md border bg-black p-3 font-mono text-xs dark:bg-slate-950"
       >
         <div className="mb-2 flex items-center gap-2 text-slate-500">
-          <Terminal className="h-3.5 w-3.5 text-cyan-300" />
-          <span>Last 500 log lines</span>
+          <Terminal className="h-3.5 w-3.5 text-primary" />
+          <span className="text-slate-400">Last 500 log lines</span>
         </div>
         {logs.length ? (
           logs.map((event, index) => (
             <div
               key={`${event.created_at}-${index}`}
-              className={event.stream === 'stderr' ? 'text-rose-300' : event.kind === 'status' ? 'text-amber-200' : 'text-slate-300'}
+              className={event.stream === 'stderr' ? 'text-rose-400' : event.kind === 'status' ? 'text-amber-300' : 'text-slate-300'}
             >
               <span className="text-slate-600">{new Date(event.created_at).toLocaleTimeString()} </span>
               <span className="text-slate-500">[{event.stream}] </span>

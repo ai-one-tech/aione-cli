@@ -46,14 +46,14 @@ export function Pm2ProcessCard({
     <Card className="flex h-[400px] min-w-0 flex-col gap-3">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="truncate text-base font-semibold text-slate-100">{process.name}</h2>
-          <p className="mt-1 truncate text-xs text-slate-400">pm_id: {process.id}</p>
+          <h2 className="truncate text-base font-semibold">{process.name}</h2>
+          <p className="mt-1 truncate text-xs text-muted-foreground">pm_id: {process.id}</p>
         </div>
         <div className="flex shrink-0 items-center gap-1">
           <Badge tone={pm2Tone(process.status)}>{process.status}</Badge>
           <Button
             variant="ghost"
-            className="h-8 w-8 px-0 text-rose-300 hover:text-rose-100"
+            className="h-8 w-8 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
             onClick={() => onDelete(process)}
             aria-label="Delete PM2 process"
             title="Delete PM2 process"
@@ -63,7 +63,7 @@ export function Pm2ProcessCard({
         </div>
       </div>
 
-      <div className="grid shrink-0 gap-2 text-xs text-slate-400 sm:grid-cols-2">
+      <div className="grid shrink-0 gap-2 text-xs text-muted-foreground sm:grid-cols-2">
         <p className="truncate">cpu: {process.cpu.toFixed(1)}%</p>
         <p className="truncate">memory: {formatBytes(process.memory)}</p>
         <p className="truncate">restarts: {process.restarts}</p>
@@ -137,11 +137,11 @@ export function Pm2ProcessCard({
         onScroll={(event) => {
           stickyPm2LogRefs.current[process.id] = isScrolledToBottom(event.currentTarget)
         }}
-        className="min-h-0 flex-1 overflow-auto rounded-md border border-slate-800 bg-slate-950 p-3 font-mono text-xs"
+        className="min-h-0 flex-1 overflow-auto rounded-md border bg-black p-3 font-mono text-xs dark:bg-slate-950"
       >
         <div className="mb-2 flex items-center gap-2 text-slate-500">
-          <Terminal className="h-3.5 w-3.5 text-cyan-300" />
-          <span>Last 500 log lines</span>
+          <Terminal className="h-3.5 w-3.5 text-primary" />
+          <span className="text-slate-400">Last 500 log lines</span>
         </div>
         {logs.length ? (
           logs.map((event, index) => (

@@ -39,8 +39,8 @@ export function Pm2LogsDialog({
     >
       <div className="space-y-3">
         <div className="flex items-center gap-2">
-          <div className="min-w-0 flex-1 rounded-md border border-slate-800 bg-slate-950 px-3 py-2">
-            <p className="truncate text-xs text-slate-400">
+          <div className="min-w-0 flex-1 rounded-md border border-border bg-muted px-3 py-2">
+            <p className="truncate text-xs text-muted-foreground">
               {process ? `pm2 logs ${process.id} --raw --lines 200` : 'No process selected'}
             </p>
           </div>
@@ -70,16 +70,16 @@ export function Pm2LogsDialog({
             <Eraser className="h-4 w-4" />
           </Button>
         </div>
-        <div ref={logRef} className="max-h-[65vh] min-h-72 overflow-auto rounded-md border border-slate-800 bg-slate-950 p-4 font-mono text-xs">
+        <div ref={logRef} className="max-h-[65vh] min-h-72 overflow-auto rounded-md border border-border bg-slate-950 p-4 font-mono text-xs">
           {process && logs.length ? (
             logs.slice(-500).map((event, index) => (
               <div key={`${event.stream}-${index}`} className={`whitespace-pre-wrap ${pm2LogClassName(event.stream)}`}>
-                <span className="text-slate-500">[{event.stream}] </span>
+                <span className="text-muted-foreground/80">[{event.stream}] </span>
                 {stripAnsi(event.data)}
               </div>
             ))
           ) : (
-            <p className="text-slate-500">Waiting for PM2 log output.</p>
+            <p className="text-muted-foreground/80">Waiting for PM2 log output.</p>
           )}
         </div>
       </div>

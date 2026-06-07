@@ -18,12 +18,12 @@ export function DeleteActionDialog({
   return (
     <Dialog open={action !== null} title="Delete Action" onClose={onClose}>
       <div className="space-y-4">
-        {error && <div className="rounded-md border border-rose-400/40 bg-rose-400/10 p-3 text-sm text-rose-100">{error}</div>}
-        <div className="space-y-2 text-sm text-slate-300">
+        {error && <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
+        <div className="space-y-2 text-sm text-muted-foreground">
           <p>
-            确认删除 <span className="font-medium text-slate-100">{action?.name}</span>？
+            确认删除 <span className="font-medium text-foreground">{action?.name}</span>？
           </p>
-          <p className="text-xs text-slate-500">删除后该 action 配置将被移除。</p>
+          <p className="text-xs text-muted-foreground">删除后该 action 配置将被移除。</p>
         </div>
         <div className="flex justify-end gap-2">
           <Button type="button" variant="ghost" onClick={onClose}>

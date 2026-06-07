@@ -2,8 +2,8 @@ import type { ToastMessage, ToastTone } from '../types'
 
 function toastClassName(tone: ToastTone) {
   return tone === 'success'
-    ? 'border-emerald-400/40 bg-emerald-400/15 text-emerald-50'
-    : 'border-rose-400/40 bg-rose-400/15 text-rose-50'
+    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+    : 'border-destructive/40 bg-destructive/10 text-destructive'
 }
 
 export function ToastStack({ toasts }: { toasts: ToastMessage[] }) {

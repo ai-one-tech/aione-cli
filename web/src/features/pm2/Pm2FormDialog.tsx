@@ -25,16 +25,16 @@ export function Pm2FormDialog({
   return (
     <Dialog open={open} title="Add PM2 Task" onClose={onClose}>
       <form className="space-y-4" onSubmit={onSubmit}>
-        {error && <div className="rounded-md border border-rose-400/40 bg-rose-400/10 p-3 text-sm text-rose-100">{error}</div>}
-        <label className="space-y-1 text-sm text-slate-300">
+        {error && <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
+        <label className="space-y-1 text-sm text-muted-foreground">
           <span>Name</span>
           <Input value={form.name} onChange={(event) => onFormChange({ ...form, name: event.target.value })} required />
         </label>
-        <label className="space-y-1 text-sm text-slate-300">
+        <label className="space-y-1 text-sm text-muted-foreground">
           <span>Working Directory</span>
           <Input value={form.cwd} onChange={(event) => onFormChange({ ...form, cwd: event.target.value })} placeholder="/path/to/project" />
         </label>
-        <label className="space-y-1 text-sm text-slate-300">
+        <label className="space-y-1 text-sm text-muted-foreground">
           <span>Shell Command</span>
           <Textarea value={form.command} onChange={(event) => onFormChange({ ...form, command: event.target.value })} placeholder="npm run dev" required />
         </label>

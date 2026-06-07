@@ -2,6 +2,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import Search from 'lucide-react/dist/esm/icons/search'
 import X from 'lucide-react/dist/esm/icons/x'
+import Sun from 'lucide-react/dist/esm/icons/sun'
+import Moon from 'lucide-react/dist/esm/icons/moon'
 import { ToastStack } from './components/ToastStack'
 import { Button } from './components/ui/button'
 import { Input } from './components/ui/input'
@@ -38,6 +40,24 @@ function errorMessage(err: unknown, fallback: string) {
 
 export function App() {
   const queryClient = useQueryClient()
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('theme') as 'light' | 'dark' | null
+      if (saved) return saved
+      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+    }
+    return 'dark'
+  })
+
+  useEffect(() => {
+    const root = window.document.documentElement
+    root.classList.remove('light', 'dark')
+    root.classList.add(theme)
+    localStorage.setItem('theme', theme)
+  }, [theme])
+
+  const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))
+
   const logRefs = useRef<Record<string, HTMLDivElement | null>>({})
   const pm2LogRefs = useRef<Record<number, HTMLDivElement | null>>({})
   const stickyLogRefs = useRef<Record<string, boolean>>({})
@@ -413,19 +433,19 @@ export function App() {
   }
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100">
+    <main className="min-h-screen bg-background text-foreground transition-colors duration-300">
       <ToastStack toasts={toasts} />
       <section className="mx-auto flex min-h-screen max-w-7xl flex-col gap-5 px-4 py-5">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
-          <div>
-            <p className="text-sm font-medium text-cyan-300">Aione CLI</p>
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
+          <div className="flex-shrink-0">
+            <p className="text-sm font-medium text-primary">Aione CLI</p>
             <h1 className="text-2xl font-semibold tracking-tight">Control Center</h1>
           </div>
-          <div className="relative w-full sm:max-w-xl">
+          <div className="relative order-3 w-full sm:order-none sm:mx-auto sm:max-w-xl">
             <label htmlFor="global-search" className="sr-only">
               Search
             </label>
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               id="global-search"
               value={searchQuery}
@@ -437,7 +457,7 @@ export function App() {
               <Button
                 type="button"
                 variant="ghost"
-                className="absolute right-1 top-1/2 h-8 w-8 -translate-y-1/2 px-0 text-slate-400 hover:text-slate-100"
+                className="absolute right-1 top-1/2 h-8 w-8 -translate-y-1/2 px-0 text-muted-foreground hover:text-foreground"
                 onClick={() => setSearchQuery('')}
                 aria-label="Clear search"
                 title="Clear search"
@@ -446,18 +466,29 @@ export function App() {
               </Button>
             )}
           </div>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="ghost"
+              className="h-9 w-9 px-0"
+              onClick={toggleTheme}
+              aria-label="Toggle theme"
+              title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+            >
+              {theme === 'light' ? <Moon className="h-5 w-5" /> : <Sun className="h-5 w-5" />}
+            </Button>
+          </div>
         </header>
 
-        <TabsList className="border-b border-slate-800 pb-4">
+        <TabsList className="border-b pb-4">
           <TabsTrigger active={activePanel === 'actions'} className="relative pr-6" onClick={() => setActivePanel('actions')}>
             Actions
-            <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-slate-950 bg-cyan-300 px-1 text-[11px] font-semibold leading-none text-slate-950">
+            <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-primary px-1 text-[11px] font-semibold leading-none text-primary-foreground">
               {runningActionsCount}
             </span>
           </TabsTrigger>
           <TabsTrigger active={activePanel === 'pm2'} className="relative pr-6" onClick={() => setActivePanel('pm2')}>
             PM2
-            <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-slate-950 bg-emerald-300 px-1 text-[11px] font-semibold leading-none text-slate-950">
+            <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-emerald-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-emerald-300 dark:text-slate-950">
               {runningPm2Count}
             </span>
           </TabsTrigger>

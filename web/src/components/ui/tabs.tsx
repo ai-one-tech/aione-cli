@@ -15,8 +15,8 @@ export function TabsTrigger({
       className={cn(
         'h-9 rounded-md border px-3 text-sm font-medium transition-colors',
         active
-          ? 'border-cyan-400 bg-cyan-400 text-slate-950'
-          : 'border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-slate-100',
+          ? 'border-primary bg-primary text-primary-foreground'
+          : 'border-input bg-background text-muted-foreground hover:bg-accent hover:text-accent-foreground',
         className,
       )}
       {...props}
