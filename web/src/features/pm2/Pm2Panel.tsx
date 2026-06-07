@@ -1,4 +1,5 @@
 import type { MutableRefObject } from 'react'
+import AlertTriangle from 'lucide-react/dist/esm/icons/alert-triangle'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
 import FilterX from 'lucide-react/dist/esm/icons/filter-x'
 import Plus from 'lucide-react/dist/esm/icons/plus'
@@ -64,6 +65,7 @@ export function Pm2Panel({
 }) {
   const clearNamespacesActive = selectedNamespaces.length > 0
   const clearStatusesActive = selectedStatuses.length > 0
+  const pm2Unavailable = pm2LoadFailed
 
   return (
     <section className="space-y-4 pb-5">
@@ -73,15 +75,15 @@ export function Pm2Panel({
           <p className="text-xs text-muted-foreground">Managed PM2 processes and lifecycle controls.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" onClick={onFlushAll} disabled={flushAllPending}>
+          <Button variant="outline" onClick={onFlushAll} disabled={pm2Unavailable || flushAllPending}>
             <Eraser className="h-4 w-4" />
             Flush Logs
           </Button>
-          <Button variant="secondary" onClick={onSave} disabled={savePending}>
+          <Button variant="secondary" onClick={onSave} disabled={pm2Unavailable || savePending}>
             <Save className="h-4 w-4" />
             Save
           </Button>
-          <Button onClick={onOpenCreate}>
+          <Button onClick={onOpenCreate} disabled={pm2Unavailable}>
             <Plus className="h-4 w-4" />
             Add PM2 Task
           </Button>
@@ -166,9 +168,23 @@ export function Pm2Panel({
         ))}
         {!visibleProcesses.length && (
           <Card className="lg:col-span-2">
-            <p className="text-sm text-muted-foreground">
-              {pm2LoadFailed ? 'PM2 processes failed to load.' : 'No PM2 processes match the selected filters or search.'}
-            </p>
+            {pm2Unavailable ? (
+              <div className="space-y-3">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="mt-0.5 h-5 w-5 flex-shrink-0 text-amber-500" />
+                  <div className="space-y-1">
+                    <p className="text-sm font-medium">当前系统未安装 PM2，安装 PM2 后才可以使用此功能。</p>
+                    <p className="text-sm text-muted-foreground">请在服务器终端执行以下命令安装并验证：</p>
+                  </div>
+                </div>
+                <div className="grid gap-2 rounded-md border bg-muted/50 p-3 text-sm">
+                  <code className="font-mono">npm install -g pm2</code>
+                  <code className="font-mono">pm2 -v</code>
+                </div>
+              </div>
+            ) : (
+              <p className="text-sm text-muted-foreground">No PM2 processes match the selected filters or search.</p>
+            )}
           </Card>
         )}
       </section>
