@@ -11,6 +11,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use crate::shell;
+
+const PM2_STDOUT_BEGIN: &str = "__AIONE_PM2_STDOUT_BEGIN__";
+const PM2_STDOUT_END: &str = "__AIONE_PM2_STDOUT_END__";
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Pm2Process {
     pub id: i64,
@@ -50,13 +55,13 @@ pub struct Pm2LogEvent {
 }
 
 pub async fn list_processes() -> anyhow::Result<Vec<Pm2Process>> {
-    let output = Command::new("pm2")
-        .arg("jlist")
+    let args = vec!["jlist".to_string()];
+    let output = pm2_command(&args)
         .output()
         .await
         .context("running pm2 jlist")?;
     ensure_success("pm2 jlist", &output)?;
-    parse_jlist(&String::from_utf8_lossy(&output.stdout))
+    parse_jlist(&clean_pm2_stdout(&String::from_utf8_lossy(&output.stdout)))
 }
 
 pub async fn start_process(req: Pm2StartRequest) -> anyhow::Result<Pm2CommandResponse> {
@@ -84,8 +89,14 @@ pub async fn save() -> anyhow::Result<Pm2CommandResponse> {
 }
 
 pub async fn log_stream(id: i64) -> anyhow::Result<impl Stream<Item = Result<Event, axum::Error>>> {
-    let mut child = Command::new("pm2")
-        .args(["logs", &id.to_string(), "--raw", "--lines", "200"])
+    let args = vec![
+        "logs".to_string(),
+        id.to_string(),
+        "--raw".to_string(),
+        "--lines".to_string(),
+        "200".to_string(),
+    ];
+    let mut child = pm2_command(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -180,17 +191,41 @@ where
 }
 
 async fn run_pm2(args: Vec<String>) -> anyhow::Result<Pm2CommandResponse> {
-    let output = Command::new("pm2")
-        .args(&args)
+    let output = pm2_command(&args)
         .output()
         .await
         .with_context(|| format!("running pm2 {}", args.join(" ")))?;
     ensure_success(&format!("pm2 {}", args.join(" ")), &output)?;
     Ok(Pm2CommandResponse {
         ok: true,
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stdout: clean_pm2_stdout(&String::from_utf8_lossy(&output.stdout)),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
     })
+}
+
+fn pm2_command(args: &[String]) -> Command {
+    shell::command(&pm2_shell_script(args))
+}
+
+fn pm2_shell_script(args: &[String]) -> String {
+    let command_line = shell::shell_command_line("pm2", args);
+    format!(
+        "printf '%s\\n' {}\n{}\naione_pm2_exit_code=$?\nprintf '\\n%s\\n' {}\nexit $aione_pm2_exit_code",
+        shell::shell_quote(PM2_STDOUT_BEGIN),
+        command_line,
+        shell::shell_quote(PM2_STDOUT_END)
+    )
+}
+
+fn clean_pm2_stdout(stdout: &str) -> String {
+    let Some((_, after_begin)) = stdout.split_once(PM2_STDOUT_BEGIN) else {
+        return stdout.to_string();
+    };
+    let after_begin = after_begin.strip_prefix('\n').unwrap_or(after_begin);
+    let Some((pm2_stdout, _)) = after_begin.split_once(PM2_STDOUT_END) else {
+        return after_begin.to_string();
+    };
+    pm2_stdout.to_string()
 }
 
 fn ensure_success(command: &str, output: &std::process::Output) -> anyhow::Result<()> {
@@ -221,7 +256,7 @@ fn build_start_args(req: &Pm2StartRequest) -> anyhow::Result<Vec<String>> {
 
     let mut args = vec![
         "start".to_string(),
-        "sh".to_string(),
+        shell::script_shell_program().to_string_lossy().into_owned(),
         "--name".to_string(),
         name.to_string(),
     ];
@@ -334,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_start_args_without_shell_concatenation() {
+    fn builds_start_args_with_login_script_shell() {
         let args = build_start_args(&Pm2StartRequest {
             name: "web api".into(),
             namespace: Some("frontend".into()),
@@ -346,19 +381,58 @@ mod tests {
         assert_eq!(
             args,
             vec![
-                "start",
-                "sh",
-                "--name",
-                "web api",
-                "--namespace",
-                "frontend",
-                "--cwd",
-                "/srv/web",
-                "--",
-                "-lc",
-                "npm run dev -- --port 3000",
+                "start".to_string(),
+                shell::script_shell_program().to_string_lossy().into_owned(),
+                "--name".to_string(),
+                "web api".to_string(),
+                "--namespace".to_string(),
+                "frontend".to_string(),
+                "--cwd".to_string(),
+                "/srv/web".to_string(),
+                "--".to_string(),
+                "-lc".to_string(),
+                "npm run dev -- --port 3000".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn builds_quoted_pm2_shell_command() {
+        let args = vec![
+            "start".to_string(),
+            "sh".to_string(),
+            "--name".to_string(),
+            "web api".to_string(),
+            "--".to_string(),
+            "-lc".to_string(),
+            "npm run dev -- --port 3000".to_string(),
+        ];
+
+        assert_eq!(
+            shell::shell_command_line("pm2", &args),
+            "pm2 start sh --name 'web api' -- -lc 'npm run dev -- --port 3000'"
+        );
+    }
+
+    #[test]
+    fn extracts_pm2_stdout_from_login_shell_noise() {
+        let stdout = "-> load ~/.zprofile\n__AIONE_PM2_STDOUT_BEGIN__\n[{\"pm_id\":1,\"pm2_env\":{\"status\":\"online\"}}]\n__AIONE_PM2_STDOUT_END__\n";
+
+        assert_eq!(
+            clean_pm2_stdout(stdout),
+            "[{\"pm_id\":1,\"pm2_env\":{\"status\":\"online\"}}]\n"
+        );
+        assert_eq!(parse_jlist(&clean_pm2_stdout(stdout)).unwrap()[0].id, 1);
+    }
+
+    #[test]
+    fn pm2_shell_script_avoids_zsh_readonly_status_variable() {
+        let script = pm2_shell_script(&["jlist".to_string()]);
+
+        assert!(!script.contains("status=$?"));
+        assert!(!script.contains("exit $status"));
+        assert!(script.contains("aione_pm2_exit_code=$?"));
+        assert!(script.contains("exit $aione_pm2_exit_code"));
     }
 
     #[test]

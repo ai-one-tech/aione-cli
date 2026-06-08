@@ -168,7 +168,6 @@ Aione CLI 支持安装为当前用户的自启动服务：
 aione-cli install --host 127.0.0.1 --port 37891
 aione-cli start
 aione-cli status
-aione-cli env sync
 aione-cli restart
 aione-cli stop
 aione-cli uninstall
@@ -182,12 +181,7 @@ aione-cli install --host 127.0.0.1 --port 37891 --auth-token your-token
 
 `install` 会保存所选 `serve` 参数并为当前用户启用自启动。可选参数还包括 `--config` 和 `--database`。
 
-`install` 也会把当前 `PATH` 和可选 `PM2_HOME` 写入 `~/.aione-cli/service.env`。服务启动时会加载该文件，使 PM2 和已配置动作能够找到通过 nvm、npm 或其他用户级工具链安装的工具。终端环境变化后，请运行：
-
-```bash
-aione-cli env sync
-aione-cli restart
-```
+后台创建的交互式 Terminal 会优先使用当前用户的登录 Shell，并以 login + interactive 模式启动。macOS 常见的 zsh 配置会因此加载 `.zprofile` 和 `.zshrc` 中的初始化脚本、函数与 alias。一次性 Action 命令和 PM2 调用会通过登录 Shell 执行，使通过 nvm、npm 或其他用户级工具链安装的工具可以从 Shell 初始化脚本中解析；如果使用的是不兼容脚本语法的 Shell，则脚本命令回退到普通 `sh` 模式。
 
 平台服务后端：
 
@@ -340,10 +334,9 @@ commands:
 
 ### PM2 页面提示不可用怎么办？
 
-请确认当前系统已安装 PM2，并且 Aione CLI 服务进程能够在 `PATH` 中找到 `pm2`。如果是服务模式运行，更新终端环境后需要执行：
+请确认当前用户的登录 Shell 初始化脚本中可以找到 `pm2`，例如手动打开终端后执行 `pm2 --version` 能正常输出。服务模式运行时，修改 Shell 初始化脚本或更新二进制后需要重启服务：
 
 ```bash
-aione-cli env sync
 aione-cli restart
 ```
 

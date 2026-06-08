@@ -10,18 +10,6 @@ commands:
     command: pm2 list
     parser:
       type: raw
-  - id: pm2-logs
-    name: PM2 Logs
-    group: pm2
-    description: Show PM2 logs for an app.
-    command: pm2 logs {{app}}
-    params:
-      app:
-        type: string
-        required: true
-        description: PM2 app name or id.
-    parser:
-      type: raw
   - id: codex-help
     name: Codex Help
     group: codex
@@ -29,25 +17,11 @@ commands:
     command: codex --help
     parser:
       type: raw
-  - id: codex-version
-    name: Codex Version
-    group: codex
-    description: Show Codex CLI version.
-    command: codex --version
-    parser:
-      type: raw
   - id: claude-help
     name: Claude Help
     group: claude
     description: Show Claude CLI help.
     command: claude --help
-    parser:
-      type: raw
-  - id: claude-version
-    name: Claude Version
-    group: claude
-    description: Show Claude CLI version.
-    command: claude --version
     parser:
       type: raw
 "#

@@ -1,11 +1,9 @@
 use std::ffi::OsString;
 use std::fs;
-use std::path::{PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{anyhow, Context};
-
-use crate::env_file;
 
 #[cfg(target_os = "macos")]
 const APP_LABEL: &str = "com.aione-cli";
@@ -24,8 +22,6 @@ pub struct ServiceInstallOptions {
 }
 
 pub fn install(options: ServiceInstallOptions) -> anyhow::Result<PathBuf> {
-    let env_path = sync_environment()?;
-    println!("synced service environment {}", env_path.display());
     platform::install(options)
 }
 
@@ -47,52 +43,6 @@ pub fn restart() -> anyhow::Result<()> {
 
 pub fn status() -> anyhow::Result<()> {
     platform::status()
-}
-
-pub fn sync_environment() -> anyhow::Result<PathBuf> {
-    let env_path = service_env_path()?;
-    if let Some(parent) = env_path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "creating service environment directory {}",
-                parent.display()
-            )
-        })?;
-    }
-
-    let mut lines = Vec::new();
-    if let Some(path) = std::env::var_os("PATH") {
-        lines.push(format!("PATH={}", quote_env_value(&path.to_string_lossy())));
-    }
-    if let Some(pm2_home) = std::env::var_os("PM2_HOME") {
-        lines.push(format!(
-            "PM2_HOME={}",
-            quote_env_value(&pm2_home.to_string_lossy())
-        ));
-    }
-
-    fs::write(&env_path, format!("{}\n", lines.join("\n")))
-        .with_context(|| format!("writing service environment {}", env_path.display()))?;
-    Ok(env_path)
-}
-
-pub fn load_synced_environment() -> anyhow::Result<Option<PathBuf>> {
-    let env_path = service_env_path()?;
-    if !env_path.exists() {
-        return Ok(None);
-    }
-
-    for (key, value) in env_file::load_env_file(Some(env_path.as_path()), None)? {
-        std::env::set_var(key, value);
-    }
-    Ok(Some(env_path))
-}
-
-pub fn service_env_path() -> anyhow::Result<PathBuf> {
-    let home = dirs::home_dir()
-        .ok_or_else(|| anyhow!("cannot resolve home directory"))?
-        .join(".aione-cli");
-    Ok(home.join("service.env"))
 }
 
 fn serve_args(options: &ServiceInstallOptions) -> Vec<OsString> {
@@ -120,10 +70,6 @@ fn serve_args(options: &ServiceInstallOptions) -> Vec<OsString> {
 
 fn current_exe() -> anyhow::Result<PathBuf> {
     std::env::current_exe().context("resolving current executable path")
-}
-
-fn quote_env_value(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn run_status(mut command: Command, display: &str) -> anyhow::Result<()> {
@@ -194,12 +140,10 @@ mod platform {
     fn service_file_content(options: &ServiceInstallOptions) -> anyhow::Result<String> {
         let exe = current_exe()?;
         let args = serve_args(options);
-        let env_path = service_env_path()?;
         let exec_start = std::iter::once(systemd_escape_arg(exe.as_path().as_os_str()))
             .chain(args.iter().map(|arg| systemd_escape_arg(arg.as_os_str())))
             .collect::<Vec<_>>()
             .join(" ");
-        let environment_file = systemd_escape_arg(env_path.as_os_str());
 
         Ok(format!(
             r#"[Unit]
@@ -208,7 +152,6 @@ After=network.target
 
 [Service]
 Type=simple
-EnvironmentFile=-{environment_file}
 ExecStart={exec_start}
 Restart=on-failure
 RestartSec=2
