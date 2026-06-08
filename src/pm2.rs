@@ -176,6 +176,9 @@ where
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            if stream_name == "stderr" && shell::filter_interactive_shell_stderr(&line).is_none() {
+                continue;
+            }
             if tx
                 .send(Pm2LogEvent {
                     stream: stream_name.to_string(),
@@ -199,7 +202,7 @@ async fn run_pm2(args: Vec<String>) -> anyhow::Result<Pm2CommandResponse> {
     Ok(Pm2CommandResponse {
         ok: true,
         stdout: clean_pm2_stdout(&String::from_utf8_lossy(&output.stdout)),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        stderr: clean_pm2_stderr(&String::from_utf8_lossy(&output.stderr)),
     })
 }
 
@@ -228,11 +231,19 @@ fn clean_pm2_stdout(stdout: &str) -> String {
     pm2_stdout.to_string()
 }
 
+fn clean_pm2_stderr(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter_map(shell::filter_interactive_shell_stderr)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn ensure_success(command: &str, output: &std::process::Output) -> anyhow::Result<()> {
     if output.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = clean_pm2_stderr(&String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     Err(anyhow!(
         "{command} failed: {}",
@@ -273,7 +284,8 @@ fn build_start_args(req: &Pm2StartRequest) -> anyhow::Result<Vec<String>> {
         args.push("--cwd".to_string());
         args.push(cwd.display().to_string());
     }
-    args.extend(["--".to_string(), "-lc".to_string(), command.to_string()]);
+    args.push("--".to_string());
+    args.extend(shell::script_args(command));
     Ok(args)
 }
 
@@ -369,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_start_args_with_login_script_shell() {
+    fn builds_start_args_with_shell_startup_prelude() {
         let args = build_start_args(&Pm2StartRequest {
             name: "web api".into(),
             namespace: Some("frontend".into()),
@@ -379,7 +391,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            args,
+            &args[..9],
             vec![
                 "start".to_string(),
                 shell::script_shell_program().to_string_lossy().into_owned(),
@@ -390,10 +402,12 @@ mod tests {
                 "--cwd".to_string(),
                 "/srv/web".to_string(),
                 "--".to_string(),
-                "-lc".to_string(),
-                "npm run dev -- --port 3000".to_string(),
             ]
         );
+        assert!(args[9..].contains(&"-i".to_string()));
+        assert!(args[9..].contains(&"-c".to_string()));
+        let script = args.last().unwrap();
+        assert_eq!(script, "npm run dev -- --port 3000");
     }
 
     #[test]
@@ -423,6 +437,13 @@ mod tests {
             "[{\"pm_id\":1,\"pm2_env\":{\"status\":\"online\"}}]\n"
         );
         assert_eq!(parse_jlist(&clean_pm2_stdout(stdout)).unwrap()[0].id, 1);
+    }
+
+    #[test]
+    fn filters_interactive_shell_noise_from_pm2_stderr() {
+        let stderr = "bash: cannot set terminal process group (-1): Inappropriate ioctl for device\nbash: no job control in this shell\nreal error\n";
+
+        assert_eq!(clean_pm2_stderr(stderr), "real error");
     }
 
     #[test]

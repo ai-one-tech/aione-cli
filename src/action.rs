@@ -355,6 +355,10 @@ where
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => {
+                    if stream == "stderr" && shell::filter_interactive_shell_stderr(&line).is_none()
+                    {
+                        continue;
+                    }
                     if stream == "stdout" {
                         let mut stdout = run.stdout.lock().await;
                         stdout.push_str(&line);
