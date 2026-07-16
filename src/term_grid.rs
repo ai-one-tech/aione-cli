@@ -150,7 +150,9 @@ pub fn actions_for_link(link: &TermGridLink) -> anyhow::Result<Vec<CommandDefini
             });
         }
     }
-    actions.sort_by(|a, b| a.group.cmp(&b.group).then(a.name.cmp(&b.name)));
+    // Preserve the order cells are declared in the .tg file (grid position order),
+    // matching how the TermGrid plugin renders cells by array index. Do not
+    // re-sort by group/name — that diverges from the plugin's grid layout order.
     Ok(actions)
 }
 
