@@ -32,9 +32,29 @@ pub struct AppConfig {
     #[serde(default)]
     pub auth: AuthConfig,
     #[serde(default)]
+    pub settings: AppSettings,
+    #[serde(default)]
     pub commands: Vec<CommandDefinition>,
     #[serde(default)]
     pub term_grid_links: Vec<TermGridLink>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default = "default_terminal_log_lines")]
+    pub terminal_log_lines: usize,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            terminal_log_lines: default_terminal_log_lines(),
+        }
+    }
+}
+
+pub fn default_terminal_log_lines() -> usize {
+    5000
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

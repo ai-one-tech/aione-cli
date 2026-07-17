@@ -3,6 +3,7 @@ import { Button } from '../../components/ui/button'
 import { Dialog } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
 import type { TermGridLinkFormState } from '../../types'
+import { useI18n } from '../../i18n'
 
 export function TermGridLinkDialog({
   open,
@@ -21,12 +22,13 @@ export function TermGridLinkDialog({
   onSubmit: (event: React.FormEvent) => void
   onFormChange: (form: TermGridLinkFormState) => void
 }) {
+  const { t } = useI18n()
   return (
-    <Dialog open={open} title="Link TermGrid Project" onClose={onClose}>
+    <Dialog open={open} title={t('termGrid.linkTitle')} onClose={onClose}>
       <form className="space-y-4" onSubmit={onSubmit}>
         {error && <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
         <label className="space-y-1 text-sm text-muted-foreground">
-          <span>Project Path</span>
+          <span>{t('termGrid.projectPath')}</span>
           <Input
             value={form.path}
             onChange={(event) => onFormChange({ ...form, path: event.target.value })}
@@ -37,10 +39,10 @@ export function TermGridLinkDialog({
         </label>
         <div className="flex justify-end gap-2">
           <Button type="button" variant="ghost" onClick={onClose}>
-            Cancel
+            {t('common.cancel')}
           </Button>
           <Button type="submit" disabled={isSaving || !form.path.trim()}>
-            Link
+            {t('termGrid.link')}
           </Button>
         </div>
       </form>

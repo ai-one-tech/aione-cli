@@ -83,9 +83,14 @@ pub async fn save() -> anyhow::Result<Pm2CommandResponse> {
     run_pm2(vec!["save".to_string()]).await
 }
 
-pub async fn log_stream(id: i64) -> anyhow::Result<impl Stream<Item = Result<Event, axum::Error>>> {
+pub async fn log_stream(
+    id: i64,
+    terminal_log_lines: usize,
+) -> anyhow::Result<impl Stream<Item = Result<Event, axum::Error>>> {
+    let id = id.to_string();
+    let terminal_log_lines = terminal_log_lines.to_string();
     let mut child = Command::new("pm2")
-        .args(["logs", &id.to_string(), "--raw", "--lines", "200"])
+        .args(["logs", &id, "--raw", "--lines", &terminal_log_lines])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)

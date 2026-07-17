@@ -2,6 +2,8 @@ pub fn default_config_yaml() -> &'static str {
     r#"auth:
   enabled: false
   token:
+settings:
+  terminal_log_lines: 5000
 commands:
   - id: pm2-list
     name: PM2 List

@@ -7,17 +7,13 @@ import { Dialog } from '../../components/ui/dialog'
 import { statusTone } from '../../lib/actions'
 import { stripAnsi } from '../../lib/logs'
 import type { ActionDefinition, ActionHistoryRecord, ActionRunStatus } from '../../types'
+import { statusLabel, useI18n } from '../../i18n'
 
 const collapsedLogLineLimit = 2
 const expandedLogLineLimit = 20
 
-function formatDate(value?: string) {
-  if (!value) return '-'
-  return new Date(value).toLocaleString()
-}
-
 function duration(record: ActionHistoryRecord) {
-  if (!record.finished_at) return 'running'
+  if (!record.finished_at) return '-'
   const started = new Date(record.started_at).getTime()
   const finished = new Date(record.finished_at).getTime()
   if (!Number.isFinite(started) || !Number.isFinite(finished)) return '-'
@@ -35,8 +31,9 @@ function logLines(output: string) {
 }
 
 function LogPreview({ output, expanded, onToggle }: { output: string; expanded: boolean; onToggle: () => void }) {
+  const { t } = useI18n()
   if (!output) {
-    return <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-border bg-slate-950 p-3 font-mono text-xs text-slate-300">No output.</pre>
+    return <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-border bg-slate-950 p-3 font-mono text-xs text-slate-300">{t('history.noOutput')}</pre>
   }
 
   const lines = logLines(output)
@@ -49,12 +46,14 @@ function LogPreview({ output, expanded, onToggle }: { output: string; expanded: 
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-3">
         <span className="text-xs text-muted-foreground">
-          {hiddenCount > 0 ? `显示最后 ${visibleLines.length} / ${lines.length} 行` : `${lines.length} 行`}
+          {hiddenCount > 0
+            ? t('history.lastLines', { visible: visibleLines.length, total: lines.length })
+            : t('history.lines', { count: lines.length })}
         </span>
         {canExpand && (
           <Button type="button" variant="outline" className="h-8 px-2 text-xs" onClick={onToggle}>
             {expanded ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-            {expanded ? '收起' : '展开'}
+            {expanded ? t('common.collapse') : t('common.expand')}
           </Button>
         )}
       </div>
@@ -76,27 +75,28 @@ export function ActionHistoryDialog({
   isError: boolean
   onClose: () => void
 }) {
+  const { language, t } = useI18n()
   const [expandedLogs, setExpandedLogs] = useState<Record<string, boolean>>({})
 
   return (
-    <Dialog open={action !== null} title={action ? `${action.name} History` : 'Execution History'} onClose={onClose} className="max-w-6xl">
+    <Dialog open={action !== null} title={action ? t('history.title', { name: action.name }) : t('history.executionHistory')} onClose={onClose} className="max-w-6xl">
       <div className="space-y-3">
-        {isLoading && <p className="text-sm text-muted-foreground">Loading history...</p>}
-        {isError && <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">History failed to load.</div>}
+        {isLoading && <p className="text-sm text-muted-foreground">{t('history.loading')}</p>}
+        {isError && <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{t('history.loadFailed')}</div>}
         {!isLoading && !isError && records.length === 0 && (
-          <p className="text-sm text-muted-foreground">No execution history.</p>
+          <p className="text-sm text-muted-foreground">{t('history.empty')}</p>
         )}
         {records.map((record) => {
           const output = [record.stdout, record.stderr].filter(Boolean).join('\n')
           return (
             <section key={record.id} className="space-y-3 rounded-md border border-border p-3">
               <div className="flex flex-wrap items-center gap-2">
-                <Badge tone={stateTone(record.state)}>{record.state}</Badge>
-                <span className="text-xs text-muted-foreground">started: {formatDate(record.started_at)}</span>
-                <span className="text-xs text-muted-foreground">finished: {formatDate(record.finished_at)}</span>
-                <span className="text-xs text-muted-foreground">duration: {duration(record)}</span>
-                <span className="text-xs text-muted-foreground">exit: {record.status}</span>
-                <span className="text-xs text-muted-foreground">group: {record.group || '-'}</span>
+                <Badge tone={stateTone(record.state)}>{statusLabel(t, record.state)}</Badge>
+                <span className="text-xs text-muted-foreground">{t('history.started')}: {new Date(record.started_at).toLocaleString(language)}</span>
+                <span className="text-xs text-muted-foreground">{t('history.finished')}: {record.finished_at ? new Date(record.finished_at).toLocaleString(language) : '-'}</span>
+                <span className="text-xs text-muted-foreground">{t('history.duration')}: {duration(record)}</span>
+                <span className="text-xs text-muted-foreground">{t('history.exit')}: {record.status}</span>
+                <span className="text-xs text-muted-foreground">{t('history.group')}: {record.group || '-'}</span>
               </div>
               <div className="rounded-md bg-muted px-3 py-2">
                 <p className="break-all font-mono text-xs text-muted-foreground">{record.rendered_command}</p>

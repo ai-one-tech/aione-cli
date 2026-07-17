@@ -1,6 +1,7 @@
 import { Button } from '../../components/ui/button'
 import { Dialog } from '../../components/ui/dialog'
 import type { Pm2Process } from '../../types'
+import { useI18n } from '../../i18n'
 
 export function DeletePm2Dialog({
   process,
@@ -15,19 +16,20 @@ export function DeletePm2Dialog({
   onClose: () => void
   onConfirm: (process: Pm2Process) => void
 }) {
+  const { t } = useI18n()
   return (
-    <Dialog open={process !== null} title="Delete PM2 Process" onClose={onClose}>
+    <Dialog open={process !== null} title={t('pm2.deleteProcess')} onClose={onClose}>
       <div className="space-y-4">
         {error && <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{error}</div>}
         <div className="space-y-2 text-sm text-muted-foreground">
           <p>
-            确认从 PM2 删除 <span className="font-medium text-foreground">{process?.name}</span>？
+            {t('pm2.deleteConfirm', { name: process?.name ?? '' })}
           </p>
-          <p className="text-xs text-muted-foreground">删除后该进程会从 PM2 进程列表中移除。</p>
+          <p className="text-xs text-muted-foreground">{t('pm2.deleteHint')}</p>
         </div>
         <div className="flex justify-end gap-2">
           <Button type="button" variant="ghost" onClick={onClose}>
-            Cancel
+            {t('common.cancel')}
           </Button>
           <Button
             type="button"
@@ -37,7 +39,7 @@ export function DeletePm2Dialog({
               if (process) onConfirm(process)
             }}
           >
-            Delete
+            {t('common.delete')}
           </Button>
         </div>
       </div>

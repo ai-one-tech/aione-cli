@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
@@ -25,12 +26,14 @@ const ACTION_STOP_GRACE_PERIOD: Duration = Duration::from_millis(500);
 pub struct ActionRunManager {
     runs: Arc<RwLock<HashMap<String, Arc<ManagedActionRun>>>>,
     active_by_action: Arc<RwLock<HashMap<String, String>>>,
+    terminal_log_lines: Arc<AtomicUsize>,
     db: Database,
 }
 
 struct ManagedActionRun {
     meta: RwLock<ActionRunMeta>,
-    logs: Mutex<Vec<ActionRunEvent>>,
+    logs: Mutex<VecDeque<ActionRunEvent>>,
+    terminal_log_lines: Arc<AtomicUsize>,
     stdout: Mutex<String>,
     stderr: Mutex<String>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
@@ -105,11 +108,24 @@ impl Default for ActionRunRequest {
 }
 
 impl ActionRunManager {
-    pub fn new(db: Database) -> Self {
+    pub fn new(db: Database, terminal_log_lines: usize) -> Self {
         Self {
             runs: Arc::new(RwLock::new(HashMap::new())),
             active_by_action: Arc::new(RwLock::new(HashMap::new())),
+            terminal_log_lines: Arc::new(AtomicUsize::new(terminal_log_lines)),
             db,
+        }
+    }
+
+    pub async fn set_terminal_log_lines(&self, terminal_log_lines: usize) {
+        self.terminal_log_lines
+            .store(terminal_log_lines, Ordering::Relaxed);
+        let runs = self.runs.read().await.values().cloned().collect::<Vec<_>>();
+        for run in runs {
+            let mut logs = run.logs.lock().await;
+            while logs.len() > terminal_log_lines {
+                logs.pop_front();
+            }
         }
     }
 
@@ -172,7 +188,8 @@ impl ActionRunManager {
                 started_at: Utc::now(),
                 finished_at: None,
             }),
-            logs: Mutex::new(Vec::new()),
+            logs: Mutex::new(VecDeque::new()),
+            terminal_log_lines: Arc::clone(&self.terminal_log_lines),
             stdout: Mutex::new(String::new()),
             stderr: Mutex::new(String::new()),
             stop_tx: Mutex::new(Some(stop_tx)),
@@ -560,14 +577,20 @@ async fn push_event(
         created_at: Utc::now(),
     };
     drop(meta);
-    run.logs.lock().await.push(event.clone());
+    let terminal_log_lines = run.terminal_log_lines.load(Ordering::Relaxed);
+    let mut logs = run.logs.lock().await;
+    logs.push_back(event.clone());
+    while logs.len() > terminal_log_lines {
+        logs.pop_front();
+    }
+    drop(logs);
     let _ = run.sender.send(event);
 }
 
 async fn snapshot(run: &Arc<ManagedActionRun>) -> ActionRunSnapshot {
     ActionRunSnapshot {
         meta: run.meta.read().await.clone(),
-        logs: run.logs.lock().await.clone(),
+        logs: run.logs.lock().await.iter().cloned().collect(),
     }
 }
 
@@ -596,7 +619,10 @@ mod tests {
     #[tokio::test]
     async fn runs_shell_action_and_captures_logs() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new(Database::open(&dir.path().join("db.sqlite")).unwrap());
+        let manager = ActionRunManager::new(
+            Database::open(&dir.path().join("db.sqlite")).unwrap(),
+            5000,
+        );
         let started = manager
             .run(action("echo hello"), ActionRunRequest::default())
             .await
@@ -616,7 +642,10 @@ mod tests {
     #[tokio::test]
     async fn stops_running_action() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new(Database::open(&dir.path().join("db.sqlite")).unwrap());
+        let manager = ActionRunManager::new(
+            Database::open(&dir.path().join("db.sqlite")).unwrap(),
+            5000,
+        );
         let started = manager
             .run(action("sleep 5"), ActionRunRequest::default())
             .await
@@ -638,7 +667,10 @@ mod tests {
             heartbeat.display(),
             pidfile.display()
         );
-        let manager = ActionRunManager::new(Database::open(&dir.path().join("db.sqlite")).unwrap());
+        let manager = ActionRunManager::new(
+            Database::open(&dir.path().join("db.sqlite")).unwrap(),
+            5000,
+        );
         let started = manager
             .run(action(&command), ActionRunRequest::default())
             .await

@@ -22,6 +22,10 @@ export type ToastMessage = {
   message: string
 }
 
+export type AppSettings = {
+  terminal_log_lines: number
+}
+
 export type ActionRunEvent = {
   run_id: string
   action_id: string

@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::action::{ActionRunManager, ActionRunRequest};
 use crate::command::{run_defined_command, RunRequest};
-use crate::config::{self, ActionType, AppConfig, CommandDefinition, ParserDefinition, Paths};
+use crate::config::{self, ActionType, AppConfig, AppSettings, CommandDefinition, ParserDefinition, Paths};
 use crate::db::Database;
 use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::session::{CreateSessionRequest, SendCommandRequest, SessionManager, SetEnvRequest};
@@ -116,6 +116,11 @@ pub struct LinkTermGridRequest {
     pub path: PathBuf,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateSettingsRequest {
+    pub terminal_log_lines: usize,
+}
+
 fn default_action_type() -> ActionType {
     ActionType::Shell
 }
@@ -130,10 +135,13 @@ impl AppState {
         if let Some(database) = database_path {
             paths.database = database;
         }
+        if config.settings.terminal_log_lines == 0 {
+            anyhow::bail!("settings.terminal_log_lines must be greater than 0");
+        }
         let auth = AuthSettings::from_config(&config, auth_token)?;
         let db = Database::open(&paths.database)?;
         let sessions = SessionManager::new(db.clone());
-        let action_runs = ActionRunManager::new(db.clone());
+        let action_runs = ActionRunManager::new(db.clone(), config.settings.terminal_log_lines);
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 paths,
@@ -178,6 +186,7 @@ impl AuthSettings {
 pub fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/health", get(health))
+        .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/commands", get(list_commands))
         .route("/api/commands/groups", get(command_groups))
         .route("/api/commands/:id", get(get_command))
@@ -450,6 +459,33 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "database": state.inner.paths.database,
         "commands": config.commands.len()
     }))
+}
+
+async fn get_settings(State(state): State<AppState>) -> Json<AppSettings> {
+    Json(state.inner.config.read().await.settings.clone())
+}
+
+async fn update_settings(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateSettingsRequest>,
+) -> Result<Json<AppSettings>, ApiError> {
+    if req.terminal_log_lines == 0 {
+        return Err(ApiError::bad_request(
+            "terminal_log_lines must be greater than 0",
+        ));
+    }
+    let settings = {
+        let mut config = state.inner.config.write().await;
+        config.settings.terminal_log_lines = req.terminal_log_lines;
+        config::save_config(&state.inner.paths.config, &config)?;
+        config.settings.clone()
+    };
+    state
+        .inner
+        .action_runs
+        .set_terminal_log_lines(settings.terminal_log_lines)
+        .await;
+    Ok(Json(settings))
 }
 
 async fn list_commands(
@@ -835,9 +871,11 @@ async fn save_pm2() -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
 }
 
 async fn pm2_log_events(
+    State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, ApiError> {
-    Ok(Sse::new(crate::pm2::log_stream(id).await?).keep_alive(
+    let terminal_log_lines = state.inner.config.read().await.settings.terminal_log_lines;
+    Ok(Sse::new(crate::pm2::log_stream(id, terminal_log_lines).await?).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keepalive"),

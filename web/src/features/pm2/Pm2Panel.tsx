@@ -9,6 +9,7 @@ import { Card } from '../../components/ui/card'
 import { Checkbox } from '../../components/ui/checkbox'
 import type { Pm2LogEvent, Pm2Process } from '../../types'
 import { Pm2ProcessCard } from './Pm2ProcessCard'
+import { statusLabel, useI18n } from '../../i18n'
 
 export function Pm2Panel({
   visibleProcesses,
@@ -18,6 +19,7 @@ export function Pm2Panel({
   selectedNamespaces,
   pm2LoadFailed,
   logsByProcess,
+  logLineLimit,
   pm2LogRefs,
   stickyPm2LogRefs,
   flushAllPending,
@@ -44,6 +46,7 @@ export function Pm2Panel({
   selectedNamespaces: string[]
   pm2LoadFailed: boolean
   logsByProcess: Record<number, Pm2LogEvent[]>
+  logLineLimit: number
   pm2LogRefs: MutableRefObject<Record<number, HTMLDivElement | null>>
   stickyPm2LogRefs: MutableRefObject<Record<number, boolean>>
   flushAllPending: boolean
@@ -63,6 +66,7 @@ export function Pm2Panel({
   onClearProcessLogs: (processId: number) => void
   onExpandLogs: (process: Pm2Process) => void
 }) {
+  const { t } = useI18n()
   const clearNamespacesActive = selectedNamespaces.length > 0
   const clearStatusesActive = selectedStatuses.length > 0
   const pm2Unavailable = pm2LoadFailed
@@ -72,20 +76,20 @@ export function Pm2Panel({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold">PM2</h2>
-          <p className="text-xs text-muted-foreground">Managed PM2 processes and lifecycle controls.</p>
+          <p className="text-xs text-muted-foreground">{t('pm2.description')}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" onClick={onFlushAll} disabled={pm2Unavailable || flushAllPending}>
             <Eraser className="h-4 w-4" />
-            Flush Logs
+            {t('pm2.flushLogs')}
           </Button>
           <Button variant="secondary" onClick={onSave} disabled={pm2Unavailable || savePending}>
             <Save className="h-4 w-4" />
-            Save
+            {t('common.save')}
           </Button>
           <Button onClick={onOpenCreate} disabled={pm2Unavailable}>
             <Plus className="h-4 w-4" />
-            Add PM2 Task
+            {t('pm2.addTask')}
           </Button>
         </div>
       </div>
@@ -93,7 +97,7 @@ export function Pm2Panel({
       <section className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-2">
           <div className="flex h-7 items-center justify-between gap-3">
-            <h3 className="text-sm font-medium">空间</h3>
+            <h3 className="text-sm font-medium">{t('pm2.namespaces')}</h3>
             <Button
               variant="ghost"
               className={
@@ -101,8 +105,8 @@ export function Pm2Panel({
               }
               onClick={onClearNamespaces}
               disabled={!clearNamespacesActive}
-              aria-label="清除空间筛选"
-              title="清除空间筛选"
+              aria-label={t('pm2.clearNamespaceFilter')}
+              title={t('pm2.clearNamespaceFilter')}
             >
               <FilterX className="h-4 w-4" />
             </Button>
@@ -121,7 +125,7 @@ export function Pm2Panel({
         </div>
         <div className="space-y-2">
           <div className="flex h-7 items-center justify-between gap-3">
-            <h3 className="text-sm font-medium">进程状态</h3>
+            <h3 className="text-sm font-medium">{t('pm2.processStatus')}</h3>
             <Button
               variant="ghost"
               className={
@@ -129,8 +133,8 @@ export function Pm2Panel({
               }
               onClick={onClearStatuses}
               disabled={!clearStatusesActive}
-              aria-label="清除进程状态筛选"
-              title="清除进程状态筛选"
+              aria-label={t('pm2.clearStatusFilter')}
+              title={t('pm2.clearStatusFilter')}
             >
               <FilterX className="h-4 w-4" />
             </Button>
@@ -142,7 +146,7 @@ export function Pm2Panel({
                 className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
               >
                 <Checkbox checked={selectedStatuses.includes(status)} onChange={() => onToggleStatus(status)} />
-                <span>{status}</span>
+                <span>{statusLabel(t, status)}</span>
               </label>
             ))}
           </div>
@@ -154,7 +158,8 @@ export function Pm2Panel({
           <Pm2ProcessCard
             key={process.id}
             process={process}
-            logs={logsByProcess[process.id]?.slice(-500) ?? []}
+            logs={logsByProcess[process.id]?.slice(-logLineLimit) ?? []}
+            logLineLimit={logLineLimit}
             pm2LogRefs={pm2LogRefs}
             stickyPm2LogRefs={stickyPm2LogRefs}
             pm2ActionPending={pm2ActionPending}
@@ -173,8 +178,8 @@ export function Pm2Panel({
                 <div className="flex items-start gap-3">
                   <AlertTriangle className="mt-0.5 h-5 w-5 flex-shrink-0 text-amber-500" />
                   <div className="space-y-1">
-                    <p className="text-sm font-medium">当前系统未安装 PM2，安装 PM2 后才可以使用此功能。</p>
-                    <p className="text-sm text-muted-foreground">请在服务器终端执行以下命令安装并验证：</p>
+                    <p className="text-sm font-medium">{t('pm2.notInstalled')}</p>
+                    <p className="text-sm text-muted-foreground">{t('pm2.installHint')}</p>
                   </div>
                 </div>
                 <div className="grid gap-2 rounded-md border bg-muted/50 p-3 text-sm">
@@ -183,7 +188,7 @@ export function Pm2Panel({
                 </div>
               </div>
             ) : (
-              <p className="text-sm text-muted-foreground">No PM2 processes match the selected filters or search.</p>
+              <p className="text-sm text-muted-foreground">{t('pm2.noMatches')}</p>
             )}
           </Card>
         )}

@@ -15,6 +15,7 @@ import { Card } from '../../components/ui/card'
 import { statusTone } from '../../lib/actions'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import type { ActionDefinition, ActionRun } from '../../types'
+import { statusLabel, useI18n } from '../../i18n'
 
 export function ActionCard({
   action,
@@ -22,6 +23,7 @@ export function ActionCard({
   logRefs,
   stickyLogRefs,
   clearLogsPending,
+  logLineLimit,
   onSelect,
   onEdit,
   onDelete,
@@ -39,6 +41,7 @@ export function ActionCard({
   logRefs: MutableRefObject<Record<string, HTMLDivElement | null>>
   stickyLogRefs: MutableRefObject<Record<string, boolean>>
   clearLogsPending: boolean
+  logLineLimit: number
   onSelect: (action: ActionDefinition, run?: ActionRun) => void
   onEdit: (action: ActionDefinition) => void
   onDelete: (action: ActionDefinition) => void
@@ -51,9 +54,10 @@ export function ActionCard({
   onOpenHistory: (action: ActionDefinition) => void
   readOnly?: boolean
 }) {
+  const { language, t } = useI18n()
   const status = run?.status ?? 'not_run'
   const isRunning = status === 'running'
-  const logs = run?.logs.slice(-500) ?? []
+  const logs = run?.logs.slice(-logLineLimit) ?? []
 
   return (
     <Card className="flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>
@@ -63,7 +67,7 @@ export function ActionCard({
           <p className="mt-1 truncate text-xs text-muted-foreground">{action.id}</p>
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          <Badge tone={statusTone(status)}>{status}</Badge>
+          <Badge tone={statusTone(status)}>{statusLabel(t, status)}</Badge>
           {!readOnly && (
             <>
               <Button
@@ -73,7 +77,7 @@ export function ActionCard({
                   event.stopPropagation()
                   onEdit(action)
                 }}
-                aria-label="Edit action"
+                aria-label={t('action.edit')}
               >
                 <Pencil className="h-4 w-4" />
               </Button>
@@ -84,7 +88,7 @@ export function ActionCard({
                   event.stopPropagation()
                   onDelete(action)
                 }}
-                aria-label="Delete action"
+                aria-label={t('action.delete')}
               >
                 <Trash2 className="h-4 w-4" />
               </Button>
@@ -108,7 +112,7 @@ export function ActionCard({
             disabled={isRunning}
           >
             <Play className="h-4 w-4" />
-            Run
+            {t('action.run')}
           </Button>
           <Button
             variant="secondary"
@@ -118,7 +122,7 @@ export function ActionCard({
             }}
           >
             <RefreshCw className="h-4 w-4" />
-            Restart
+            {t('action.restart')}
           </Button>
           <Button
             variant="outline"
@@ -129,7 +133,7 @@ export function ActionCard({
             disabled={!isRunning || !run}
           >
             <Square className="h-4 w-4" />
-            Stop
+            {t('action.stop')}
           </Button>
         </div>
         <div className="ml-auto flex items-center gap-2">
@@ -140,8 +144,8 @@ export function ActionCard({
               event.stopPropagation()
               onOpenHistory(action)
             }}
-            aria-label="Execution history"
-            title="Execution history"
+            aria-label={t('action.history')}
+            title={t('action.history')}
           >
             <History className="h-4 w-4" />
           </Button>
@@ -153,8 +157,8 @@ export function ActionCard({
               onScrollLogToBottom(action.id)
             }}
             disabled={!run || !logs.length}
-            aria-label="Scroll log to bottom"
-            title="Scroll log to bottom"
+            aria-label={t('action.scrollLogBottom')}
+            title={t('action.scrollLogBottom')}
           >
             <ArrowDownToLine className="h-4 w-4" />
           </Button>
@@ -166,8 +170,8 @@ export function ActionCard({
               if (run) onClearLogs(action.id, run.id)
             }}
             disabled={!run || !logs.length || clearLogsPending}
-            aria-label="Clear logs"
-            title="Clear logs"
+            aria-label={t('action.clearLogs')}
+            title={t('action.clearLogs')}
           >
             <Eraser className="h-4 w-4" />
           </Button>
@@ -179,8 +183,8 @@ export function ActionCard({
               if (run) onExpandLogs(run.id)
             }}
             disabled={!run}
-            aria-label="Expand logs"
-            title="Expand logs"
+            aria-label={t('action.expandLogs')}
+            title={t('action.expandLogs')}
           >
             <Maximize2 className="h-4 w-4" />
           </Button>
@@ -203,7 +207,7 @@ export function ActionCard({
       >
         <div className="mb-2 flex items-center gap-2 text-slate-500">
           <Terminal className="h-3.5 w-3.5 text-primary" />
-          <span className="text-slate-400">Last 500 log lines</span>
+          <span className="text-slate-400">{t('action.lastLogLines', { count: logLineLimit })}</span>
         </div>
         {logs.length ? (
           logs.map((event, index) => (
@@ -211,13 +215,13 @@ export function ActionCard({
               key={`${event.created_at}-${index}`}
               className={event.stream === 'stderr' ? 'text-rose-400' : event.kind === 'status' ? 'text-amber-300' : 'text-slate-300'}
             >
-              <span className="text-slate-600">{new Date(event.created_at).toLocaleTimeString()} </span>
+              <span className="text-slate-600">{new Date(event.created_at).toLocaleTimeString(language)} </span>
               <span className="text-slate-500">[{event.stream}] </span>
               {stripAnsi(event.data)}
             </div>
           ))
         ) : (
-          <p className="text-slate-500">No log output yet.</p>
+          <p className="text-slate-500">{t('action.noLogOutput')}</p>
         )}
       </div>
     </Card>

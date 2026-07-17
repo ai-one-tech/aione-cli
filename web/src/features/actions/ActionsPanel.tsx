@@ -7,6 +7,7 @@ import { Checkbox } from '../../components/ui/checkbox'
 import { groupName, statusFilters } from '../../lib/actions'
 import type { ActionDefinition, ActionRun, ActionStatusFilter } from '../../types'
 import { ActionCard } from './ActionCard'
+import { statusLabel, useI18n } from '../../i18n'
 
 export function ActionsPanel({
   actions,
@@ -18,6 +19,7 @@ export function ActionsPanel({
   logRefs,
   stickyLogRefs,
   clearLogsPending,
+  logLineLimit,
   latestRun,
   onOpenCreate,
   onToggleGroup,
@@ -35,8 +37,8 @@ export function ActionsPanel({
   onExpandLogs,
   onOpenHistory,
   readOnly = false,
-  title = 'Actions',
-  description = 'Configured shell actions and their latest logs.',
+  title,
+  description,
   headerAction,
 }: {
   actions: ActionDefinition[]
@@ -48,6 +50,7 @@ export function ActionsPanel({
   logRefs: MutableRefObject<Record<string, HTMLDivElement | null>>
   stickyLogRefs: MutableRefObject<Record<string, boolean>>
   clearLogsPending: boolean
+  logLineLimit: number
   latestRun: (actionId: string) => ActionRun | undefined
   onOpenCreate: () => void
   onToggleGroup: (group: string) => void
@@ -69,6 +72,7 @@ export function ActionsPanel({
   description?: string
   headerAction?: ReactNode
 }) {
+  const { t } = useI18n()
   const clearGroupsActive = selectedGroups.length > 0
   const clearStatusesActive = selectedStatuses.length > 0
 
@@ -76,14 +80,14 @@ export function ActionsPanel({
     <section className="space-y-4 pb-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold">{title}</h2>
-          <p className="text-xs text-muted-foreground">{description}</p>
+          <h2 className="text-lg font-semibold">{title ?? t('app.actions')}</h2>
+          <p className="text-xs text-muted-foreground">{description ?? t('action.description')}</p>
         </div>
         {headerAction}
         {!readOnly && !headerAction && (
           <Button onClick={onOpenCreate}>
             <Plus className="h-4 w-4" />
-            Add Action
+            {t('action.add')}
           </Button>
         )}
       </div>
@@ -91,14 +95,14 @@ export function ActionsPanel({
       <section className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-2">
           <div className="flex h-7 items-center justify-between gap-3">
-            <h3 className="text-sm font-medium">分组</h3>
+            <h3 className="text-sm font-medium">{t('action.groups')}</h3>
             <Button
               variant="ghost"
               className={clearGroupsActive ? 'h-7 w-7 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-7 w-7 px-0'}
               onClick={onClearGroups}
               disabled={!clearGroupsActive}
-              aria-label="清除分组筛选"
-              title="清除分组筛选"
+              aria-label={t('action.clearGroupFilter')}
+              title={t('action.clearGroupFilter')}
             >
               <FilterX className="h-4 w-4" />
             </Button>
@@ -117,7 +121,7 @@ export function ActionsPanel({
         </div>
         <div className="space-y-2">
           <div className="flex h-7 items-center justify-between gap-3">
-            <h3 className="text-sm font-medium">运行状态</h3>
+            <h3 className="text-sm font-medium">{t('action.runningStatus')}</h3>
             <Button
               variant="ghost"
               className={
@@ -125,8 +129,8 @@ export function ActionsPanel({
               }
               onClick={onClearStatuses}
               disabled={!clearStatusesActive}
-              aria-label="清除运行状态筛选"
-              title="清除运行状态筛选"
+              aria-label={t('action.clearStatusFilter')}
+              title={t('action.clearStatusFilter')}
             >
               <FilterX className="h-4 w-4" />
             </Button>
@@ -138,7 +142,7 @@ export function ActionsPanel({
                 className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
               >
                 <Checkbox checked={selectedStatuses.includes(status)} onChange={() => onToggleStatus(status)} />
-                <span>{status}</span>
+                <span>{statusLabel(t, status)}</span>
               </label>
             ))}
           </div>
@@ -154,6 +158,7 @@ export function ActionsPanel({
             logRefs={logRefs}
             stickyLogRefs={stickyLogRefs}
             clearLogsPending={clearLogsPending}
+            logLineLimit={logLineLimit}
             onSelect={onSelectAction}
             onEdit={onEditAction}
             onDelete={onDeleteAction}
@@ -169,13 +174,13 @@ export function ActionsPanel({
         ))}
         {!visibleActions.length && (
           <Card className="lg:col-span-2">
-            <p className="text-sm text-muted-foreground">No actions match the selected filters or search.</p>
+            <p className="text-sm text-muted-foreground">{t('action.noMatches')}</p>
           </Card>
         )}
       </section>
 
       {actionsLoadFailed && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">Actions failed to load.</div>
+        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">{t('action.loadFailed')}</div>
       )}
     </section>
   )

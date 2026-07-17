@@ -1,0 +1,41 @@
+cells:
+  - borderColor: "#22c55e"
+    command:
+      default: npm run dev
+    cwd: .
+    delay: 0
+    env: {}
+    envFiles: []
+    id: cell-1
+    order: 1
+    title: run dev
+  - command:
+      default: npm run dev:web
+    cwd: .
+    delay: 0
+    env: {}
+    envFiles: []
+    id: cell-2
+    order: 2
+    title: run dev:watch
+  - cwd: .
+    delay: 0
+    id: cell-1-0
+    order: 3
+    title: Terminal 3
+  - cwd: .
+    delay: 0
+    id: cell-1-1
+    order: 4
+    title: Terminal 4
+initialDelay: 2000
+language: zh
+layout:
+  cols: 2
+  rowHeights:
+    - 27.92207792207792
+    - 72.07792207792208
+  rows: 2
+maxOutputLines: 5000
+mergedCells: []
+name: default

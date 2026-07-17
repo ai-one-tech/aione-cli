@@ -8,6 +8,7 @@ import Sun from 'lucide-react/dist/esm/icons/sun'
 import Moon from 'lucide-react/dist/esm/icons/moon'
 import LockKeyhole from 'lucide-react/dist/esm/icons/lock-keyhole'
 import LogOut from 'lucide-react/dist/esm/icons/log-out'
+import Settings from 'lucide-react/dist/esm/icons/settings'
 import { ToastStack } from './components/ToastStack'
 import { Button } from './components/ui/button'
 import { Input } from './components/ui/input'
@@ -21,12 +22,14 @@ import { DeletePm2Dialog } from './features/pm2/DeletePm2Dialog'
 import { Pm2FormDialog } from './features/pm2/Pm2FormDialog'
 import { Pm2LogsDialog } from './features/pm2/Pm2LogsDialog'
 import { Pm2Panel } from './features/pm2/Pm2Panel'
+import { SettingsDialog } from './features/settings/SettingsDialog'
 import { DeleteTermGridLinkDialog } from './features/term-grid/DeleteTermGridLinkDialog'
 import { TermGridLinkDialog } from './features/term-grid/TermGridLinkDialog'
 import { actionMatchesSearch, actionPayload, formFromAction, groupName } from './lib/actions'
+import { translate, useI18n, type Language } from './i18n'
 import { api, apiUrl, authStatus, login, logout } from './lib/api'
 import { scrollElementToBottom } from './lib/logs'
-import { pm2ActionSuccessMessage, pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
+import { pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
 import type {
   ActionDefinition,
   ActionFormState,
@@ -34,6 +37,7 @@ import type {
   ActionRun,
   ActionStatusFilter,
   ActivePanel,
+  AppSettings,
   Pm2FormState,
   Pm2LogEvent,
   Pm2Process,
@@ -54,8 +58,14 @@ function errorMessage(err: unknown, fallback: string) {
   return err instanceof Error ? err.message : fallback
 }
 
+function appendLimitedLog(logs: Pm2LogEvent[], item: Pm2LogEvent, limit: number) {
+  if (limit <= 1) return [item]
+  return [...logs.slice(-(limit - 1)), item]
+}
+
 export function App() {
   const queryClient = useQueryClient()
+  const { language, setLanguage, t } = useI18n()
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('theme') as 'light' | 'dark' | null
@@ -103,6 +113,11 @@ export function App() {
     enabled: isAuthenticated,
     refetchInterval: isAuthenticated ? 3000 : false,
   })
+  const settingsQuery = useQuery({
+    queryKey: ['settings'],
+    queryFn: ({ signal }) => api<AppSettings>('/api/settings', { signal }),
+    enabled: isAuthenticated,
+  })
   const termGridLinksQuery = useQuery({
     queryKey: ['term-grid-links'],
     queryFn: ({ signal }) => api<TermGridLink[]>('/api/term-grid/links', { signal }),
@@ -126,6 +141,7 @@ export function App() {
   const pm2Processes = pm2Query.data ?? emptyPm2Processes
   const termGridLinks = termGridLinksQuery.data ?? emptyTermGridLinks
   const termGridActions = termGridActionsQuery.data ?? emptyTermGridActions
+  const terminalLogLines = settingsQuery.data?.terminal_log_lines ?? 5000
   const activeTermGridLinkId = activePanel.startsWith('term-grid:') ? activePanel.slice('term-grid:'.length) : null
   const activeTermGridLink = termGridLinks.find((link) => link.id === activeTermGridLinkId) ?? null
   const activeTermGridActions = activeTermGridLinkId
@@ -156,6 +172,10 @@ export function App() {
   const [pm2Form, setPm2Form] = useState<Pm2FormState>(emptyPm2Form)
   const [termGridLinkForm, setTermGridLinkForm] = useState<TermGridLinkFormState>(emptyTermGridLinkForm)
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [terminalLogLinesInput, setTerminalLogLinesInput] = useState('5000')
+  const [languageInput, setLanguageInput] = useState<Language>(language)
+  const [settingsError, setSettingsError] = useState<string | null>(null)
   const [form, setForm] = useState<ActionFormState>(emptyForm)
   const [error, setError] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
@@ -188,7 +208,7 @@ export function App() {
       setSelectedGroups((current) => (current.length && !current.includes(nextGroup) ? [...current, nextGroup] : current))
       queryClient.invalidateQueries({ queryKey: ['actions'] })
     },
-    onError: (err) => setError(err instanceof Error ? err.message : 'Create failed'),
+    onError: (err) => setError(err instanceof Error ? err.message : t('action.createFailed')),
   })
 
   const updateMutation = useMutation({
@@ -200,7 +220,7 @@ export function App() {
       setSelectedGroups((current) => (current.length && !current.includes(nextGroup) ? [...current, nextGroup] : current))
       queryClient.invalidateQueries({ queryKey: ['actions'] })
     },
-    onError: (err) => setError(err instanceof Error ? err.message : 'Update failed'),
+    onError: (err) => setError(err instanceof Error ? err.message : t('action.updateFailed')),
   })
 
   const deleteMutation = useMutation({
@@ -212,7 +232,7 @@ export function App() {
       queryClient.invalidateQueries({ queryKey: ['actions'] })
       queryClient.invalidateQueries({ queryKey: ['action-runs'] })
     },
-    onError: (err) => setError(err instanceof Error ? err.message : 'Delete failed'),
+    onError: (err) => setError(err instanceof Error ? err.message : t('action.deleteFailed')),
   })
 
   const runMutation = useMutation({
@@ -224,11 +244,11 @@ export function App() {
     onSuccess: (run) => {
       setSelectedRunId(run.id)
       setSelectedActionId(run.action_id)
-      showToast('success', 'Run started')
+      showToast('success', t('action.runStarted'))
       queryClient.invalidateQueries({ queryKey: ['action-runs'] })
     },
     onError: (err) => {
-      const message = errorMessage(err, 'Run failed')
+      const message = errorMessage(err, t('action.runFailed'))
       setError(message)
       showToast('error', message)
     },
@@ -237,11 +257,11 @@ export function App() {
   const stopMutation = useMutation({
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/stop`, { method: 'POST', body: JSON.stringify({}) }),
     onSuccess: () => {
-      showToast('success', 'Run stopped')
+      showToast('success', t('action.runStopped'))
       queryClient.invalidateQueries({ queryKey: ['action-runs'] })
     },
     onError: (err) => {
-      const message = errorMessage(err, 'Stop failed')
+      const message = errorMessage(err, t('action.stopFailed'))
       setError(message)
       showToast('error', message)
     },
@@ -252,11 +272,11 @@ export function App() {
     onSuccess: (run) => {
       setSelectedRunId(run.id)
       setSelectedActionId(run.action_id)
-      showToast('success', 'Run restarted')
+      showToast('success', t('action.runRestarted'))
       queryClient.invalidateQueries({ queryKey: ['action-runs'] })
     },
     onError: (err) => {
-      const message = errorMessage(err, 'Restart failed')
+      const message = errorMessage(err, t('action.restartFailed'))
       setError(message)
       showToast('error', message)
     },
@@ -265,11 +285,11 @@ export function App() {
   const clearLogsMutation = useMutation({
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/clear-logs`, { method: 'POST', body: JSON.stringify({}) }),
     onSuccess: () => {
-      showToast('success', 'Logs cleared')
+      showToast('success', t('action.logsCleared'))
       queryClient.invalidateQueries({ queryKey: ['action-runs'] })
     },
     onError: (err) => {
-      const message = errorMessage(err, 'Clear logs failed')
+      const message = errorMessage(err, t('action.clearLogsFailed'))
       setError(message)
       showToast('error', message)
     },
@@ -289,7 +309,7 @@ export function App() {
       }
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
     },
-    onError: (err) => setError(err instanceof Error ? err.message : 'Create PM2 task failed'),
+    onError: (err) => setError(err instanceof Error ? err.message : t('pm2.createFailed')),
   })
 
   const linkTermGridMutation = useMutation({
@@ -302,7 +322,7 @@ export function App() {
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
     },
-    onError: (err) => setError(err instanceof Error ? err.message : 'Link TermGrid project failed'),
+    onError: (err) => setError(err instanceof Error ? err.message : t('termGrid.linkFailed')),
   })
 
   const deleteTermGridLinkMutation = useMutation({
@@ -315,10 +335,10 @@ export function App() {
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
       queryClient.invalidateQueries({ queryKey: ['action-runs'] })
-      showToast('success', 'TermGrid link removed')
+      showToast('success', t('termGrid.unlinkSuccess'))
     },
     onError: (err) => {
-      const message = errorMessage(err, 'Remove TermGrid link failed')
+      const message = errorMessage(err, t('termGrid.unlinkFailed'))
       setError(message)
       showToast('error', message)
     },
@@ -328,11 +348,11 @@ export function App() {
     mutationFn: ({ id, action }: { id: number; action: 'start' | 'stop' | 'restart' | 'reload' }) =>
       api(`/api/pm2/processes/${id}/${action}`, { method: 'POST', body: JSON.stringify({}) }),
     onSuccess: (_, variables) => {
-      showToast('success', pm2ActionSuccessMessage(variables.action))
+      showToast('success', t(`pm2.${variables.action === 'start' ? 'started' : variables.action === 'stop' ? 'stopped' : variables.action === 'restart' ? 'restarted' : 'reloaded'}`))
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
     },
     onError: (err) => {
-      const message = errorMessage(err, 'PM2 action failed')
+      const message = errorMessage(err, t('pm2.actionFailed'))
       setError(message)
       showToast('error', message)
     },
@@ -344,18 +364,18 @@ export function App() {
       setDeletingPm2(null)
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
     },
-    onError: (err) => setError(err instanceof Error ? err.message : 'Delete PM2 process failed'),
+    onError: (err) => setError(err instanceof Error ? err.message : t('pm2.deleteFailed')),
   })
 
   const flushPm2Mutation = useMutation({
     mutationFn: () => api('/api/pm2/logs/flush', { method: 'POST', body: JSON.stringify({}) }),
     onSuccess: () => {
       setPm2LogsByProcess({})
-      showToast('success', 'PM2 logs flushed')
+      showToast('success', t('pm2.logsFlushed'))
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
     },
     onError: (err) => {
-      const message = errorMessage(err, 'Flush PM2 logs failed')
+      const message = errorMessage(err, t('pm2.flushFailed'))
       setError(message)
       showToast('error', message)
     },
@@ -365,11 +385,11 @@ export function App() {
     mutationFn: (id: number) => api(`/api/pm2/processes/${id}/logs/flush`, { method: 'POST', body: JSON.stringify({}) }),
     onSuccess: (_, id) => {
       setPm2LogsByProcess((current) => ({ ...current, [id]: [] }))
-      showToast('success', 'PM2 process logs flushed')
+      showToast('success', t('pm2.processLogsFlushed'))
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
     },
     onError: (err) => {
-      const message = errorMessage(err, 'Flush PM2 logs failed')
+      const message = errorMessage(err, t('pm2.flushFailed'))
       setError(message)
       showToast('error', message)
     },
@@ -378,14 +398,30 @@ export function App() {
   const savePm2Mutation = useMutation({
     mutationFn: () => api('/api/pm2/save', { method: 'POST', body: JSON.stringify({}) }),
     onSuccess: () => {
-      showToast('success', 'PM2 state saved')
+      showToast('success', t('pm2.stateSaved'))
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
     },
     onError: (err) => {
-      const message = errorMessage(err, 'Save PM2 failed')
+      const message = errorMessage(err, t('pm2.saveFailed'))
       setError(message)
       showToast('error', message)
     },
+  })
+
+  const updateSettingsMutation = useMutation({
+    mutationFn: ({ terminalLogLines }: { terminalLogLines: number; language: Language }) =>
+      api<AppSettings>('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ terminal_log_lines: terminalLogLines }),
+      }),
+    onSuccess: (settings, values) => {
+      queryClient.setQueryData(['settings'], settings)
+      setLanguage(values.language)
+      setSettingsOpen(false)
+      setSettingsError(null)
+      showToast('success', translate(values.language, 'settings.saved'))
+    },
+    onError: (err) => setSettingsError(errorMessage(err, t('settings.saveFailed'))),
   })
 
   function latestRun(actionId: string) {
@@ -458,12 +494,16 @@ export function App() {
           const item = JSON.parse(event.data) as Pm2LogEvent
           setPm2LogsByProcess((current) => ({
             ...current,
-            [process.id]: [...(current[process.id] ?? []).slice(-499), item],
+            [process.id]: appendLimitedLog(current[process.id] ?? [], item, terminalLogLines),
           }))
         } catch {
           setPm2LogsByProcess((current) => ({
             ...current,
-            [process.id]: [...(current[process.id] ?? []).slice(-499), { stream: 'error', data: event.data }],
+            [process.id]: appendLimitedLog(
+              current[process.id] ?? [],
+              { stream: 'error', data: event.data },
+              terminalLogLines,
+            ),
           }))
         }
       }
@@ -472,7 +512,7 @@ export function App() {
     })
     return () => sources.forEach((source) => source.close())
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePanel, isAuthenticated, visiblePm2ProcessIds])
+  }, [activePanel, isAuthenticated, terminalLogLines, visiblePm2ProcessIds])
 
   useLayoutEffect(() => {
     visibleActions.forEach((action) => {
@@ -539,6 +579,13 @@ export function App() {
     setTermGridLinkForm(emptyTermGridLinkForm)
   }
 
+  function openSettings() {
+    setSettingsError(null)
+    setTerminalLogLinesInput(String(terminalLogLines))
+    setLanguageInput(language)
+    setSettingsOpen(true)
+  }
+
   function openEdit(action: ActionDefinition) {
     setError(null)
     setEditingAction(action)
@@ -568,6 +615,17 @@ export function App() {
     linkTermGridMutation.mutate({ path: termGridLinkForm.path.trim() })
   }
 
+  function submitSettings(event: React.FormEvent) {
+    event.preventDefault()
+    const value = Number(terminalLogLinesInput)
+    if (!Number.isSafeInteger(value) || value < 1) {
+      setSettingsError(t('settings.invalidLogLines'))
+      return
+    }
+    setSettingsError(null)
+    updateSettingsMutation.mutate({ terminalLogLines: value, language: languageInput })
+  }
+
   const loginMutation = useMutation({
     mutationFn: (token: string) => login(token),
     onSuccess: () => {
@@ -580,7 +638,7 @@ export function App() {
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
     },
-    onError: (err) => setError(errorMessage(err, 'Login failed')),
+    onError: (err) => setError(errorMessage(err, t('auth.loginFailed'))),
   })
 
   const logoutMutation = useMutation({
@@ -598,7 +656,7 @@ export function App() {
       queryClient.removeQueries({ queryKey: ['term-grid-links'] })
       queryClient.removeQueries({ queryKey: ['term-grid-actions'] })
     },
-    onError: (err) => setError(errorMessage(err, 'Logout failed')),
+    onError: (err) => setError(errorMessage(err, t('auth.logoutFailed'))),
   })
 
   function submitLogin(event: React.FormEvent) {
@@ -610,7 +668,7 @@ export function App() {
   if (authQuery.isLoading) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-background px-4 text-foreground">
-        <div className="text-sm text-muted-foreground">Loading</div>
+        <div className="text-sm text-muted-foreground">{t('common.loading')}</div>
       </main>
     )
   }
@@ -626,11 +684,11 @@ export function App() {
             </div>
             <div>
               <p className="text-sm font-medium text-primary">Aione CLI</p>
-              <h1 className="text-xl font-semibold tracking-tight">Control Center</h1>
+              <h1 className="text-xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
             </div>
           </div>
           <label htmlFor="auth-token" className="mb-2 block text-sm font-medium">
-            Auth token
+            {t('auth.token')}
           </label>
           <Input
             id="auth-token"
@@ -642,7 +700,7 @@ export function App() {
           />
           {error && <p className="mt-3 text-sm text-destructive">{error}</p>}
           <Button className="mt-5 w-full" disabled={loginMutation.isPending || !authToken.trim()}>
-            {loginMutation.isPending ? 'Signing in' : 'Sign in'}
+            {loginMutation.isPending ? t('auth.signingIn') : t('auth.signIn')}
           </Button>
         </form>
       </main>
@@ -656,18 +714,18 @@ export function App() {
         <header className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
           <div className="flex-shrink-0">
             <p className="text-sm font-medium text-primary">Aione CLI</p>
-            <h1 className="text-2xl font-semibold tracking-tight">Control Center</h1>
+            <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
           </div>
           <div className="relative order-3 w-full sm:order-none sm:mx-auto sm:max-w-xl">
             <label htmlFor="global-search" className="sr-only">
-              Search
+              {t('common.search')}
             </label>
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               id="global-search"
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder="Search name, cmd, cwd, env"
+              placeholder={t('app.searchPlaceholder')}
               className="h-10 pl-10 pr-10"
             />
             {searchQuery && (
@@ -676,22 +734,31 @@ export function App() {
                 variant="ghost"
                 className="absolute right-1 top-1/2 h-8 w-8 -translate-y-1/2 px-0 text-muted-foreground hover:text-foreground"
                 onClick={() => setSearchQuery('')}
-                aria-label="Clear search"
-                title="Clear search"
+                aria-label={t('app.clearSearch')}
+                title={t('app.clearSearch')}
               >
                 <X className="h-4 w-4" />
               </Button>
             )}
           </div>
           <div className="flex items-center gap-2">
+            <Button
+              variant="ghost"
+              className="h-9 w-9 px-0"
+              onClick={openSettings}
+              aria-label={t('common.settings')}
+              title={t('common.settings')}
+            >
+              <Settings className="h-5 w-5" />
+            </Button>
             {authQuery.data?.enabled && (
               <Button
                 variant="ghost"
                 className="h-9 w-9 px-0"
                 onClick={() => logoutMutation.mutate()}
                 disabled={logoutMutation.isPending}
-                aria-label="Sign out"
-                title="Sign out"
+                aria-label={t('app.signOut')}
+                title={t('app.signOut')}
               >
                 <LogOut className="h-5 w-5" />
               </Button>
@@ -700,8 +767,8 @@ export function App() {
               variant="ghost"
               className="h-9 w-9 px-0"
               onClick={toggleTheme}
-              aria-label="Toggle theme"
-              title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              aria-label={t('app.toggleTheme')}
+              title={theme === 'light' ? t('app.switchDark') : t('app.switchLight')}
             >
               {theme === 'light' ? <Moon className="h-5 w-5" /> : <Sun className="h-5 w-5" />}
             </Button>
@@ -710,7 +777,7 @@ export function App() {
 
         <TabsList className="border-b pb-4">
           <TabsTrigger active={activePanel === 'actions'} className="relative pr-6" onClick={() => setActivePanel('actions')}>
-            Actions
+            {t('app.actions')}
             <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-primary px-1 text-[11px] font-semibold leading-none text-primary-foreground">
               {runningActionsCount}
             </span>
@@ -740,7 +807,7 @@ export function App() {
               </TabsTrigger>
             )
           })}
-          <Button variant="outline" className="h-9 w-11 px-0" onClick={openLinkTermGrid} aria-label="Link TermGrid project" title="Link TermGrid project">
+          <Button variant="outline" className="h-9 w-11 px-0" onClick={openLinkTermGrid} aria-label={t('app.linkTermGrid')} title={t('app.linkTermGrid')}>
             <Plus className="h-4 w-4" />
           </Button>
         </TabsList>
@@ -756,6 +823,7 @@ export function App() {
             logRefs={logRefs}
             stickyLogRefs={stickyLogRefs}
             clearLogsPending={clearLogsMutation.isPending}
+            logLineLimit={terminalLogLines}
             latestRun={latestRun}
             onOpenCreate={openCreate}
             onToggleGroup={toggleGroup}
@@ -795,6 +863,7 @@ export function App() {
             selectedNamespaces={selectedPm2Namespaces}
             pm2LoadFailed={pm2Query.isError}
             logsByProcess={pm2LogsByProcess}
+            logLineLimit={terminalLogLines}
             pm2LogRefs={pm2LogRefs}
             stickyPm2LogRefs={stickyPm2LogRefs}
             flushAllPending={flushPm2Mutation.isPending}
@@ -833,6 +902,7 @@ export function App() {
             logRefs={logRefs}
             stickyLogRefs={stickyLogRefs}
             clearLogsPending={clearLogsMutation.isPending}
+            logLineLimit={terminalLogLines}
             latestRun={latestRun}
             onOpenCreate={openLinkTermGrid}
             onToggleGroup={toggleGroup}
@@ -859,7 +929,7 @@ export function App() {
             onOpenHistory={(action) => setHistoryAction(action)}
             readOnly
             title={activeTermGridLink ? `TermGrid: ${activeTermGridLink.name}` : 'TermGrid'}
-            description={activeTermGridLink ? activeTermGridLink.path : 'Linked .term-grid scripts.'}
+            description={activeTermGridLink ? activeTermGridLink.path : t('app.linkedScripts')}
             headerAction={
               activeTermGridLink ? (
                 <Button
@@ -870,7 +940,7 @@ export function App() {
                   }}
                 >
                   <Unlink className="h-4 w-4" />
-                  解除关联
+                  {t('app.unlink')}
                 </Button>
               ) : null
             }
@@ -891,6 +961,7 @@ export function App() {
         open={expandedRunId !== null}
         run={expandedRun}
         clearLogsPending={clearLogsMutation.isPending}
+        logLineLimit={terminalLogLines}
         onClose={() => setExpandedRunId(null)}
         onScrollToBottom={() => {
           if (expandedRun) scrollLogToBottom(expandedRun.action_id)
@@ -937,6 +1008,7 @@ export function App() {
       <Pm2LogsDialog
         process={expandedPm2Process}
         logs={expandedPm2Process ? pm2LogsByProcess[expandedPm2Process.id] ?? [] : []}
+        logLineLimit={terminalLogLines}
         flushLogsPending={flushPm2ProcessLogsMutation.isPending}
         onClose={() => setExpandedPm2Process(null)}
         onScrollToBottom={() => {
@@ -962,6 +1034,17 @@ export function App() {
         isDeleting={deletePm2Mutation.isPending}
         onClose={() => setDeletingPm2(null)}
         onConfirm={(process) => deletePm2Mutation.mutate(process.id)}
+      />
+      <SettingsDialog
+        open={settingsOpen}
+        terminalLogLines={terminalLogLinesInput}
+        language={languageInput}
+        error={settingsError}
+        isSaving={updateSettingsMutation.isPending}
+        onClose={() => setSettingsOpen(false)}
+        onSubmit={submitSettings}
+        onTerminalLogLinesChange={setTerminalLogLinesInput}
+        onLanguageChange={setLanguageInput}
       />
     </main>
   )
