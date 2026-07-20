@@ -1,14 +1,19 @@
+use std::env;
+use std::path::{Path, PathBuf};
+
 use tokio::process::Command;
 
 pub fn command(script: &str) -> Command {
-    let mut cmd = Command::new(shell_program());
-    cmd.args(shell_script_args(script));
+    let shell = detect_default_shell();
+    let mut cmd = Command::new(&shell);
+    configure_script_args(&mut cmd, &shell, script);
     cmd
 }
 
 pub fn interactive_command() -> Command {
-    let mut cmd = Command::new(shell_program());
-    cmd.args(interactive_shell_args());
+    let shell = detect_default_shell();
+    let mut cmd = Command::new(&shell);
+    configure_interactive_args(&mut cmd);
     cmd
 }
 
@@ -21,20 +26,68 @@ pub fn set_env_command(key: &str, value: &str) -> anyhow::Result<String> {
     }
 }
 
-fn shell_program() -> &'static str {
-    if cfg!(windows) {
-        "cmd.exe"
+#[cfg(windows)]
+fn detect_default_shell() -> PathBuf {
+    if env::var_os("PSModulePath").is_some() {
+        find_windows_executable("pwsh.exe")
+            .or_else(|| find_windows_executable("powershell.exe"))
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                )
+            })
     } else {
-        "sh"
+        find_windows_executable("cmd.exe")
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
     }
 }
 
-fn shell_script_args(script: &str) -> Vec<&str> {
-    if cfg!(windows) {
-        vec!["/C", script]
-    } else {
-        vec!["-c", script]
+#[cfg(windows)]
+fn find_windows_executable(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(not(windows))]
+fn detect_default_shell() -> PathBuf {
+    if let Some(shell) = env::var_os("SHELL") {
+        let shell = PathBuf::from(shell);
+        if shell.is_file() {
+            return shell;
+        }
     }
+
+    [
+        "/bin/zsh",
+        "/bin/bash",
+        "/usr/bin/zsh",
+        "/usr/bin/bash",
+        "/bin/sh",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|shell| shell.is_file())
+    .unwrap_or_else(|| PathBuf::from("/bin/sh"))
+}
+
+#[cfg(windows)]
+fn configure_script_args(cmd: &mut Command, shell: &Path, script: &str) {
+    let shell_name = shell
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if shell_name.eq_ignore_ascii_case("cmd.exe") {
+        cmd.args(["/C", script]);
+    } else {
+        cmd.args(["-NoLogo", "-NoProfile", "-Command", script]);
+    }
+}
+
+#[cfg(not(windows))]
+fn configure_script_args(cmd: &mut Command, _shell: &Path, script: &str) {
+    cmd.args(["-lc", script]);
 }
 
 pub fn supervised_script(script: &str) -> String {
@@ -48,12 +101,12 @@ pub fn supervised_script(script: &str) -> String {
     }
 }
 
-fn interactive_shell_args() -> Vec<&'static str> {
-    if cfg!(windows) {
-        Vec::new()
-    } else {
-        vec!["-i"]
-    }
+#[cfg(windows)]
+fn configure_interactive_args(_cmd: &mut Command) {}
+
+#[cfg(not(windows))]
+fn configure_interactive_args(cmd: &mut Command) {
+    cmd.args(["-l", "-i"]);
 }
 
 fn shell_escape(input: &str) -> String {
