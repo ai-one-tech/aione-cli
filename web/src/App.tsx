@@ -54,6 +54,29 @@ const emptyRuns: ActionRun[] = []
 const emptyPm2Processes: Pm2Process[] = []
 const emptyTermGridLinks: TermGridLink[] = []
 const emptyTermGridActions: ActionDefinition[] = []
+const activePanelStorageKey = 'aione-cli-active-panel'
+const panelScrollPositionsStorageKey = 'aione-cli-panel-scroll-positions'
+
+function savedActivePanel(): ActivePanel {
+  if (typeof window === 'undefined') return 'actions'
+
+  const saved = localStorage.getItem(activePanelStorageKey)
+  if (saved === 'actions' || saved === 'pm2' || saved?.startsWith('term-grid:')) return saved as ActivePanel
+  return 'actions'
+}
+
+function savedPanelScrollPositions(): Record<string, number> {
+  if (typeof window === 'undefined') return {}
+
+  try {
+    const saved = JSON.parse(localStorage.getItem(panelScrollPositionsStorageKey) ?? '{}') as Record<string, unknown>
+    return Object.fromEntries(
+      Object.entries(saved).filter((entry): entry is [string, number] => typeof entry[1] === 'number' && entry[1] >= 0),
+    )
+  } catch {
+    return {}
+  }
+}
 
 function errorMessage(err: unknown, fallback: string) {
   return err instanceof Error ? err.message : fallback
@@ -89,7 +112,9 @@ export function App() {
   const pm2LogRefs = useRef<Record<number, HTMLDivElement | null>>({})
   const stickyLogRefs = useRef<Record<string, boolean>>({})
   const stickyPm2LogRefs = useRef<Record<number, boolean>>({})
-  const [activePanel, setActivePanel] = useState<ActivePanel>('actions')
+  const [activePanel, setActivePanel] = useState<ActivePanel>(savedActivePanel)
+  const panelScrollPositions = useRef<Record<string, number>>(savedPanelScrollPositions())
+  const pendingScrollRestore = useRef<ActivePanel | null>(activePanel)
   const [historyAction, setHistoryAction] = useState<ActionDefinition | null>(null)
   const [authToken, setAuthToken] = useState('')
   const authQuery = useQuery({
@@ -183,6 +208,72 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('')
   const [toasts, setToasts] = useState<ToastMessage[]>([])
   const nextToastId = useRef(1)
+
+  function savePanelScrollPosition(panel: ActivePanel, scrollTop = window.scrollY) {
+    panelScrollPositions.current[panel] = scrollTop
+    localStorage.setItem(panelScrollPositionsStorageKey, JSON.stringify(panelScrollPositions.current))
+  }
+
+  function selectPanel(panel: ActivePanel) {
+    if (panel === activePanel) return
+    savePanelScrollPosition(activePanel)
+    pendingScrollRestore.current = panel
+    setActivePanel(panel)
+  }
+
+  useEffect(() => {
+    localStorage.setItem(activePanelStorageKey, activePanel)
+  }, [activePanel])
+
+  useEffect(() => {
+    let frame: number | null = null
+    const saveCurrentScrollPosition = () => {
+      if (pendingScrollRestore.current === activePanel) return
+      if (frame !== null) return
+      frame = requestAnimationFrame(() => {
+        savePanelScrollPosition(activePanel)
+        frame = null
+      })
+    }
+    window.addEventListener('scroll', saveCurrentScrollPosition, { passive: true })
+    return () => {
+      window.removeEventListener('scroll', saveCurrentScrollPosition)
+      if (frame !== null) cancelAnimationFrame(frame)
+      if (pendingScrollRestore.current !== activePanel) savePanelScrollPosition(activePanel)
+    }
+  }, [activePanel])
+
+  useLayoutEffect(() => {
+    if (authQuery.isLoading || (authQuery.data?.enabled && !isAuthenticated)) return
+    if (pendingScrollRestore.current !== activePanel) return
+
+    const panelContentIsLoading = activePanel === 'actions'
+      ? actionsQuery.isLoading || runsQuery.isLoading
+      : activePanel === 'pm2'
+        ? pm2Query.isLoading
+        : termGridLinksQuery.isLoading || termGridActionsQuery.isLoading
+    if (panelContentIsLoading) return
+
+    const frame = requestAnimationFrame(() => {
+      window.scrollTo({ top: panelScrollPositions.current[activePanel] ?? 0 })
+      pendingScrollRestore.current = null
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [
+    activePanel,
+    authQuery.isLoading,
+    isAuthenticated,
+    actionsQuery.isLoading,
+    runsQuery.isLoading,
+    pm2Query.isLoading,
+    termGridLinksQuery.isLoading,
+    termGridActionsQuery.isLoading,
+  ])
+
+  useEffect(() => {
+    if (!termGridLinksQuery.isSuccess || !activePanel.startsWith('term-grid:')) return
+    if (!termGridLinks.some((link) => `term-grid:${link.id}` === activePanel)) selectPanel('actions')
+  }, [activePanel, termGridLinks, termGridLinksQuery.isSuccess])
 
   function showToast(tone: ToastTone, message: string) {
     const id = nextToastId.current
@@ -320,7 +411,7 @@ export function App() {
     onSuccess: (link) => {
       setLinkingTermGrid(false)
       setTermGridLinkForm(emptyTermGridLinkForm)
-      setActivePanel(`term-grid:${link.id}`)
+      selectPanel(`term-grid:${link.id}`)
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
     },
@@ -331,7 +422,7 @@ export function App() {
     mutationFn: (id: string) => api(`/api/term-grid/links/${id}`, { method: 'DELETE' }),
     onSuccess: (_, id) => {
       setDeletingTermGridLink(null)
-      setActivePanel((current) => (current === `term-grid:${id}` ? 'actions' : current))
+      if (activePanel === `term-grid:${id}`) selectPanel('actions')
       setSelectedGroups([])
       setSelectedStatuses([])
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
@@ -778,13 +869,13 @@ export function App() {
         </header>
 
         <TabsList className="border-b pb-4">
-          <TabsTrigger active={activePanel === 'actions'} className="relative pr-6" onClick={() => setActivePanel('actions')}>
+          <TabsTrigger active={activePanel === 'actions'} className="relative pr-6" onClick={() => selectPanel('actions')}>
             {t('app.actions')}
             <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-primary px-1 text-[11px] font-semibold leading-none text-primary-foreground">
               {runningActionsCount}
             </span>
           </TabsTrigger>
-          <TabsTrigger active={activePanel === 'pm2'} className="relative pr-6" onClick={() => setActivePanel('pm2')}>
+          <TabsTrigger active={activePanel === 'pm2'} className="relative pr-6" onClick={() => selectPanel('pm2')}>
             PM2
             <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-emerald-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-emerald-300 dark:text-slate-950">
               {runningPm2Count}
@@ -799,7 +890,7 @@ export function App() {
                 key={link.id}
                 active={activePanel === `term-grid:${link.id}`}
                 className="relative pr-6"
-                onClick={() => setActivePanel(`term-grid:${link.id}`)}
+                onClick={() => selectPanel(`term-grid:${link.id}`)}
                 title={link.path}
               >
                 {link.name}
