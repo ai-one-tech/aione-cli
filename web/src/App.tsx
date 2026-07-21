@@ -16,6 +16,7 @@ import { TabsList, TabsTrigger } from './components/ui/tabs'
 import { ActionFormDialog } from './features/actions/ActionFormDialog'
 import { ActionHistoryDialog } from './features/actions/ActionHistoryDialog'
 import { ActionLogsDialog } from './features/actions/ActionLogsDialog'
+import { ActionViewDialog } from './features/actions/ActionViewDialog'
 import { ActionsPanel } from './features/actions/ActionsPanel'
 import { DeleteActionDialog } from './features/actions/DeleteActionDialog'
 import { DeletePm2Dialog } from './features/pm2/DeletePm2Dialog'
@@ -160,6 +161,7 @@ export function App() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null)
   const [editingAction, setEditingAction] = useState<ActionDefinition | null>(null)
+  const [viewingAction, setViewingAction] = useState<ActionDefinition | null>(null)
   const [deletingAction, setDeletingAction] = useState<ActionDefinition | null>(null)
   const [creatingPm2, setCreatingPm2] = useState(false)
   const [linkingTermGrid, setLinkingTermGrid] = useState(false)
@@ -835,6 +837,7 @@ export function App() {
               if (run) setSelectedRunId(run.id)
             }}
             onEditAction={openEdit}
+            onViewAction={setViewingAction}
             onDeleteAction={(action) => {
               setError(null)
               setDeletingAction(action)
@@ -914,6 +917,7 @@ export function App() {
               if (run) setSelectedRunId(run.id)
             }}
             onEditAction={() => undefined}
+            onViewAction={setViewingAction}
             onDeleteAction={() => undefined}
             onRunAction={(actionId) => runMutation.mutate(actionId)}
             onRestartAction={(action, run) => {
@@ -957,6 +961,7 @@ export function App() {
         onSubmit={submitForm}
         onFormChange={setForm}
       />
+      <ActionViewDialog action={viewingAction} onClose={() => setViewingAction(null)} />
       <ActionLogsDialog
         open={expandedRunId !== null}
         run={expandedRun}

@@ -28,6 +28,7 @@ export function ActionsPanel({
   onClearStatuses,
   onSelectAction,
   onEditAction,
+  onViewAction,
   onDeleteAction,
   onRunAction,
   onRestartAction,
@@ -59,6 +60,7 @@ export function ActionsPanel({
   onClearStatuses: () => void
   onSelectAction: (action: ActionDefinition, run?: ActionRun) => void
   onEditAction: (action: ActionDefinition) => void
+  onViewAction: (action: ActionDefinition) => void
   onDeleteAction: (action: ActionDefinition) => void
   onRunAction: (actionId: string) => void
   onRestartAction: (action: ActionDefinition, run?: ActionRun) => void
@@ -161,6 +163,7 @@ export function ActionsPanel({
             logLineLimit={logLineLimit}
             onSelect={onSelectAction}
             onEdit={onEditAction}
+            onView={onViewAction}
             onDelete={onDeleteAction}
             onRun={onRunAction}
             onRestart={onRestartAction}

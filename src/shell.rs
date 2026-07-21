@@ -7,6 +7,7 @@ pub fn command(script: &str) -> Command {
     let shell = detect_default_shell();
     let mut cmd = Command::new(&shell);
     configure_script_args(&mut cmd, &shell, script);
+    apply_bash_env(&mut cmd, &shell);
     cmd
 }
 
@@ -14,8 +15,36 @@ pub fn interactive_command() -> Command {
     let shell = detect_default_shell();
     let mut cmd = Command::new(&shell);
     configure_interactive_args(&mut cmd);
+    apply_bash_env(&mut cmd, &shell);
     cmd
 }
+
+/// bash only sources `.bashrc` for interactive shells. Our sessions and
+/// script runs are non-interactive (no `-i`, see `configure_interactive_args`)
+/// to avoid job-control warnings and prompt bleed on non-tty pipes, so
+/// `~/.bashrc` would otherwise never load and user PATH/env customizations
+/// there would be missed. `BASH_ENV` is bash's dedicated hook for sourcing a
+/// file in non-interactive shells; point it at `~/.bashrc` unless the caller
+/// already set one. zsh needs no equivalent: `~/.zshenv` loads unconditionally.
+#[cfg(not(windows))]
+fn apply_bash_env(cmd: &mut Command, shell: &Path) {
+    if env::var_os("BASH_ENV").is_some() {
+        return;
+    }
+    let is_bash = shell
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "bash");
+    if !is_bash {
+        return;
+    }
+    if let Some(home) = dirs::home_dir() {
+        cmd.env("BASH_ENV", home.join(".bashrc"));
+    }
+}
+
+#[cfg(windows)]
+fn apply_bash_env(_cmd: &mut Command, _shell: &Path) {}
 
 pub fn set_env_command(key: &str, value: &str) -> anyhow::Result<String> {
     validate_env_key(key)?;
@@ -106,7 +135,11 @@ fn configure_interactive_args(_cmd: &mut Command) {}
 
 #[cfg(not(windows))]
 fn configure_interactive_args(cmd: &mut Command) {
-    cmd.args(["-l", "-i"]);
+    // Keep in sync with aione-termgrid's shellResolver.getDefaultShell():
+    // only pass `-l` (login shell) so profile scripts load. termgrid relies
+    // on a real PTY for shells to auto-detect interactive mode; we mirror
+    // its args here without introducing a PTY layer.
+    cmd.args(["-l"]);
 }
 
 fn shell_escape(input: &str) -> String {
@@ -137,11 +170,57 @@ fn validate_env_key(key: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // `apply_bash_env` reads the process-wide `BASH_ENV` var, so tests that
+    // touch it must not run concurrently with each other.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn rejects_invalid_env_keys() {
         assert!(set_env_command("OK_1", "value").is_ok());
         assert!(set_env_command("1_BAD", "value").is_err());
         assert!(set_env_command("BAD-NAME", "value").is_err());
+    }
+
+    #[cfg(not(windows))]
+    fn env_value(cmd: &Command, key: &str) -> Option<std::ffi::OsString> {
+        cmd.as_std()
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .and_then(|(_, value)| value.map(|v| v.to_os_string()))
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn sets_bash_env_for_bash() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        env::remove_var("BASH_ENV");
+        let mut cmd = Command::new("bash");
+        apply_bash_env(&mut cmd, Path::new("/bin/bash"));
+        let expected = dirs::home_dir().unwrap().join(".bashrc");
+        assert_eq!(env_value(&cmd, "BASH_ENV"), Some(expected.into()));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn skips_bash_env_for_non_bash_shells() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        env::remove_var("BASH_ENV");
+        let mut cmd = Command::new("zsh");
+        apply_bash_env(&mut cmd, Path::new("/bin/zsh"));
+        assert_eq!(env_value(&cmd, "BASH_ENV"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn does_not_override_existing_bash_env() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        env::set_var("BASH_ENV", "/tmp/custom_env_file");
+        let mut cmd = Command::new("bash");
+        apply_bash_env(&mut cmd, Path::new("/bin/bash"));
+        env::remove_var("BASH_ENV");
+        // apply_bash_env should not have set an override on the command itself.
+        assert_eq!(env_value(&cmd, "BASH_ENV"), None);
     }
 }
