@@ -410,22 +410,24 @@ fn spawn_waiter(
     active_by_action: Arc<RwLock<HashMap<String, String>>>,
 ) {
     tokio::spawn(async move {
-        let stopped = tokio::select! {
+        let (exit_code, stopped) = tokio::select! {
             status = child.wait() => {
                 let code = status.ok().and_then(|status| status.code()).unwrap_or(-1);
-                finish_run(&run, code, false).await;
-                false
+                (code, false)
             }
             _ = stop_rx => {
                 terminate_action_process(&mut child).await;
                 let code = child.wait().await.ok().and_then(|status| status.code()).unwrap_or(-1);
-                finish_run(&run, code, true).await;
-                true
+                (code, true)
             }
         };
 
+        // The child may exit before Tokio has drained all bytes already written to
+        // stdout/stderr. Marking the run as finished before joining the readers can
+        // make clients stop following the run and miss its final lines.
         let _ = stdout_task.await;
         let _ = stderr_task.await;
+        finish_run(&run, exit_code, stopped).await;
         finish_persist_run(&run, db).await;
 
         let meta = run.meta.read().await.clone();
@@ -577,13 +579,16 @@ async fn push_event(
         created_at: Utc::now(),
     };
     drop(meta);
-    let terminal_log_lines = run.terminal_log_lines.load(Ordering::Relaxed);
-    let mut logs = run.logs.lock().await;
-    logs.push_back(event.clone());
-    while logs.len() > terminal_log_lines {
-        logs.pop_front();
+    // Status events terminate live subscriptions, but they are control messages
+    // rather than command output and should not appear as a `[status]` log line.
+    if event.status.is_none() {
+        let terminal_log_lines = run.terminal_log_lines.load(Ordering::Relaxed);
+        let mut logs = run.logs.lock().await;
+        logs.push_back(event.clone());
+        while logs.len() > terminal_log_lines {
+            logs.pop_front();
+        }
     }
-    drop(logs);
     let _ = run.sender.send(event);
 }
 
