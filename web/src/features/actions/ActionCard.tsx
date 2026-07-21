@@ -9,6 +9,8 @@ import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
 import Square from 'lucide-react/dist/esm/icons/square'
 import Terminal from 'lucide-react/dist/esm/icons/terminal'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2'
+import Eye from 'lucide-react/dist/esm/icons/eye'
+import Copy from 'lucide-react/dist/esm/icons/copy'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
@@ -26,6 +28,7 @@ export function ActionCard({
   logLineLimit,
   onSelect,
   onEdit,
+  onView,
   onDelete,
   onRun,
   onRestart,
@@ -44,6 +47,7 @@ export function ActionCard({
   logLineLimit: number
   onSelect: (action: ActionDefinition, run?: ActionRun) => void
   onEdit: (action: ActionDefinition) => void
+  onView: (action: ActionDefinition) => void
   onDelete: (action: ActionDefinition) => void
   onRun: (actionId: string) => void
   onRestart: (action: ActionDefinition, run?: ActionRun) => void
@@ -68,6 +72,9 @@ export function ActionCard({
         </div>
         <div className="flex shrink-0 items-center gap-1">
           <Badge tone={statusTone(status)}>{statusLabel(t, status)}</Badge>
+          <Button variant="ghost" className="h-8 w-8 px-0" onClick={(event) => { event.stopPropagation(); onView(action) }} aria-label={t('action.view')} title={t('action.view')}>
+            <Eye className="h-4 w-4" />
+          </Button>
           {!readOnly && (
             <>
               <Button
@@ -96,11 +103,25 @@ export function ActionCard({
           )}
         </div>
       </div>
-      <pre className="max-h-16 shrink-0 overflow-hidden rounded-md bg-muted p-3 text-xs text-muted-foreground">{action.command}</pre>
+      <div className="relative shrink-0">
+        <pre className="max-h-16 overflow-hidden rounded-md bg-muted p-3 pr-12 text-xs text-muted-foreground">{action.command}</pre>
+        <Button
+          variant="ghost"
+          className="absolute right-1 top-1 h-8 w-8 px-0"
+          onClick={(event) => {
+            event.stopPropagation()
+            void navigator.clipboard?.writeText(action.command)
+          }}
+          aria-label={t('action.copyCommand')}
+          title={t('action.copyCommand')}
+        >
+          <Copy className="h-4 w-4" />
+        </Button>
+      </div>
       <div className="grid shrink-0 gap-1 text-xs text-muted-foreground sm:grid-cols-2">
-        <p className="truncate">cwd: {action.cwd || '-'}</p>
-        <p className="truncate">env: {Object.keys(action.env ?? {}).length ? Object.keys(action.env).join(', ') : '-'}</p>
-        <p className="truncate sm:col-span-2">env file: {[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}</p>
+        <p className="truncate" title={action.cwd || '-'}>cwd: {action.cwd || '-'}</p>
+        <p className="truncate" title={Object.entries(action.env ?? {}).map(([key, value]) => `${key}=${value}`).join(', ') || '-'}>env: {Object.keys(action.env ?? {}).length ? Object.keys(action.env).join(', ') : '-'}</p>
+        <p className="truncate sm:col-span-2" title={[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}>env file: {[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}</p>
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-2">
