@@ -10,9 +10,8 @@ use crate::action::{ActionRunRequest, ActionRunStatus};
 use crate::api::{self, ActionDefinitionRequest, AppState};
 use crate::config;
 use crate::db::ProbeEventFilter;
-use crate::pm2::{self, Pm2ProcessAction, Pm2StartRequest};
+use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::probe;
-use crate::term_grid;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -277,7 +276,10 @@ async fn tool_action_run_restart(state: &AppState, args: Value) -> anyhow::Resul
         if let Some(action) = config.commands.iter().find(|cmd| cmd.id == action_id).cloned() {
             action
         } else {
-            term_grid::find_action(&config.term_grid_links, &action_id)?
+            state
+                .inner
+                .term_grid
+                .find_action(&config.term_grid_links, &action_id)?
                 .ok_or_else(|| anyhow!("action not found"))?
         }
     };
@@ -289,15 +291,15 @@ async fn tool_action_run_restart(state: &AppState, args: Value) -> anyhow::Resul
     Ok(serde_json::to_value(snapshot)?)
 }
 
-async fn tool_pm2_list(_state: &AppState, _args: Value) -> anyhow::Result<Value> {
-    let processes = pm2::list_processes().await?;
+async fn tool_pm2_list(state: &AppState, _args: Value) -> anyhow::Result<Value> {
+    let processes = state.inner.pm2.list_processes().await?;
     Ok(serde_json::to_value(processes)?)
 }
 
-async fn tool_pm2_create(_state: &AppState, args: Value) -> anyhow::Result<Value> {
+async fn tool_pm2_create(state: &AppState, args: Value) -> anyhow::Result<Value> {
     let req: Pm2StartRequest =
         serde_json::from_value(args).context("invalid pm2_create arguments")?;
-    let response = pm2::start_process(req).await?;
+    let response = state.inner.pm2.start_process(req).await?;
     Ok(serde_json::to_value(response)?)
 }
 
@@ -306,21 +308,33 @@ struct Pm2IdArgs {
     id: i64,
 }
 
-async fn tool_pm2_start(_state: &AppState, args: Value) -> anyhow::Result<Value> {
+async fn tool_pm2_start(state: &AppState, args: Value) -> anyhow::Result<Value> {
     let args: Pm2IdArgs = serde_json::from_value(args).context("invalid pm2_start arguments")?;
-    let response = pm2::process_action(args.id, Pm2ProcessAction::Start).await?;
+    let response = state
+        .inner
+        .pm2
+        .process_action(args.id, Pm2ProcessAction::Start)
+        .await?;
     Ok(serde_json::to_value(response)?)
 }
 
-async fn tool_pm2_stop(_state: &AppState, args: Value) -> anyhow::Result<Value> {
+async fn tool_pm2_stop(state: &AppState, args: Value) -> anyhow::Result<Value> {
     let args: Pm2IdArgs = serde_json::from_value(args).context("invalid pm2_stop arguments")?;
-    let response = pm2::process_action(args.id, Pm2ProcessAction::Stop).await?;
+    let response = state
+        .inner
+        .pm2
+        .process_action(args.id, Pm2ProcessAction::Stop)
+        .await?;
     Ok(serde_json::to_value(response)?)
 }
 
-async fn tool_pm2_restart(_state: &AppState, args: Value) -> anyhow::Result<Value> {
+async fn tool_pm2_restart(state: &AppState, args: Value) -> anyhow::Result<Value> {
     let args: Pm2IdArgs = serde_json::from_value(args).context("invalid pm2_restart arguments")?;
-    let response = pm2::process_action(args.id, Pm2ProcessAction::Restart).await?;
+    let response = state
+        .inner
+        .pm2
+        .process_action(args.id, Pm2ProcessAction::Restart)
+        .await?;
     Ok(serde_json::to_value(response)?)
 }
 
@@ -329,7 +343,7 @@ async fn tool_term_grid_list_links(state: &AppState, _args: Value) -> anyhow::Re
     let links: Vec<_> = config
         .term_grid_links
         .iter()
-        .map(term_grid::summarize_link)
+        .map(|link| state.inner.term_grid.summarize_link(link))
         .collect();
     Ok(serde_json::to_value(links)?)
 }
@@ -350,9 +364,12 @@ async fn tool_term_grid_list_grids(state: &AppState, args: Value) -> anyhow::Res
                 .iter()
                 .find(|link| link.id == link_id)
                 .ok_or_else(|| anyhow!("term-grid link `{link_id}` not found"))?;
-            term_grid::actions_for_link(link)?
+            state.inner.term_grid.actions_for_link(link)?
         }
-        None => term_grid::actions_for_links(&config.term_grid_links),
+        None => state
+            .inner
+            .term_grid
+            .actions_for_links(&config.term_grid_links),
     };
     Ok(serde_json::to_value(grids)?)
 }
@@ -373,7 +390,10 @@ async fn tool_term_grid_run_grid(state: &AppState, args: Value) -> anyhow::Resul
         serde_json::from_value(args).context("invalid term_grid_run_grid arguments")?;
     let action = {
         let config = state.inner.config.read().await;
-        term_grid::find_action(&config.term_grid_links, &args.id)?
+        state
+            .inner
+            .term_grid
+            .find_action(&config.term_grid_links, &args.id)?
             .ok_or_else(|| anyhow!("term-grid grid `{}` not found", args.id))?
     };
     let request = ActionRunRequest {
@@ -431,7 +451,9 @@ async fn tool_probe_event_query(state: &AppState, args: Value) -> anyhow::Result
         q: args.q,
     };
     let limit = args.limit.clamp(1, 1000);
-    let events = state.inner.probe.query(&filter, limit)?;
+    // MCP tool only exposes `limit`; default offset to 0. Pagination through
+    // MCP can be added later if needed.
+    let events = state.inner.probe.query(&filter, limit, 0)?;
     Ok(serde_json::to_value(events)?)
 }
 

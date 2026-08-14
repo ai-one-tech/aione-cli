@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import Sun from 'lucide-react/dist/esm/icons/sun'
 import Moon from 'lucide-react/dist/esm/icons/moon'
 import LockKeyhole from 'lucide-react/dist/esm/icons/lock-keyhole'
@@ -7,6 +7,7 @@ import LogOut from 'lucide-react/dist/esm/icons/log-out'
 import Settings from 'lucide-react/dist/esm/icons/settings'
 import { ToastStack } from './components/ToastStack'
 import { Button } from './components/ui/button'
+import { SseStatusIndicator } from './components/SseStatusIndicator'
 import { Input } from './components/ui/input'
 import { TabsList, TabsTrigger } from './components/ui/tabs'
 import { ActionFormDialog } from './features/actions/ActionFormDialog'
@@ -33,11 +34,13 @@ import { scrollElementToBottom } from './lib/logs'
 import { moduleForActivePanel, resolveTermGridPanel, termGridLinkId } from './lib/navigation'
 import { pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
 import { probeEventMatchesSearch } from './lib/probe'
+import { useTypedEventSource, type SseConnectionState } from './lib/useTypedEventSource'
 import type {
   ActionDefinition,
   ActionFormState,
   ActionHistoryRecord,
   ActionRun,
+  ActionRunEvent,
   ActionStatusFilter,
   ActivePanel,
   AppSettings,
@@ -58,6 +61,8 @@ const emptyPm2Processes: Pm2Process[] = []
 const emptyTermGridLinks: TermGridLink[] = []
 const emptyTermGridActions: ActionDefinition[] = []
 const emptyProbeEvents: ProbeEvent[] = []
+const probePageSize = 100
+const defaultTerminalLogLines = 5000
 const activePanelStorageKey = 'aione-cli-active-panel'
 const panelScrollPositionsStorageKey = 'aione-cli-panel-scroll-positions'
 
@@ -135,19 +140,96 @@ export function App() {
     queryKey: ['action-runs'],
     queryFn: ({ signal }) => api<ActionRun[]>('/api/action-runs', { signal }),
     enabled: isAuthenticated,
-    refetchInterval: isAuthenticated ? 2000 : false,
   })
+  // Replace the prior 2s polling with a global SSE stream. The snapshot frame
+  // arrives on connect/reconnect and overwrites the cache. Status deltas
+  // trigger a refetch (meta changes are infrequent). Log deltas are appended
+  // directly into the cached `logs` array so both the inline ActionCard view
+  // and the enlarged ActionLogsDialog render in realtime. The trim mirrors
+  // the server-side `push_event` ring buffer (`terminal_log_lines`) so the
+  // UI never grows unbounded between snapshot refreshes. See
+  // openspec/specs/realtime-push/spec.md.
+  const actionRunsSse = useTypedEventSource<ActionRun[]>(
+    isAuthenticated ? apiUrl('/api/action-runs/stream') : null,
+    {
+      snapshot: (data) => {
+        queryClient.setQueryData<ActionRun[]>(['action-runs'], data)
+      },
+      delta: (raw) => {
+        if (typeof raw !== 'object' || raw === null) return
+        const event = raw as ActionRunEvent
+        switch (event.kind) {
+          case 'status':
+            // Lifecycle changed — refresh the list to pull authoritative meta.
+            void queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+            break
+          case 'log': {
+            // Append a single stdout/stderr line to the cached run. Immutably
+            // rebuild the affected run so dependent components (ActionCard /
+            // ActionLogsDialog) re-render, and trim to the same cap the
+            // server enforces in `push_event` so the UI stays bounded.
+            const cap = terminalLogLines
+            queryClient.setQueryData<ActionRun[]>(['action-runs'], (prev) =>
+              (prev ?? []).map((run) => {
+                if (run.id !== event.run_id) return run
+                const next = run.logs.concat(event)
+                return next.length > cap
+                  ? { ...run, logs: next.slice(next.length - cap) }
+                  : { ...run, logs: next }
+              }),
+            )
+            break
+          }
+        }
+      },
+    },
+  )
+  // Exposed for Phase 5's global SSE connection indicator.
+  const actionRunsConnectionState = actionRunsSse.connectionState
   const pm2Query = useQuery({
     queryKey: ['pm2-processes'],
     queryFn: ({ signal }) => api<Pm2Process[]>('/api/pm2/processes', { signal }),
     enabled: isAuthenticated,
-    refetchInterval: isAuthenticated ? 3000 : false,
   })
+  // Replace prior 3s polling with Pm2 SSE. Snapshot covers the cache (also
+  // handles fresh logins / reconnects), delta merges per the kind discriminator.
+  const pm2Sse = useTypedEventSource<Pm2Process[]>(
+    isAuthenticated ? apiUrl('/api/pm2/processes/stream') : null,
+    {
+      snapshot: (data) => {
+        queryClient.setQueryData<Pm2Process[]>(['pm2-processes'], data)
+      },
+      delta: (raw) => {
+        if (typeof raw !== 'object' || raw === null) return
+        queryClient.setQueryData<Pm2Process[]>(['pm2-processes'], (prev) => {
+          const prevList = prev ?? []
+          const record = raw as { kind?: unknown } & Pm2Process & { id?: unknown }
+          switch (record.kind) {
+            case 'added':
+              return [...prevList, record as unknown as Pm2Process]
+            case 'updated':
+              return prevList.map((p) => (p.id === record.id ? (record as unknown as Pm2Process) : p))
+            case 'removed': {
+              const removedId = record.id
+              return prevList.filter((p) => p.id !== removedId)
+            }
+            default:
+              return prevList
+          }
+        })
+      },
+    },
+  )
+  const pm2ConnectionState = pm2Sse.connectionState
   const settingsQuery = useQuery({
     queryKey: ['settings'],
     queryFn: ({ signal }) => api<AppSettings>('/api/settings', { signal }),
     enabled: isAuthenticated,
   })
+  const terminalLogLines = Math.max(
+    1,
+    settingsQuery.data?.terminal_log_lines ?? defaultTerminalLogLines,
+  )
   const mcpInfoQuery = useQuery({
     queryKey: ['mcp-info'],
     queryFn: ({ signal }) => mcpInfo(signal),
@@ -162,27 +244,170 @@ export function App() {
     queryKey: ['term-grid-actions'],
     queryFn: ({ signal }) => api<ActionDefinition[]>('/api/term-grid/actions', { signal }),
     enabled: isAuthenticated,
-    refetchInterval: isAuthenticated ? 3000 : false,
   })
+  // Replace prior 3s polling with TermGrid SSE. Snapshot covers the cache on
+  // connect/reconnect; delta events are filtered to ActionsSnapshot payloads
+  // (which we currently treat as a full re-merge, since external `.tg` edits
+  // can change ids / order).
+  const termGridActionsSse = useTypedEventSource<ActionDefinition[]>(
+    isAuthenticated ? apiUrl('/api/term-grid/actions/stream') : null,
+    {
+      snapshot: (data) => {
+        queryClient.setQueryData<ActionDefinition[]>(['term-grid-actions'], data)
+      },
+      delta: (raw) => {
+        if (typeof raw !== 'object' || raw === null) return
+        const record = raw as { kind?: unknown; link_id?: unknown; actions?: unknown }
+        if (record.kind === 'actions_snapshot' && Array.isArray(record.actions)) {
+          queryClient.setQueryData<ActionDefinition[]>(['term-grid-actions'], (prev) => {
+            const prevList = prev ?? []
+            const linkId = record.link_id as string
+            const next = (record.actions as ActionDefinition[]).filter(
+              (a) => a.id.startsWith(`term-grid:${linkId}:`),
+            )
+            const others = prevList.filter((a) => !a.id.startsWith(`term-grid:${linkId}:`))
+            return [...others, ...next]
+          })
+        } else if (record.kind === 'link_added' || record.kind === 'link_removed') {
+          void queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
+          void queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
+        }
+      },
+    },
+  )
+  const termGridConnectionState = termGridActionsSse.connectionState
   const probeEventsQuery = useQuery({
     queryKey: ['probe-events'],
-    queryFn: ({ signal }) => api<ProbeEvent[]>('/api/probe/events?limit=200', { signal }),
+    // First page uses the backend default page size so the initial render shows
+    // the same volume as a cold load (matches the documented `?limit=100`).
+    queryFn: ({ signal }) =>
+      api<ProbeEvent[]>(`/api/probe/events?limit=${probePageSize}&offset=0`, { signal }),
     enabled: isAuthenticated,
   })
+  // Pagination state for the infinite-scroll list. The first page lives in the
+  // React Query cache above; subsequent pages are appended here as they arrive.
+  // The list is client-side filtered, so filter changes don't reset the
+  // accumulated history — they just re-derive `visibleProbeEvents`.
+  const [probeExtraPages, setProbeExtraPages] = useState<ProbeEvent[][]>([])
+  const [probeLoadingMore, setProbeLoadingMore] = useState(false)
+  const [probeLoadMoreError, setProbeLoadMoreError] = useState(false)
+  const probeLoadingMoreRef = useRef(false)
+  const [probeConnectionState, setProbeConnectionState] = useState<SseConnectionState>('closed')
   const actionHistoryQuery = useQuery({
     queryKey: ['runs', historyAction?.id],
     queryFn: ({ signal }) =>
-      api<ActionHistoryRecord[]>(`/api/runs?command_id=${encodeURIComponent(historyAction?.id ?? '')}&limit=100`, { signal }),
+      api<ActionHistoryRecord[]>(`/api/runs?command_id=${encodeURIComponent(historyAction?.id ?? '')}&limit=100&log_lines=${terminalLogLines}`, { signal }),
     enabled: isAuthenticated && historyAction !== null,
-    refetchInterval: historyAction !== null ? 2000 : false,
   })
+  // Replace prior 2s polling with the runs-history SSE. The snapshot is
+  // scoped to the selected action, so the client does not need to filter all
+  // historical runs on every reconnect. Delta is an Added record; we keep
+  // matching the selected action in the cache.
+  const runsStreamUrl = isAuthenticated
+    ? apiUrl(historyAction
+        ? `/api/runs/stream?command_id=${encodeURIComponent(historyAction.id)}&log_lines=${terminalLogLines}`
+        : `/api/runs/stream?log_lines=${terminalLogLines}`)
+    : null
+  const runsStreamSse = useTypedEventSource<ActionHistoryRecord[]>(
+    runsStreamUrl,
+    {
+      snapshot: (data) => {
+        if (historyAction) {
+          const filtered = data.filter((r) => r.command_id === historyAction.id)
+          queryClient.setQueryData<ActionHistoryRecord[]>(
+            ['runs', historyAction.id],
+            filtered,
+          )
+        }
+      },
+      delta: (raw) => {
+        if (typeof raw !== 'object' || raw === null) return
+        const record = raw as { kind?: unknown } & Partial<ActionHistoryRecord>
+        if (record.kind !== 'added') return
+        if (!historyAction || record.command_id !== historyAction.id) return
+        queryClient.setQueryData<ActionHistoryRecord[]>(
+          ['runs', historyAction.id],
+          (prev) => {
+            const prevList = prev ?? []
+            const id = record.id
+            if (!id || prevList.some((r) => r.id === id)) return prevList
+            return [record as ActionHistoryRecord, ...prevList].slice(0, 200)
+          },
+        )
+      },
+    },
+  )
+  const runsConnectionState = runsStreamSse.connectionState
   const actions = actionsQuery.data ?? emptyActions
   const runs = runsQuery.data ?? emptyRuns
   const pm2Processes = pm2Query.data ?? emptyPm2Processes
   const termGridLinks = termGridLinksQuery.data ?? emptyTermGridLinks
   const termGridActions = termGridActionsQuery.data ?? emptyTermGridActions
-  const probeEvents = probeEventsQuery.data ?? emptyProbeEvents
-  const terminalLogLines = settingsQuery.data?.terminal_log_lines ?? 5000
+  // Merge first page + accumulated extra pages, dedupe by id so re-fetches
+  // and SSE pushes never produce duplicates in the rendered list.
+  const probeEvents = useMemo(() => {
+    const first = probeEventsQuery.data ?? []
+    const seen = new Set<string>()
+    const out: ProbeEvent[] = []
+    for (const event of first) {
+      if (!seen.has(event.id)) {
+        seen.add(event.id)
+        out.push(event)
+      }
+    }
+    for (const page of probeExtraPages) {
+      for (const event of page) {
+        if (!seen.has(event.id)) {
+          seen.add(event.id)
+          out.push(event)
+        }
+      }
+    }
+    return out
+  }, [probeEventsQuery.data, probeExtraPages])
+
+  // A page is considered "the last" only when the backend returned fewer rows
+  // than the requested limit — meaning there is nothing more to fetch.
+  const probeHasMore = useMemo(() => {
+    const first = probeEventsQuery.data
+    if (first === undefined) return false
+    if (probeExtraPages.length === 0) {
+      return first.length >= probePageSize
+    }
+    const last = probeExtraPages[probeExtraPages.length - 1]
+    return last.length >= probePageSize
+  }, [probeEventsQuery.data, probeExtraPages])
+
+  const loadMoreProbeEvents = useCallback(async () => {
+    if (probeLoadingMoreRef.current) return
+    if (!probeHasMore) return
+    if (!isAuthenticated) return
+    probeLoadingMoreRef.current = true
+    setProbeLoadingMore(true)
+    setProbeLoadMoreError(false)
+    try {
+      // Offset must include everything already loaded so we don't refetch the
+      // first page when the user has scrolled past it.
+      const alreadyLoaded =
+        (probeEventsQuery.data?.length ?? 0) +
+        probeExtraPages.reduce((sum, page) => sum + page.length, 0)
+      const nextOffset = alreadyLoaded
+      const data = await api<ProbeEvent[]>(
+        `/api/probe/events?limit=${probePageSize}&offset=${nextOffset}`,
+      )
+      setProbeExtraPages((prev) => [...prev, data])
+    } catch (error) {
+      setProbeLoadMoreError(true)
+    } finally {
+      setProbeLoadingMore(false)
+      probeLoadingMoreRef.current = false
+    }
+  }, [
+    isAuthenticated,
+    probeEventsQuery.data,
+    probeExtraPages,
+    probeHasMore,
+  ])
   const probeRetentionDays = settingsQuery.data?.probe_retention_days ?? 14
   const currentModule = moduleForActivePanel(activePanel)
   const activeTermGridLinkId = termGridLinkId(activePanel)
@@ -223,6 +448,8 @@ export function App() {
   const [toolsIntegrationOpen, setToolsIntegrationOpen] = useState(false)
   const [terminalLogLinesInput, setTerminalLogLinesInput] = useState('5000')
   const [probeRetentionDaysInput, setProbeRetentionDaysInput] = useState('14')
+  const [pm2PollIntervalSecsInput, setPm2PollIntervalSecsInput] = useState('30')
+  const [termGridPollIntervalSecsInput, setTermGridPollIntervalSecsInput] = useState('10')
   const [languageInput, setLanguageInput] = useState<Language>(language)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [form, setForm] = useState<ActionFormState>(emptyForm)
@@ -543,14 +770,23 @@ export function App() {
     mutationFn: ({
       terminalLogLines,
       probeRetentionDays,
+      pm2PollIntervalSecs,
+      termGridPollIntervalSecs,
     }: {
       terminalLogLines: number
       probeRetentionDays: number
+      pm2PollIntervalSecs: number
+      termGridPollIntervalSecs: number
       language: Language
     }) =>
       api<AppSettings>('/api/settings', {
         method: 'PUT',
-        body: JSON.stringify({ terminal_log_lines: terminalLogLines, probe_retention_days: probeRetentionDays }),
+        body: JSON.stringify({
+          terminal_log_lines: terminalLogLines,
+          probe_retention_days: probeRetentionDays,
+          pm2_poll_interval_secs: pm2PollIntervalSecs,
+          term_grid_poll_interval_secs: termGridPollIntervalSecs,
+        }),
       }),
     onSuccess: (settings, values) => {
       queryClient.setQueryData(['settings'], settings)
@@ -678,19 +914,37 @@ export function App() {
   }, [activePanel, isAuthenticated, terminalLogLines, visiblePm2ProcessIds])
 
   useEffect(() => {
-    if (!isAuthenticated || activePanel !== 'probe') return
+    if (!isAuthenticated) {
+      setProbeConnectionState('closed')
+      return undefined
+    }
+
+    setProbeConnectionState('connecting')
     const source = new EventSource(apiUrl('/api/probe/events/stream'), { withCredentials: true })
+    source.addEventListener('open', () => setProbeConnectionState('open'))
     source.onmessage = (event) => {
       try {
         const item = JSON.parse(event.data) as ProbeEvent
-        queryClient.setQueryData<ProbeEvent[]>(['probe-events'], (current) => [item, ...(current ?? [])].slice(0, 200))
+        // Prepend the new event to the cached first page. The infinite-scroll
+        // state (probeExtraPages) holds older history and is untouched here so
+        // the user keeps the pages they already loaded. Dedup by id so retries
+        // don't double-insert the same event.
+        queryClient.setQueryData<ProbeEvent[]>(['probe-events'], (current) => {
+          const list = current ?? []
+          if (list.some((existing) => existing.id === item.id)) return list
+          return [item, ...list]
+        })
       } catch {
         // Ignore malformed SSE payloads.
       }
     }
-    source.onerror = () => source.close()
-    return () => source.close()
-  }, [activePanel, isAuthenticated, queryClient])
+    source.addEventListener('error', () => setProbeConnectionState('closed'))
+
+    return () => {
+      source.close()
+      setProbeConnectionState('closed')
+    }
+  }, [isAuthenticated, queryClient])
 
   useLayoutEffect(() => {
     visibleActions.forEach((action) => {
@@ -769,6 +1023,8 @@ export function App() {
     setSettingsError(null)
     setTerminalLogLinesInput(String(terminalLogLines))
     setProbeRetentionDaysInput(String(probeRetentionDays))
+    setPm2PollIntervalSecsInput(String(settingsQuery.data?.pm2_poll_interval_secs ?? 30))
+    setTermGridPollIntervalSecsInput(String(settingsQuery.data?.term_grid_poll_interval_secs ?? 10))
     setLanguageInput(language)
     setSettingsOpen(true)
   }
@@ -814,8 +1070,24 @@ export function App() {
       setSettingsError(t('settings.invalidProbeRetentionDays'))
       return
     }
+    const pm2Interval = Number(pm2PollIntervalSecsInput)
+    if (!Number.isSafeInteger(pm2Interval) || pm2Interval < 1) {
+      setSettingsError(t('settings.invalidPm2PollInterval'))
+      return
+    }
+    const termGridInterval = Number(termGridPollIntervalSecsInput)
+    if (!Number.isSafeInteger(termGridInterval) || termGridInterval < 1) {
+      setSettingsError(t('settings.invalidTermGridPollInterval'))
+      return
+    }
     setSettingsError(null)
-    updateSettingsMutation.mutate({ terminalLogLines: value, probeRetentionDays: retentionDays, language: languageInput })
+    updateSettingsMutation.mutate({
+      terminalLogLines: value,
+      probeRetentionDays: retentionDays,
+      pm2PollIntervalSecs: pm2Interval,
+      termGridPollIntervalSecs: termGridInterval,
+      language: languageInput,
+    })
   }
 
   const loginMutation = useMutation({
@@ -903,10 +1175,10 @@ export function App() {
   }
 
   return (
-    <main className="min-h-screen bg-background text-foreground transition-colors duration-300">
+    <main className="flex h-screen flex-col overflow-hidden bg-background text-foreground transition-colors duration-300">
       <ToastStack toasts={toasts} />
-      <section className="mx-auto flex min-h-screen max-w-7xl flex-col gap-5 px-4 py-5">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b pb-4">
+      <section className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 overflow-auto px-4 pb-5">
+        <header className="sticky top-0 z-20 -mx-4 -mt-5 flex flex-wrap items-center justify-between gap-3 border-b bg-background px-4 pb-4 pt-5">
           <div className="flex-shrink-0">
             <p className="text-sm font-medium text-primary">Aione CLI</p>
             <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
@@ -935,6 +1207,17 @@ export function App() {
             </TabsTrigger>
           </TabsList>
           <div className="flex items-center gap-2">
+            <SseStatusIndicator
+              states={[
+                { label: t('realtime.actionRuns'), url: apiUrl('/api/action-runs/stream'), state: actionRunsConnectionState },
+                { label: t('realtime.pm2Processes'), url: apiUrl('/api/pm2/processes/stream'), state: pm2ConnectionState },
+                { label: t('realtime.termGridActions'), url: apiUrl('/api/term-grid/actions/stream'), state: termGridConnectionState },
+                { label: t('realtime.runsHistory'), url: runsStreamUrl ?? apiUrl('/api/runs/stream'), state: runsConnectionState },
+                { label: t('realtime.probeEvents'), url: apiUrl('/api/probe/events/stream'), state: probeConnectionState },
+              ]}
+              okLabel={t('realtime.connectionOk')}
+              degradedLabel={t('realtime.connectionDegraded')}
+            />
             <Button
               variant="ghost"
               className="h-9 w-9 px-0"
@@ -967,6 +1250,8 @@ export function App() {
             </Button>
           </div>
         </header>
+
+        <div className="h-2"></div>
 
         {currentModule === 'actions' && (
           <ActionsModulePage
@@ -1062,7 +1347,10 @@ export function App() {
             levels={probeLevels}
             selectedApps={selectedProbeApps}
             selectedLevels={selectedProbeLevels}
-            loadFailed={probeEventsQuery.isError}
+            loadFailed={probeEventsQuery.isError || probeLoadMoreError}
+            hasMore={probeHasMore}
+            loadingMore={probeLoadingMore}
+            onLoadMore={loadMoreProbeEvents}
             onToggleApp={toggleProbeApp}
             onClearApps={() => setSelectedProbeApps([])}
             onToggleLevel={toggleProbeLevel}
@@ -1222,6 +1510,8 @@ export function App() {
         open={settingsOpen}
         terminalLogLines={terminalLogLinesInput}
         probeRetentionDays={probeRetentionDaysInput}
+        pm2PollIntervalSecs={pm2PollIntervalSecsInput}
+        termGridPollIntervalSecs={termGridPollIntervalSecsInput}
         language={languageInput}
         error={settingsError}
         isSaving={updateSettingsMutation.isPending}
@@ -1232,6 +1522,8 @@ export function App() {
         onSubmit={submitSettings}
         onTerminalLogLinesChange={setTerminalLogLinesInput}
         onProbeRetentionDaysChange={setProbeRetentionDaysInput}
+        onPm2PollIntervalSecsChange={setPm2PollIntervalSecsInput}
+        onTermGridPollIntervalSecsChange={setTermGridPollIntervalSecsInput}
         onLanguageChange={setLanguageInput}
       />
     </main>

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -49,7 +50,7 @@ pub struct ProbeSessionSummary {
     pub last_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RunRecord {
     pub id: String,
     pub command_id: String,
@@ -61,7 +62,6 @@ pub struct RunRecord {
     pub stderr: String,
     pub status: i32,
     pub state: String,
-    pub parsed: Value,
     pub created_at: DateTime<Utc>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -272,20 +272,25 @@ impl Database {
         &self,
         command_id: Option<&str>,
         limit: i64,
+        log_lines: usize,
     ) -> anyhow::Result<Vec<RunRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut records = Vec::new();
         if let Some(command_id) = command_id {
-            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, parsed, created_at, started_at, finished_at, updated_at from runs where command_id = ?1 order by started_at desc limit ?2")?;
+            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at from runs where command_id = ?1 order by started_at desc limit ?2")?;
             let rows = stmt.query_map(params![command_id, limit], map_run)?;
             for row in rows {
-                records.push(row?);
+                let mut record = row?;
+                record.trim_logs(log_lines);
+                records.push(record);
             }
         } else {
-            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, parsed, created_at, started_at, finished_at, updated_at from runs order by started_at desc limit ?1")?;
+            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at from runs order by started_at desc limit ?1")?;
             let rows = stmt.query_map(params![limit], map_run)?;
             for row in rows {
-                records.push(row?);
+                let mut record = row?;
+                record.trim_logs(log_lines);
+                records.push(record);
             }
         }
         Ok(records)
@@ -338,6 +343,7 @@ impl Database {
         &self,
         filter: &ProbeEventFilter,
         limit: i64,
+        offset: i64,
     ) -> anyhow::Result<Vec<ProbeEvent>> {
         let conn = self.conn.lock().unwrap();
         let mut sql = String::from(
@@ -373,8 +379,9 @@ impl Database {
             sql.push_str(" and message like ?");
             bindings.push(Box::new(format!("%{q}%")));
         }
-        sql.push_str(" order by created_at desc limit ?");
+        sql.push_str(" order by created_at desc limit ? offset ?");
         bindings.push(Box::new(limit));
+        bindings.push(Box::new(offset));
 
         let params: Vec<&dyn rusqlite::ToSql> = bindings.iter().map(|b| b.as_ref()).collect();
         let mut stmt = conn.prepare(&sql)?;
@@ -446,11 +453,10 @@ impl Database {
 }
 
 fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
-    let parsed_str: String = row.get(10)?;
-    let created_at_str: String = row.get(11)?;
-    let started_at_str: String = row.get(12)?;
-    let finished_at_str: Option<String> = row.get(13)?;
-    let updated_at_str: String = row.get(14)?;
+    let created_at_str: String = row.get(10)?;
+    let started_at_str: String = row.get(11)?;
+    let finished_at_str: Option<String> = row.get(12)?;
+    let updated_at_str: String = row.get(13)?;
     Ok(RunRecord {
         id: row.get(0)?,
         command_id: row.get(1)?,
@@ -462,12 +468,34 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         stderr: row.get(7)?,
         status: row.get(8)?,
         state: row.get(9)?,
-        parsed: serde_json::from_str(&parsed_str).unwrap_or(Value::Null),
         created_at: parse_datetime(&created_at_str),
         started_at: parse_datetime(&started_at_str),
         finished_at: finished_at_str.map(|value| parse_datetime(&value)),
         updated_at: parse_datetime(&updated_at_str),
     })
+}
+
+impl RunRecord {
+    pub fn trim_logs(&mut self, log_lines: usize) {
+        if log_lines == 0 {
+            self.stdout.clear();
+            self.stderr.clear();
+            return;
+        }
+        self.stdout = take_last_lines(&self.stdout, log_lines);
+        self.stderr = take_last_lines(&self.stderr, log_lines);
+    }
+}
+
+fn take_last_lines(output: &str, limit: usize) -> String {
+    let mut lines = VecDeque::with_capacity(limit.min(64));
+    for line in output.lines() {
+        if lines.len() == limit {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+    }
+    lines.into_iter().collect::<Vec<_>>().join("\n")
 }
 
 fn parse_datetime(value: &str) -> DateTime<Utc> {
@@ -540,7 +568,7 @@ mod tests {
             .unwrap();
 
         let all = db
-            .list_probe_events(&ProbeEventFilter::default(), 10)
+            .list_probe_events(&ProbeEventFilter::default(), 10, 0)
             .unwrap();
         assert_eq!(all.len(), 3);
 
@@ -552,6 +580,7 @@ mod tests {
                     ..Default::default()
                 },
                 10,
+                0,
             )
             .unwrap();
         assert_eq!(filtered.len(), 1);
@@ -564,6 +593,7 @@ mod tests {
                     ..Default::default()
                 },
                 10,
+                0,
             )
             .unwrap();
         assert_eq!(keyword.len(), 1);
@@ -600,7 +630,7 @@ mod tests {
         assert_eq!(deleted, 1);
 
         let remaining = db
-            .list_probe_events(&ProbeEventFilter::default(), 10)
+            .list_probe_events(&ProbeEventFilter::default(), 10, 0)
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].message.as_deref(), Some("new"));

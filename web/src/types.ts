@@ -25,6 +25,8 @@ export type ToastMessage = {
 export type AppSettings = {
   terminal_log_lines: number
   probe_retention_days: number
+  pm2_poll_interval_secs: number
+  term_grid_poll_interval_secs: number
 }
 
 export type ProbeEvent = {
@@ -89,7 +91,6 @@ export type ActionHistoryRecord = {
   stderr: string
   status: number
   state: ActionRunStatus | string
-  parsed: unknown
   created_at: string
   started_at: string
   finished_at?: string

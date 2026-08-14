@@ -11,6 +11,8 @@ export function SettingsDialog({
   open,
   terminalLogLines,
   probeRetentionDays,
+  pm2PollIntervalSecs,
+  termGridPollIntervalSecs,
   language,
   error,
   isSaving,
@@ -21,11 +23,15 @@ export function SettingsDialog({
   onSubmit,
   onTerminalLogLinesChange,
   onProbeRetentionDaysChange,
+  onPm2PollIntervalSecsChange,
+  onTermGridPollIntervalSecsChange,
   onLanguageChange,
 }: {
   open: boolean
   terminalLogLines: string
   probeRetentionDays: string
+  pm2PollIntervalSecs: string
+  termGridPollIntervalSecs: string
   language: Language
   error: string | null
   isSaving: boolean
@@ -36,6 +42,8 @@ export function SettingsDialog({
   onSubmit: (event: FormEvent) => void
   onTerminalLogLinesChange: (value: string) => void
   onProbeRetentionDaysChange: (value: string) => void
+  onPm2PollIntervalSecsChange: (value: string) => void
+  onTermGridPollIntervalSecsChange: (value: string) => void
   onLanguageChange: (value: Language) => void
 }) {
   const { t } = useI18n()
@@ -101,12 +109,51 @@ export function SettingsDialog({
           />
           <p className="text-xs text-muted-foreground">{t('settings.probeRetentionDaysHint')}</p>
         </div>
+        <div className="space-y-2">
+          <label htmlFor="pm2-poll-interval-secs" className="block text-sm font-medium">
+            {t('settings.pm2PollIntervalSecs')}
+          </label>
+          <Input
+            id="pm2-poll-interval-secs"
+            type="number"
+            min={1}
+            step={1}
+            value={pm2PollIntervalSecs}
+            onChange={(event) => onPm2PollIntervalSecsChange(event.target.value)}
+            required
+          />
+          <p className="text-xs text-muted-foreground">{t('settings.pm2PollIntervalSecsHint')}</p>
+        </div>
+        <div className="space-y-2">
+          <label htmlFor="term-grid-poll-interval-secs" className="block text-sm font-medium">
+            {t('settings.termGridPollIntervalSecs')}
+          </label>
+          <Input
+            id="term-grid-poll-interval-secs"
+            type="number"
+            min={1}
+            step={1}
+            value={termGridPollIntervalSecs}
+            onChange={(event) => onTermGridPollIntervalSecsChange(event.target.value)}
+            required
+          />
+          <p className="text-xs text-muted-foreground">{t('settings.termGridPollIntervalSecsHint')}</p>
+        </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" onClick={onClose} disabled={isSaving}>
             {t('common.cancel')}
           </Button>
-          <Button type="submit" disabled={isSaving || !terminalLogLines || !probeRetentionDays}>
+          <Button
+            type="submit"
+            disabled={
+              isSaving ||
+              !terminalLogLines ||
+              !probeRetentionDays ||
+              !pm2PollIntervalSecs ||
+              !termGridPollIntervalSecs
+            }
+          >
             {isSaving ? t('common.saving') : t('common.save')}
           </Button>
         </div>

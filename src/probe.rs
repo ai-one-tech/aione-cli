@@ -92,8 +92,9 @@ impl ProbeEventManager {
         &self,
         filter: &ProbeEventFilter,
         limit: i64,
+        offset: i64,
     ) -> anyhow::Result<Vec<ProbeEvent>> {
-        self.db.list_probe_events(filter, limit)
+        self.db.list_probe_events(filter, limit, offset)
     }
 
     pub fn get(&self, id: &str) -> anyhow::Result<Option<ProbeEvent>> {

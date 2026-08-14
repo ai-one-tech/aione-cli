@@ -27,7 +27,7 @@ use crate::db::{Database, ProbeEvent, ProbeEventFilter};
 use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::probe::{IngestProbeEventRequest, ProbeEventManager};
 use crate::session::{CreateSessionRequest, SendCommandRequest, SessionManager, SetEnvRequest};
-use crate::term_grid::{self, TermGridLinkSummary};
+use crate::term_grid::TermGridLinkSummary;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 
@@ -40,11 +40,14 @@ pub struct AppState {
 
 pub struct AppStateInner {
     pub paths: Paths,
-    pub config: RwLock<AppConfig>,
+    pub config: Arc<RwLock<AppConfig>>,
     pub db: Database,
     pub sessions: SessionManager,
     pub action_runs: ActionRunManager,
     pub probe: ProbeEventManager,
+    pub pm2: crate::pm2::Pm2Manager,
+    pub term_grid: crate::term_grid::TermGridManager,
+    pub runs: crate::runs_event::RunsManager,
     pub auth: AuthSettings,
 }
 
@@ -87,10 +90,18 @@ pub struct ListRunsQuery {
     command_id: Option<String>,
     #[serde(default = "default_limit")]
     limit: i64,
+    log_lines: Option<usize>,
 }
 
 fn default_limit() -> i64 {
     50
+}
+
+fn effective_log_lines(configured: usize, requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or(configured)
+        .max(1)
+        .min(configured.max(1))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -105,6 +116,8 @@ pub struct ListProbeEventsQuery {
     q: Option<String>,
     #[serde(default = "default_probe_limit")]
     limit: i64,
+    #[serde(default)]
+    offset: i64,
 }
 
 fn default_probe_limit() -> i64 {
@@ -112,7 +125,7 @@ fn default_probe_limit() -> i64 {
 }
 
 impl ListProbeEventsQuery {
-    fn into_filter(self) -> Result<(ProbeEventFilter, i64), ApiError> {
+    fn into_filter(self) -> Result<(ProbeEventFilter, i64, i64), ApiError> {
         let since = self
             .since
             .as_deref()
@@ -134,7 +147,11 @@ impl ListProbeEventsQuery {
             until,
             q: self.q,
         };
-        Ok((filter, self.limit.clamp(1, 1000)))
+        // Clamp the page size to keep payloads bounded and reject negative
+        // offsets so the SQL layer can blindly append them to `OFFSET ?`.
+        let limit = self.limit.clamp(1, 1000);
+        let offset = self.offset.max(0);
+        Ok((filter, limit, offset))
     }
 }
 
@@ -226,16 +243,32 @@ impl AppState {
         let auth = AuthSettings::from_config(&config, auth_token)?;
         let db = Database::open(&paths.database)?;
         let sessions = SessionManager::new(db.clone());
-        let action_runs = ActionRunManager::new(db.clone(), config.settings.terminal_log_lines);
         let probe = ProbeEventManager::new(db.clone());
+        let pm2_interval = config.settings.pm2_poll_interval_secs.max(1);
+        let term_grid_interval = config.settings.term_grid_poll_interval_secs.max(1);
+        let pm2 = crate::pm2::Pm2Manager::with_poll_interval(pm2_interval);
+        let runs = crate::runs_event::RunsManager::new();
+        let action_runs = ActionRunManager::with_runs_sender(
+            db.clone(),
+            config.settings.terminal_log_lines,
+            runs.sender_clone(),
+        );
+        let config_lock = Arc::new(RwLock::new(config));
+        let term_grid = crate::term_grid::TermGridManager::with_poll_interval(
+            Arc::clone(&config_lock),
+            term_grid_interval,
+        );
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 paths,
-                config: RwLock::new(config),
+                config: config_lock,
                 db,
                 sessions,
                 action_runs,
                 probe,
+                pm2,
+                term_grid,
+                runs,
                 auth,
             }),
         })
@@ -270,7 +303,7 @@ impl AuthSettings {
     }
 }
 
-pub fn router(state: AppState, dev: bool) -> Router {
+pub fn router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/health", get(health))
         .route("/api/settings", get(get_settings).put(update_settings))
@@ -291,6 +324,7 @@ pub fn router(state: AppState, dev: bool) -> Router {
         )
         .route("/api/term-grid/links/:id", delete(delete_term_grid_link))
         .route("/api/term-grid/actions", get(list_term_grid_actions))
+        .route("/api/term-grid/actions/stream", get(term_grid_actions_stream))
         .route("/api/term-grid/actions/:id/run", post(run_term_grid_action))
         .route("/api/action-runs", get(list_action_runs))
         .route("/api/action-runs/:id", get(get_action_run))
@@ -301,10 +335,12 @@ pub fn router(state: AppState, dev: bool) -> Router {
             post(clear_action_run_logs),
         )
         .route("/api/action-runs/:id/events", get(action_run_events))
+        .route("/api/action-runs/stream", get(action_runs_stream))
         .route(
             "/api/pm2/processes",
             get(list_pm2_processes).post(create_pm2_process),
         )
+        .route("/api/pm2/processes/stream", get(pm2_processes_stream))
         .route("/api/pm2/processes/:id/start", post(start_pm2_process))
         .route("/api/pm2/processes/:id/stop", post(stop_pm2_process))
         .route("/api/pm2/processes/:id/restart", post(restart_pm2_process))
@@ -318,6 +354,7 @@ pub fn router(state: AppState, dev: bool) -> Router {
         .route("/api/pm2/logs/flush", post(flush_pm2_logs))
         .route("/api/pm2/save", post(save_pm2))
         .route("/api/runs", get(list_runs))
+        .route("/api/runs/stream", get(runs_stream))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id/send", post(send_session_command))
         .route("/api/sessions/:id/env", post(set_session_env))
@@ -342,25 +379,6 @@ pub fn router(state: AppState, dev: bool) -> Router {
         .allow_headers([AUTHORIZATION, CONTENT_TYPE, COOKIE])
         .allow_credentials(true)
         .allow_private_network(true);
-
-    if dev {
-        println!("  NOTE: Run `cd web && npm run dev` to start Vite dev server for hot reload");
-        // In dev mode, we use AppState but proxy web requests to Vite
-        return Router::new()
-            .route("/", get(dev_index))
-            .route("/assets/*path", get(dev_asset))
-            .route("/favicon.ico", get(dev_asset))
-            .route("/api/auth/status", get(auth_status))
-            .route("/api/auth/login", post(auth_login))
-            .route("/api/auth/logout", post(auth_logout))
-            .route("/api/probe/ingest", post(ingest_probe_event))
-            .route("/api/probe/ingest/batch", post(ingest_probe_events_batch))
-            .merge(protected)
-            .route("/mcp", post(mcp_handler))
-            .route("/api/mcp/info", get(mcp_info))
-            .layer(cors)
-            .with_state(state.clone());
-    }
 
     Router::new()
         .route("/", get(index))
@@ -770,7 +788,7 @@ async fn list_term_grid_links(State(state): State<AppState>) -> Json<Vec<TermGri
         config
             .term_grid_links
             .iter()
-            .map(term_grid::summarize_link)
+            .map(|link| state.inner.term_grid.summarize_link(link))
             .collect(),
     )
 }
@@ -780,7 +798,7 @@ async fn link_term_grid_project(
     Json(req): Json<LinkTermGridRequest>,
 ) -> Result<Json<TermGridLinkSummary>, ApiError> {
     let mut config = state.inner.config.write().await;
-    let link = term_grid::new_link(req.path)?;
+    let link = state.inner.term_grid.new_link(req.path)?;
     if config
         .term_grid_links
         .iter()
@@ -788,9 +806,10 @@ async fn link_term_grid_project(
     {
         return Err(ApiError::bad_request("term-grid project is already linked"));
     }
-    let summary = term_grid::summarize_link(&link);
-    config.term_grid_links.push(link);
+    let summary = state.inner.term_grid.summarize_link(&link);
+    config.term_grid_links.push(link.clone());
     config::save_config(&state.inner.paths.config, &config)?;
+    state.inner.term_grid.notify_link_added(link);
     Ok(Json(summary))
 }
 
@@ -806,7 +825,7 @@ async fn delete_term_grid_link(
             .find(|link| link.id == id)
             .cloned()
             .ok_or_else(|| ApiError::not_found("term-grid link not found"))?;
-        term_grid::actions_for_link(&link)?
+        state.inner.term_grid.actions_for_link(&link)?
     };
     let action_ids = actions
         .into_iter()
@@ -825,12 +844,54 @@ async fn delete_term_grid_link(
         return Err(ApiError::not_found("term-grid link not found"));
     }
     config::save_config(&state.inner.paths.config, &config)?;
+    drop(config);
+    state.inner.term_grid.notify_link_removed(&id);
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn list_term_grid_actions(State(state): State<AppState>) -> Json<Vec<CommandDefinition>> {
     let config = state.inner.config.read().await;
-    Json(term_grid::actions_for_links(&config.term_grid_links))
+    Json(state.inner.term_grid.actions_for_links(&config.term_grid_links))
+}
+
+async fn term_grid_actions_stream(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
+    // Same subscribe-then-snapshot ordering as action_runs_stream / pm2_stream.
+    let mut rx = state.inner.term_grid.subscribe();
+    let snapshot = state.inner.term_grid.snapshot_actions().await;
+    let stream = async_stream::stream! {
+        match serde_json::to_string(&snapshot) {
+            Ok(payload) => {
+                let evt = Event::default().event("snapshot").data(payload);
+                yield Ok::<_, axum::Error>(evt);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "term-grid actions stream snapshot serialize failed");
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let sse_event = Event::default()
+                        .event("delta")
+                        .json_data(event)
+                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
+                    yield Ok::<_, axum::Error>(sse_event);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "term-grid actions stream broadcast lagged");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
 }
 
 async fn run_term_grid_action(
@@ -840,7 +901,10 @@ async fn run_term_grid_action(
 ) -> Result<Json<crate::action::ActionRunSnapshot>, ApiError> {
     let action = {
         let config = state.inner.config.read().await;
-        term_grid::find_action(&config.term_grid_links, &id)?
+        state
+            .inner
+            .term_grid
+            .find_action(&config.term_grid_links, &id)?
             .ok_or_else(|| ApiError::not_found("term-grid action not found"))?
     };
     Ok(Json(state.inner.action_runs.run(action, req).await?))
@@ -897,7 +961,10 @@ async fn restart_action_run(
         {
             action
         } else {
-            term_grid::find_action(&config.term_grid_links, &action_id)?
+            state
+                .inner
+                .term_grid
+                .find_action(&config.term_grid_links, &action_id)?
                 .ok_or_else(|| ApiError::not_found("action not found"))?
         }
     };
@@ -943,68 +1010,173 @@ async fn action_run_events(
     ))
 }
 
-async fn list_pm2_processes() -> Result<Json<Vec<crate::pm2::Pm2Process>>, ApiError> {
-    Ok(Json(crate::pm2::list_processes().await?))
+async fn action_runs_stream(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
+    // Per spec-delta (Requirement: 服务端 push snapshot — Scenario: subscribe 与 snapshot 的顺序):
+    // we MUST grab the receiver first, *then* emit the snapshot. The reverse order
+    // would let an event fire between snapshot emission and subscribe, and that
+    // event would be lost because no one was listening yet.
+    let mut rx = state.inner.action_runs.subscribe_all();
+    let snapshot = state.inner.action_runs.list().await;
+    let stream = async_stream::stream! {
+        // Snapshot frame first — payload mirrors GET /api/action-runs so the
+        // frontend can call setQueryData unchanged.
+        match serde_json::to_string(&snapshot) {
+            Ok(payload) => {
+                let evt = Event::default()
+                    .event("snapshot")
+                    .data(payload);
+                yield Ok::<_, axum::Error>(evt);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "action-runs stream snapshot serialize failed");
+            }
+        }
+
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let sse_event = Event::default()
+                        .event("delta")
+                        .json_data(event)
+                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
+                    yield Ok::<_, axum::Error>(sse_event);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    // Three-defence layer 1: lagged send — main business is not
+                    // affected, the next snapshot via reconnect will reconcile.
+                    tracing::warn!(skipped, "action-runs stream broadcast lagged");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
+
+async fn list_pm2_processes(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::pm2::Pm2Process>>, ApiError> {
+    Ok(Json(state.inner.pm2.list_processes().await?))
 }
 
 async fn create_pm2_process(
+    State(state): State<AppState>,
     Json(req): Json<Pm2StartRequest>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
-    Ok(Json(crate::pm2::start_process(req).await?))
+    Ok(Json(state.inner.pm2.start_process(req).await?))
 }
 
 async fn start_pm2_process(
+    State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        crate::pm2::process_action(id, Pm2ProcessAction::Start).await?,
+        state.inner.pm2.process_action(id, Pm2ProcessAction::Start).await?,
     ))
 }
 
 async fn stop_pm2_process(
+    State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        crate::pm2::process_action(id, Pm2ProcessAction::Stop).await?,
+        state.inner.pm2.process_action(id, Pm2ProcessAction::Stop).await?,
     ))
 }
 
 async fn restart_pm2_process(
+    State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        crate::pm2::process_action(id, Pm2ProcessAction::Restart).await?,
+        state.inner.pm2.process_action(id, Pm2ProcessAction::Restart).await?,
     ))
 }
 
 async fn reload_pm2_process(
+    State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        crate::pm2::process_action(id, Pm2ProcessAction::Reload).await?,
+        state.inner.pm2.process_action(id, Pm2ProcessAction::Reload).await?,
     ))
 }
 
 async fn delete_pm2_process(
+    State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        crate::pm2::process_action(id, Pm2ProcessAction::Delete).await?,
+        state.inner.pm2.process_action(id, Pm2ProcessAction::Delete).await?,
     ))
 }
 
-async fn flush_pm2_logs() -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
-    Ok(Json(crate::pm2::flush_logs().await?))
+async fn flush_pm2_logs(
+    State(state): State<AppState>,
+) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(state.inner.pm2.flush_logs().await?))
 }
 
 async fn flush_pm2_process_logs(
+    State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
-    Ok(Json(crate::pm2::flush_process_logs(id).await?))
+    Ok(Json(state.inner.pm2.flush_process_logs(id).await?))
 }
 
-async fn save_pm2() -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
-    Ok(Json(crate::pm2::save().await?))
+async fn save_pm2(
+    State(state): State<AppState>,
+) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
+    Ok(Json(state.inner.pm2.save().await?))
+}
+
+async fn pm2_processes_stream(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
+    // Mirror of action_runs_stream: subscribe FIRST, then emit snapshot, per
+    // spec-delta scenario 'subscribe 与 snapshot 的顺序' to avoid the lost
+    // event between snapshot emit and subscribe.
+    let mut rx = state.inner.pm2.subscribe();
+    let snapshot = state.inner.pm2.list_processes().await.unwrap_or_default();
+    let stream = async_stream::stream! {
+        match serde_json::to_string(&snapshot) {
+            Ok(payload) => {
+                let evt = Event::default().event("snapshot").data(payload);
+                yield Ok::<_, axum::Error>(evt);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "pm2 stream snapshot serialize failed");
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let sse_event = Event::default()
+                        .event("delta")
+                        .json_data(event)
+                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
+                    yield Ok::<_, axum::Error>(sse_event);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "pm2 stream broadcast lagged");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
 }
 
 async fn pm2_log_events(
@@ -1024,12 +1196,63 @@ async fn list_runs(
     Query(query): Query<ListRunsQuery>,
 ) -> Result<Json<Vec<crate::db::RunRecord>>, ApiError> {
     let limit = query.limit.clamp(1, 500);
+    let configured_log_lines = state.inner.config.read().await.settings.terminal_log_lines;
+    let log_lines = effective_log_lines(configured_log_lines, query.log_lines);
     Ok(Json(
         state
             .inner
             .db
-            .list_runs(query.command_id.as_deref(), limit)?,
+            .list_runs(query.command_id.as_deref(), limit, log_lines)?,
     ))
+}
+
+async fn runs_stream(
+    State(state): State<AppState>,
+    Query(query): Query<ListRunsQuery>,
+) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
+    // Same subscribe-then-snapshot ordering as the other streams. The snapshot
+    // payload mirrors GET /api/runs (limit 200) and honors the same log-line
+    // cap as the regular history query.
+    let mut rx = state.inner.runs.subscribe();
+    let configured_log_lines = state.inner.config.read().await.settings.terminal_log_lines;
+    let log_lines = effective_log_lines(configured_log_lines, query.log_lines);
+    let snapshot = state
+        .inner
+        .db
+        .list_runs(query.command_id.as_deref(), 200, log_lines)
+        .unwrap_or_default();
+    let stream = async_stream::stream! {
+        match serde_json::to_string(&snapshot) {
+            Ok(payload) => {
+                let evt = Event::default().event("snapshot").data(payload);
+                yield Ok::<_, axum::Error>(evt);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "runs stream snapshot serialize failed");
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let sse_event = Event::default()
+                        .event("delta")
+                        .json_data(event)
+                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
+                    yield Ok::<_, axum::Error>(sse_event);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "runs stream broadcast lagged");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
 }
 
 async fn ingest_probe_event(
@@ -1050,8 +1273,8 @@ async fn list_probe_events(
     State(state): State<AppState>,
     Query(query): Query<ListProbeEventsQuery>,
 ) -> Result<Json<Vec<ProbeEvent>>, ApiError> {
-    let (filter, limit) = query.into_filter()?;
-    Ok(Json(state.inner.probe.query(&filter, limit)?))
+    let (filter, limit, offset) = query.into_filter()?;
+    Ok(Json(state.inner.probe.query(&filter, limit, offset)?))
 }
 
 async fn get_probe_event(
@@ -1314,51 +1537,3 @@ impl IntoResponse for ApiError {
     }
 }
 
-// Development mode: proxy to Vite dev server
-async fn dev_index() -> Response {
-    proxy_to_vite("http://localhost:5173".parse().unwrap(), "/".to_string()).await
-}
-
-async fn dev_asset(Path(path): Path<String>) -> Response {
-    proxy_to_vite("http://localhost:5173".parse().unwrap(), format!("/{path}")).await
-}
-
-async fn proxy_to_vite(target: http::Uri, path: String) -> Response {
-    let client = reqwest::Client::new();
-
-    let url = format!("{}{}", target, path);
-    match client.get(&url).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            let body = resp.bytes().await.unwrap_or_default();
-
-            let mut response = Response::new(Body::from(body));
-            *response.status_mut() = status;
-            for (key, value) in headers.iter() {
-                if key != "content-encoding" {
-                    if let Ok(key) = http::header::HeaderName::try_from(key.as_str()) {
-                        response.headers_mut().insert(key, value.clone());
-                    }
-                }
-            }
-            response
-        }
-        Err(_) => {
-            // Vite dev server not running
-            let body = format!(
-                r#"<!DOCTYPE html>
-<html>
-<head><title>Vite Dev Server Required</title></head>
-<body>
-<h1>Vite Dev Server Not Running</h1>
-<p>Please start the Vite dev server:</p>
-<pre>cd web && npm run dev</pre>
-<p>Or run without --dev flag to use embedded assets.</p>
-</body>
-</html>"#
-            );
-            ([(CONTENT_TYPE, "text/html")], body).into_response()
-        }
-    }
-}

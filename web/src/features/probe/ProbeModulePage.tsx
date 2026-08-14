@@ -5,7 +5,7 @@ import { ModuleSearchInput } from '../../components/ModuleSearchInput'
 import { useI18n } from '../../i18n'
 import { cn } from '../../lib/utils'
 import type { ProbeSubPage } from '../../lib/navigation'
-import { ProbePanel } from './ProbePanel'
+import { ProbePanel, type ProbeSortOrder } from './ProbePanel'
 
 type ToolSubPage = ProbeSubPage | 'network' | 'storage' | 'system'
 
@@ -17,9 +17,11 @@ export function ProbeModulePage({
 }: {
   searchQuery: string
   onSearchChange: (value: string) => void
-} & ComponentProps<typeof ProbePanel>) {
+  onOpenIntegrate: () => void
+} & Omit<ComponentProps<typeof ProbePanel>, 'sortOrder' | 'onToggleSortOrder'>) {
   const { t } = useI18n()
   const [activeSubPage, setActiveSubPage] = useState<ToolSubPage>('console-logs')
+  const [sortOrder, setSortOrder] = useState<ProbeSortOrder>('newest')
 
   const searchInput = (
     <ModuleSearchInput
@@ -37,6 +39,10 @@ export function ProbeModulePage({
     { id: 'storage', label: t('probe.subMenu.storage'), disabled: true },
     { id: 'system', label: t('probe.subMenu.systemInfo'), disabled: true },
   ]
+
+  function toggleSortOrder() {
+    setSortOrder((current) => (current === 'newest' ? 'oldest' : 'newest'))
+  }
 
   return (
     <section className="space-y-4">
@@ -83,7 +89,12 @@ export function ProbeModulePage({
       {/* 子页面内容 */}
       {activeSubPage === 'console-logs' && (
         <>
-          <ProbePanel {...probePanelProps} searchInput={searchInput} />
+          <ProbePanel
+            {...probePanelProps}
+            searchInput={searchInput}
+            sortOrder={sortOrder}
+            onToggleSortOrder={toggleSortOrder}
+          />
         </>
       )}
 
