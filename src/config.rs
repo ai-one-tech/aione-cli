@@ -43,18 +43,44 @@ pub struct AppConfig {
 pub struct AppSettings {
     #[serde(default = "default_terminal_log_lines")]
     pub terminal_log_lines: usize,
+    #[serde(default = "default_probe_retention_days")]
+    pub probe_retention_days: u32,
+    /// How often the `Pm2Manager` reconcile task runs `pm2 jlist` to detect
+    /// processes that were killed or restarted outside of aione-cli. Lower =
+    /// faster detection, higher CPU. Default 30s.
+    #[serde(default = "default_pm2_poll_interval_secs")]
+    pub pm2_poll_interval_secs: u64,
+    /// How often the `TermGridManager` reconcile task re-reads each link's
+    /// `.term-grid/*.tg` files to detect external edits. Default 10s.
+    #[serde(default = "default_term_grid_poll_interval_secs")]
+    pub term_grid_poll_interval_secs: u64,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             terminal_log_lines: default_terminal_log_lines(),
+            probe_retention_days: default_probe_retention_days(),
+            pm2_poll_interval_secs: default_pm2_poll_interval_secs(),
+            term_grid_poll_interval_secs: default_term_grid_poll_interval_secs(),
         }
     }
 }
 
 pub fn default_terminal_log_lines() -> usize {
     5000
+}
+
+pub fn default_probe_retention_days() -> u32 {
+    14
+}
+
+pub fn default_pm2_poll_interval_secs() -> u64 {
+    30
+}
+
+pub fn default_term_grid_poll_interval_secs() -> u64 {
+    10
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

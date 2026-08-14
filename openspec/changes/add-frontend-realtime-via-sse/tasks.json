@@ -1,0 +1,129 @@
+[
+  {
+    "number": 1,
+    "category": "Phase 1a — ActionRunManager 全局订阅基础设施",
+    "task": "为 ActionRunManager 增加全局 broadcast sender，使前端可以一次性订阅所有 action run 状态变化",
+    "steps": [
+      { "step": "在 src/action.rs 的 ActionRunManager 结构体新增字段 all_sender: broadcast::Sender<ActionRunEvent>", "completed": true },
+      { "step": "在 ActionRunManager::new() 中初始化 all_sender（broadcast::channel(1024)）", "completed": true },
+      { "step": "在每个 ManagedActionRun.sender.send(event) 的 task 末尾也调用 self.all_sender.send(event)，传入克隆的事件", "completed": true },
+      { "step": "新增方法 ActionRunManager::subscribe_all() -> broadcast::Receiver<ActionRunEvent>", "completed": true },
+      { "step": "加单测：subscribe_all() 后调 start_process()，断言 recv 收到 Running 状态变更事件且 payload 完整", "completed": true },
+      { "step": "运行 cargo test 通过", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 2,
+    "category": "Phase 1b — ActionRun SSE 端到端",
+    "task": "新增 /api/action-runs/stream SSE handler，前端订阅，删 refetchInterval",
+    "steps": [
+      { "step": "在 src/api.rs 的 protected router 内新增 .route(\"/api/action-runs/stream\", get(action_runs_stream))", "completed": true },
+      { "step": "实现 action_runs_stream handler：subscribe_all() 拿到 receiver；snapshot 帧用 SSE event type 'snapshot' 推 Vec<ActionRunSnapshot>（与 GET /api/action-runs 载荷一致）；delta 帧用 event type 'delta' 推 ActionRunEvent；复用现有 Sse::keep_alive 模式", "completed": true },
+      { "step": "在 broadcast 失败 / Lagged 时加 tracing::warn!（三层防御原则）", "completed": true },
+      { "step": "在 web/src/lib/ 新增 useTypedEventSource.ts hook：泛型签名 useTypedEventSource<T>(url, { snapshot, delta, onError? })；内部 new EventSource(url, { withCredentials: true })；注册 'snapshot' / 'delta' typed listener；useEffect cleanup close()；暴露 connectionState", "completed": true },
+      { "step": "在 web/src/App.tsx 用 useTypedEventSource<ActionRun[]>('/api/action-runs/stream', { snapshot: (data) => queryClient.setQueryData(['action-runs'], data), delta: (raw) => { if (raw.kind === 'status') invalidate } })", "completed": true },
+      { "step": "删除 runsQuery.refetchInterval（web/src/App.tsx 现有 2000ms 那一行）", "completed": true },
+      { "step": "手动 QA：点 start 后 < 1s 看到 running 状态变化；停止 action 后 < 1s 看到 exited；刷新页面后立即看到当前状态（留作运行时验证，依赖运行服务）", "completed": false },
+      { "step": "cargo test 与 cargo build 通过；TS 类型检查通过（pre-existing 3 个错误与本任务无关）", "completed": true }
+    ],
+    "passes": false
+  },
+  {
+    "number": 3,
+    "category": "Phase 2a — 引入 Pm2Manager",
+    "task": "把 Pm2 module-level functions 迁移到 Pm2Manager 结构，与 ActionRunManager 模式对齐",
+    "steps": [
+      { "step": "在 src/pm2.rs 新增 pub struct Pm2Manager {}", "completed": true },
+      { "step": "把 list_processes / start_process / process_action / flush_logs / flush_process_logs / save 等函数改为 Pm2Manager 方法（保持 pub async fn 签名）", "completed": true },
+      { "step": "在 src/api.rs 的 AppStateInner 加 pub pm2: Pm2Manager 字段", "completed": true },
+      { "step": "迁移所有 Pm2 调用点（grep crate::pm2:: 与 state.inner.pm2）从 module-level 函数改为 state.inner.pm2.method()（覆盖 src/api.rs 10 个 handler + src/mcp.rs 5 个 tool）", "completed": true },
+      { "step": "cargo check 通过；cargo test 通过；不引入新功能、不引入 broadcast", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 4,
+    "category": "Phase 2b — Pm2 SSE + 外部变化兜底",
+    "task": "Pm2Manager 内部封装 broadcast，新增 SSE 端点，前端订阅 + 删 refetchInterval，加 30s jlist poll 兜底",
+    "steps": [
+      { "step": "在 Pm2Manager 内部新增 sender: broadcast::Sender<Pm2Event> 字段，初始化 broadcast::channel(1024)", "completed": true },
+      { "step": "定义 Pm2Event 枚举：Added(Pm2Process) / Updated(Pm2Process) / Removed(i64) / Snapshot(Vec<Pm2Process>)", "completed": true },
+      { "step": "在每个 mutate 方法（start / stop / restart / reload / create / delete）成功后 send 一条事件，载荷为完整 Pm2Process", "completed": true },
+      { "step": "在 Pm2Manager::new() 中 spawn 一个 tokio task：interval(interval_secs) 调 list_processes()，与 in-memory 缓存 diff，有变化就 send；in-memory 缓存通过 RwLock<HashMap<i64, Pm2Process>> 持有；interval_secs 从构造参数传入（默认 30）", "completed": true },
+      { "step": "新增 Pm2Manager::subscribe() -> broadcast::Receiver<Pm2Event> 方法", "completed": true },
+      { "step": "在 src/api.rs 的 protected router 新增 /api/pm2/processes/stream：snapshot 帧 = 当前缓存全集；delta 帧 = channel 接收；broadcast 失败 tracing::warn!；复用 keep_alive 模式", "completed": true },
+      { "step": "在 web/src/App.tsx 用 useTypedEventSource<Pm2Process[]>('/api/pm2/processes/stream', ...) 订阅；snapshot 覆盖 pm2-processes cache；delta 按 id merge / add / remove", "completed": true },
+      { "step": "删除 pm2Query.refetchInterval（现有 3000ms）", "completed": true },
+      { "step": "单测覆盖：mutate 后 recv 收到事件；外部 kill 模拟（直接修改 in-memory 缓存或 jlist 模拟）30s 内 broadcast delta（subscribe_emits_added_and_updated_for_external_kills + broadcast_lagged_does_not_panic）", "completed": true },
+      { "step": "手动 QA：点 PM2 restart 后 < 1s 看到状态变化；外部 kill -9 一个 pm2 进程，30s 内前端 cache 更新（待运行服务）", "completed": false },
+      { "step": "cargo test 与 cargo build 通过", "completed": true }
+    ],
+    "passes": false
+  },
+  {
+    "number": 5,
+    "category": "Phase 3a — 引入 TermGridManager",
+    "task": "把 TermGrid module-level functions 迁移到 TermGridManager 结构，与 Pm2Manager 模式对齐",
+    "steps": [
+      { "step": "在 src/term_grid.rs 新增 pub struct TermGridManager { config: Arc<RwLock<AppConfig>> }", "completed": true },
+      { "step": "把 actions_for_links / actions_for_link / find_action / new_link / summarize_link 等函数改为 TermGridManager 方法", "completed": true },
+      { "step": "在 AppStateInner 加 pub term_grid: TermGridManager 字段（同时把 config 字段改为 Arc<RwLock<...>> 以共享）", "completed": true },
+      { "step": "迁移所有 TermGrid 调用点（src/api.rs 6 处 + src/mcp.rs 4 处）从 module-level 函数改为 state.inner.term_grid.method()", "completed": true },
+      { "step": "cargo check 通过；cargo test 通过；不引入新功能、不引入 broadcast", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 6,
+    "category": "Phase 3b — TermGrid SSE + 外部变化兜底",
+    "task": "TermGridManager 内部封装 broadcast，新增 SSE 端点，前端订阅 + 删 refetchInterval，加 10s file poll 兜底",
+    "steps": [
+      { "step": "在 TermGridManager 内部新增 sender: broadcast::Sender<TermGridEvent> 字段", "completed": true },
+      { "step": "定义 TermGridEvent 枚举：LinkAdded(TermGridLink) / LinkRemoved(String) / ActionsSnapshot{link_id, actions}", "completed": true },
+      { "step": "在 link_create / link_delete mutate 后 send 一条事件（link_added / link_removed）", "completed": true },
+      { "step": "在 TermGridManager::new() 中 spawn 一个 tokio task：interval(interval_secs) 对每个 link path 重新 actions_for_link，emit ActionsSnapshot；interval_secs 从构造参数传入（默认 10）", "completed": true },
+      { "step": "新增 TermGridManager::subscribe() 方法", "completed": true },
+      { "step": "在 src/api.rs 新增 /api/term-grid/actions/stream：snapshot 帧 = actions_for_links 当前结果；delta 帧 = channel 接收；broadcast 失败 tracing::warn!；复用 keep_alive 模式", "completed": true },
+      { "step": "在 web/src/App.tsx 用 useTypedEventSource<ActionDefinition[]>('/api/term-grid/actions/stream', ...) 订阅；snapshot 覆盖 term-grid-actions cache；delta 按 link_id merge", "completed": true },
+      { "step": "删除 termGridActionsQuery.refetchInterval（现有 3000ms）", "completed": true },
+      { "step": "单测：mutate 后 recv 收到事件（subscribe_emits_link_added_and_removed + broadcast_lagged_does_not_panic）", "completed": true },
+      { "step": "手动 QA：link create 后 < 1s 看到；外部编辑器改 .tg 文件，10s 内前端 cache 更新（待运行服务）", "completed": false },
+      { "step": "cargo test 与 cargo build 通过", "completed": true }
+    ],
+    "passes": false
+  },
+  {
+    "number": 7,
+    "category": "Phase 4 — Runs SSE",
+    "task": "新增 /api/runs/stream SSE 端点，前端订阅，删 refetchInterval",
+    "steps": [
+      { "step": "新增 src/runs_event.rs 模块：RunsEvent 枚举（Added(RunRecord)） + RunsManager 结构（subscribe / broadcast / sender_clone）", "completed": true },
+      { "step": "在 AppStateInner 加 pub runs: RunsManager 字段；用 RunsManager::sender_clone() 把 sender 透传给 ActionRunManager", "completed": true },
+      { "step": "ActionRunManager 新增 with_runs_sender(...) 构造器；finish_persist_run 成功后发 RunsEvent::Added(record)，载荷完整（command_id / action_name / group / rendered_command / cwd / stdout / stderr / status / state / parsed / 时间戳）", "completed": true },
+      { "step": "新增 /api/runs/stream SSE handler：snapshot = Database::list_runs(None, 200)；delta = channel 接收；broadcast 失败 tracing::warn!；复用 keep_alive 模式", "completed": true },
+      { "step": "在 web/src/App.tsx 用 useTypedEventSource<ActionHistoryRecord[]>('/api/runs/stream', ...) 订阅 historyAction 打开时的 runs；snapshot / delta 覆盖 actionHistoryQuery cache", "completed": true },
+      { "step": "删除 actionHistoryQuery.refetchInterval（仅当 historyAction !== null 时那一条）", "completed": true },
+      { "step": "单测：finish_run_publishes_to_runs_sender_when_attached 验证 Added 事件载荷完整", "completed": true },
+      { "step": "手动 QA：打开 history dialog 后新 run 记录 < 1s 出现（待运行服务）", "completed": false },
+      { "step": "cargo test 与 cargo build 通过；TS 类型检查通过（pre-existing 3 个错误与本任务无关）", "completed": true }
+    ],
+    "passes": false
+  },
+  {
+    "number": 8,
+    "category": "Phase 5 — 收尾",
+    "task": "写 ADR、加 SSE 连接状态指示器、把 Pm2 / TermGrid poll interval 设置化",
+    "steps": [
+      { "step": "写 docs/adr/0001-frontend-realtime-via-sse.md：决策（前端 4 个轮询改为 SSE 推送）；考虑过的选项（SSE vs WebSocket、按模块分 vs 总流、Manager 抽象 vs 全局 sender、定时 poll vs fsnotify）；状态 accepted；列出 5 个 Phase 路线图", "completed": true },
+      { "step": "在 src/config.rs 的 AppSettings 结构体新增 pub pm2_poll_interval_secs: u64（默认 30）与 pub term_grid_poll_interval_secs: u64（默认 10）", "completed": true },
+      { "step": "更新 Pm2Manager::new() 与 TermGridManager::new() 接受 interval_secs 参数，从 settings 读取（不再写死 30 / 10）", "completed": true },
+      { "step": "在 web/src/features/settings/SettingsDialog.tsx 中新增两个 input 控件（数字类型）允许修改 pm2 / term_grid poll interval，调用现有 settings 更新 API 持久化（含 i18n key + 输入校验）", "completed": true },
+      { "step": "在 web/src/App.tsx 收集 4 个 useTypedEventSource 的 connectionState；用 useMemo 聚合 anyDisconnected；导航栏右侧渲染一个红点 / 绿点指示器", "completed": true },
+      { "step": "点击指示器弹出 popover，列出 4 个 SSE 各自的连接状态（'connecting' / 'open' / 'closed'）与对应端点 URL（新组件 SseStatusIndicator）", "completed": true },
+      { "step": "手动 QA：4 个 SSE 全 open 时绿点；强制 kill 一个 SSE 连接（断网）后看到红点 + popover 列出 closed 状态；恢复网络后指示器自动回绿（待运行服务）", "completed": false },
+      { "step": "全局 cargo test 与 cargo build 通过；web build 通过（顺便修了 dialog.tsx React import + ProbeModulePage onOpenIntegrate prop 的 pre-existing TS 错误）", "completed": true }
+    ],
+    "passes": false
+  }
+]

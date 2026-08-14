@@ -111,6 +111,48 @@ The console can link TermGrid projects. After linking, each project appears as a
 
 Project reference: [TermGrid](https://github.com/ai-one-tech/term-grid)
 
+### MCP Interface
+
+The console includes a minimal MCP (Model Context Protocol) JSON-RPC 2.0 server so AI agents can discover and call action, pm2, and term-grid grid capabilities remotely through a standard protocol, without needing to know the shape of the REST API.
+
+- **Endpoint**: `POST /mcp`, **public endpoint, no authentication required**. MCP is a remote control protocol aimed at local AI agent integrations, and is intentionally open (same tier as `/api/probe/ingest`); any client that can reach the endpoint can call it directly, no `Authorization` / `x-api-key` / cookie / `?token=` needed.
+- **Protocol methods**: `initialize`, `ping`, `tools/list`, `tools/call`. Tool-level failures (missing required parameters, unknown ids, etc.) are returned as successful responses with `isError: true`, not as JSON-RPC protocol errors; only malformed requests or unknown methods return a standard JSON-RPC error object.
+- **Available tools (17)**:
+  - Action: `action_list`, `action_create`, `action_run`, `action_run_list`, `action_run_stop`, `action_run_restart`
+  - PM2: `pm2_list`, `pm2_create`, `pm2_start`, `pm2_stop`, `pm2_restart`
+  - TermGrid: `term_grid_list_links`, `term_grid_list_grids`, `term_grid_run_grid`
+  - Coding Tools (external module name; underlying HTTP paths keep the historical `probe` naming and tool ids retain the `probe_*` prefix for API consistency): `probe_event_query`, `probe_app_list`, `probe_session_list`
+- TermGrid grids have no dedicated stop/restart tools: a grid is resolved into a regular action under the hood and started through the same executor, so the run id returned by `term_grid_run_grid` can be passed directly to `action_run_stop` / `action_run_restart` to stop or restart it.
+
+### AI Debug Coding Tools
+
+The console includes a generic **Coding Tools** (external module name; the underlying HTTP interface keeps the historical `probe` naming, so all paths remain `/api/probe/*`) ingestion and query capability so AI agents can push debug logs to aione-cli in real time while debugging, then look them up quickly through MCP or the web console. The data model uses a unified `type` field to distinguish event kinds; today only `type=log` is produced (future stages will add `network`/`storage`/`env` browser Coding Tools events on the same endpoint, with no protocol changes required for clients).
+
+- **Ingestion endpoints**: `POST /api/probe/ingest` (single event) and `POST /api/probe/ingest/batch` (array), both **unauthenticated** so debugging scripts without a token can call them directly.
+- **Required fields**: `app_id` (a free-form app/project identifier), `session_id` (a debug session id the client generates itself, e.g. a uuid, to distinguish separate debugging sessions for the same app), and `message` (required when `type=log`).
+- **Optional fields**: `level` (e.g. `info`/`warn`/`error`/`debug`), `location` (e.g. `file.ts:42`), `payload` (arbitrary JSON context data).
+
+Example:
+
+```bash
+curl -X POST http://127.0.0.1:37891/api/probe/ingest \
+  -H "Content-Type: application/json" \
+  -d '{
+    "app_id": "my-project",
+    "session_id": "debug-8f3c",
+    "level": "info",
+    "message": "checkout handler received empty cart",
+    "location": "src/checkout.ts:88",
+    "payload": { "cartId": "c_123" }
+  }'
+```
+
+- **Querying**:
+  - MCP (public, no authentication): `probe_event_query` (filter by `app_id`/`session_id`/`type`/`level`/`since`/`until`/keyword `q`), `probe_app_list`, `probe_session_list`. Tool descriptions use the "Coding Tools" wording, not "probe".
+  - REST (authenticated, same as the rest of `/api/*`): `GET /api/probe/events`, `GET /api/probe/events/:id`, `GET /api/probe/apps`, `GET /api/probe/sessions`, `GET /api/probe/events/stream` (SSE realtime push).
+  - The "Coding Tools" tab in the web console offers a filterable (app/session/level) list view with event detail.
+- **Retention**: Coding Tools events are cleaned up automatically after a configurable number of days (default 14), adjustable from the web console's Settings dialog (`settings.probe_retention_days` in the config file).
+
 ## Quick Start
 
 ### Start the Local Service
@@ -335,6 +377,14 @@ Common APIs include:
 - `DELETE /api/term-grid/links/{id}`
 - `GET /api/term-grid/actions`
 - `POST /api/term-grid/actions/{id}/run`
+- `POST /api/probe/ingest` — unauthenticated, Coding Tools event ingestion, see [AI Debug Coding Tools](#ai-debug-coding-tools)
+- `POST /api/probe/ingest/batch` — unauthenticated, batch probe event ingestion
+- `GET /api/probe/events`
+- `GET /api/probe/events/{id}`
+- `GET /api/probe/apps`
+- `GET /api/probe/sessions`
+- `GET /api/probe/events/stream` — SSE realtime push
+- `POST /mcp` — MCP JSON-RPC 2.0 endpoint, see [MCP Interface](#mcp-interface)
 
 ## FAQ
 

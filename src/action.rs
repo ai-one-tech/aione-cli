@@ -28,6 +28,12 @@ pub struct ActionRunManager {
     active_by_action: Arc<RwLock<HashMap<String, String>>>,
     terminal_log_lines: Arc<AtomicUsize>,
     db: Database,
+    /// Global event bus: every state change sent to a per-run `sender` is also
+    /// mirrored here so SSE handlers can subscribe to *all* runs at once.
+    all_sender: broadcast::Sender<ActionRunEvent>,
+    /// Optional sender for the runs-history SSE stream. Tests that don't need
+    /// this bus pass `None` (or use the existing 2-arg constructor).
+    runs_sender: Option<broadcast::Sender<crate::runs_event::RunsEvent>>,
 }
 
 struct ManagedActionRun {
@@ -37,7 +43,14 @@ struct ManagedActionRun {
     stdout: Mutex<String>,
     stderr: Mutex<String>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    /// Per-run subscriber channel (used by `/api/action-runs/:id/events`).
     sender: broadcast::Sender<ActionRunEvent>,
+    /// Back-reference to `ActionRunManager::all_sender` so `push_event` can
+    /// mirror the event on the global bus without going through the manager.
+    all_sender: broadcast::Sender<ActionRunEvent>,
+    /// Optional sender for the runs-history broadcast bus; carried by every
+    /// run so `finish_persist_run` can publish a record on the same bus.
+    runs_sender: Option<broadcast::Sender<crate::runs_event::RunsEvent>>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -109,12 +122,38 @@ impl Default for ActionRunRequest {
 
 impl ActionRunManager {
     pub fn new(db: Database, terminal_log_lines: usize) -> Self {
+        let (all_sender, _) = broadcast::channel(1024);
         Self {
             runs: Arc::new(RwLock::new(HashMap::new())),
             active_by_action: Arc::new(RwLock::new(HashMap::new())),
             terminal_log_lines: Arc::new(AtomicUsize::new(terminal_log_lines)),
             db,
+            all_sender,
+            runs_sender: None,
         }
+    }
+
+    /// Construct an `ActionRunManager` that also publishes lifecycle events
+    /// onto the runs-history broadcast bus. Used by the production app state
+    /// to wire `/api/runs/stream`; tests keep using `new` to avoid the dep.
+    pub fn with_runs_sender(
+        db: Database,
+        terminal_log_lines: usize,
+        runs_sender: broadcast::Sender<crate::runs_event::RunsEvent>,
+    ) -> Self {
+        let mut manager = Self::new(db, terminal_log_lines);
+        manager.runs_sender = Some(runs_sender);
+        manager
+    }
+
+    /// Subscribe to status/log events from **every** action run managed by this
+    /// `ActionRunManager`. The first call to `subscribe_all` after a fresh
+    /// `broadcast::channel` always yields lag-free events from the moment the
+    /// receiver exists; the SSE handler is expected to grab the receiver
+    /// *before* pushing its `snapshot` frame.
+    #[allow(dead_code)] // Wired into the global SSE handler in Phase 1b (task #2).
+    pub fn subscribe_all(&self) -> broadcast::Receiver<ActionRunEvent> {
+        self.all_sender.subscribe()
     }
 
     pub async fn set_terminal_log_lines(&self, terminal_log_lines: usize) {
@@ -194,6 +233,8 @@ impl ActionRunManager {
             stderr: Mutex::new(String::new()),
             stop_tx: Mutex::new(Some(stop_tx)),
             sender,
+            all_sender: self.all_sender.clone(),
+            runs_sender: self.runs_sender.clone(),
         });
 
         let started_response = {
@@ -372,6 +413,18 @@ where
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => {
+                    if line.is_empty() {
+                        // Skip empty lines: tokio's `BufReader::lines()`
+                        // returns `Ok(Some(""))` whenever it sees a stray
+                        // `\n`, `\r`, or `\r\n` boundary with nothing in
+                        // between. Forwarding such an event to the SSE bus
+                        // would render as a phantom `[stdout]` line with no
+                        // payload on the frontend. Skipping here also keeps
+                        // the in-memory stdout/stderr buffers and the SQLite
+                        // `runs.stdout` / `runs.stderr` columns free of empty
+                        // rows.
+                        continue;
+                    }
                     if stream == "stdout" {
                         let mut stdout = run.stdout.lock().await;
                         stdout.push_str(&line);
@@ -410,22 +463,24 @@ fn spawn_waiter(
     active_by_action: Arc<RwLock<HashMap<String, String>>>,
 ) {
     tokio::spawn(async move {
-        let stopped = tokio::select! {
+        let (exit_code, stopped) = tokio::select! {
             status = child.wait() => {
                 let code = status.ok().and_then(|status| status.code()).unwrap_or(-1);
-                finish_run(&run, code, false).await;
-                false
+                (code, false)
             }
             _ = stop_rx => {
                 terminate_action_process(&mut child).await;
                 let code = child.wait().await.ok().and_then(|status| status.code()).unwrap_or(-1);
-                finish_run(&run, code, true).await;
-                true
+                (code, true)
             }
         };
 
+        // The child may exit before Tokio has drained all bytes already written to
+        // stdout/stderr. Marking the run as finished before joining the readers can
+        // make clients stop following the run and miss its final lines.
         let _ = stdout_task.await;
         let _ = stderr_task.await;
+        finish_run(&run, exit_code, stopped).await;
         finish_persist_run(&run, db).await;
 
         let meta = run.meta.read().await.clone();
@@ -540,15 +595,38 @@ async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
     };
     let response = RunResponse {
         id: meta.id.clone(),
-        command_id: meta.action_id,
-        rendered_command: meta.rendered_command,
-        cwd: meta.cwd,
-        stdout,
-        stderr,
+        command_id: meta.action_id.clone(),
+        rendered_command: meta.rendered_command.clone(),
+        cwd: meta.cwd.clone(),
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
         status,
-        parsed,
+        parsed: parsed.clone(),
     };
     let _ = db.finish_run(&response, state, meta.finished_at.unwrap_or_else(Utc::now));
+    // Phase 4: emit a runs-history event so `/api/runs/stream` subscribers see
+    // the new row. Lagged/NoReceivers is intentionally swallowed per the
+    // three-defence principle — next reconnect's snapshot will reconcile.
+    if let Some(sender) = &run.runs_sender {
+        let mut record = crate::db::RunRecord {
+            id: meta.id.clone(),
+            command_id: meta.action_id.clone(),
+            action_name: Some(meta.action_name.clone()),
+            group: Some(meta.group.clone()),
+            rendered_command: meta.rendered_command.clone(),
+            cwd: meta.cwd.as_ref().map(|p| p.display().to_string()),
+            stdout,
+            stderr,
+            status,
+            state: state.to_string(),
+            created_at: meta.started_at,
+            started_at: meta.started_at,
+            finished_at: meta.finished_at,
+            updated_at: Utc::now(),
+        };
+        record.trim_logs(run.terminal_log_lines.load(Ordering::Relaxed));
+        let _ = sender.send(crate::runs_event::RunsEvent::Added(record));
+    }
 }
 
 async fn persist_output(run: &Arc<ManagedActionRun>, db: &Database) {
@@ -577,14 +655,21 @@ async fn push_event(
         created_at: Utc::now(),
     };
     drop(meta);
-    let terminal_log_lines = run.terminal_log_lines.load(Ordering::Relaxed);
-    let mut logs = run.logs.lock().await;
-    logs.push_back(event.clone());
-    while logs.len() > terminal_log_lines {
-        logs.pop_front();
+    // Status events terminate live subscriptions, but they are control messages
+    // rather than command output and should not appear as a `[status]` log line.
+    if event.status.is_none() {
+        let terminal_log_lines = run.terminal_log_lines.load(Ordering::Relaxed);
+        let mut logs = run.logs.lock().await;
+        logs.push_back(event.clone());
+        while logs.len() > terminal_log_lines {
+            logs.pop_front();
+        }
     }
-    drop(logs);
-    let _ = run.sender.send(event);
+    let _ = run.sender.send(event.clone());
+    // Mirror the event on the global bus so subscribers listening to *all* runs
+    // see it too. Both channels are independent `broadcast::Sender`s backed by
+    // cheap `Arc`s, so the double `send` is O(1).
+    let _ = run.all_sender.send(event);
 }
 
 async fn snapshot(run: &Arc<ManagedActionRun>) -> ActionRunSnapshot {
@@ -710,5 +795,85 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         manager.get(run_id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn subscribe_all_receives_status_events_for_every_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ActionRunManager::new(
+            Database::open(&dir.path().join("db.sqlite")).unwrap(),
+            5000,
+        );
+
+        // Subscribe *before* running anything; per spec-delta, the SSE handler
+        // must grab the receiver prior to emitting its snapshot frame to avoid
+        // missing events that fire during the snapshot window.
+        let mut all_rx = manager.subscribe_all();
+
+        let started = manager
+            .run(action("echo hello"), ActionRunRequest::default())
+            .await
+            .unwrap();
+
+        // We expect at least one status event for our run id (running -> exited).
+        let mut saw_finished = false;
+        for _ in 0..100 {
+            match all_rx.try_recv() {
+                Ok(event) => {
+                    assert_eq!(event.run_id, started.meta.id);
+                    if event.kind == "status" {
+                        assert_eq!(event.status, Some(ActionRunStatus::Exited));
+                        saw_finished = true;
+                        break;
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        assert!(
+            saw_finished,
+            "subscribe_all never observed the exited status event"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_run_publishes_to_runs_sender_when_attached() {
+        use crate::runs_event::{RunsEvent, RunsManager};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("db.sqlite")).unwrap();
+        let runs = RunsManager::new();
+        let mut rx = runs.subscribe();
+        let manager = ActionRunManager::with_runs_sender(db.clone(), 5000, runs.sender_clone());
+
+        let started = manager
+            .run(action("echo runs-event"), ActionRunRequest::default())
+            .await
+            .unwrap();
+
+        // Wait for the finish_persist_run broadcast to land.
+        let mut saw_added = false;
+        for _ in 0..200 {
+            match rx.try_recv() {
+                Ok(RunsEvent::Added(record)) => {
+                    assert_eq!(record.id, started.meta.id);
+                    assert_eq!(record.command_id, started.meta.action_id);
+                    assert_eq!(record.action_name.as_deref(), Some("Test Action"));
+                    assert_eq!(record.state, "exited");
+                    saw_added = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+        assert!(saw_added, "runs_sender never received Added event");
     }
 }

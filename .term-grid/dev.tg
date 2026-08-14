@@ -17,7 +17,7 @@ cells:
     envFiles: []
     id: cell-2
     order: 2
-    title: run dev:watch
+    title: run dev:web
   - cwd: .
     delay: 0
     id: cell-1-0
@@ -33,8 +33,8 @@ language: zh
 layout:
   cols: 2
   rowHeights:
-    - 27.92207792207792
-    - 72.07792207792208
+    - 52.69294444059935
+    - 47.30705555940066
   rows: 2
 maxOutputLines: 5000
 mergedCells: []

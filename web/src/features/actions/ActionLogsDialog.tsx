@@ -73,7 +73,7 @@ export function ActionLogsDialog({
             <Eraser className="h-4 w-4" />
           </Button>
         </div>
-        <div ref={logRef} className="max-h-[65vh] overflow-auto rounded-md border border-border bg-slate-950 p-4 font-mono text-xs">
+        <div ref={logRef} className="h-[65vh] overflow-auto rounded-md border border-border bg-slate-950 p-4 font-mono text-xs">
           {logs.length ? (
             logs.map((event, index) => (
               <div

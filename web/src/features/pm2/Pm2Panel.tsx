@@ -1,4 +1,4 @@
-import type { MutableRefObject } from 'react'
+import type { MutableRefObject, ReactNode } from 'react'
 import AlertTriangle from 'lucide-react/dist/esm/icons/alert-triangle'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
 import FilterX from 'lucide-react/dist/esm/icons/filter-x'
@@ -38,6 +38,7 @@ export function Pm2Panel({
   onScrollLogToBottom,
   onClearProcessLogs,
   onExpandLogs,
+  searchInput,
 }: {
   visibleProcesses: Pm2Process[]
   pm2Statuses: string[]
@@ -65,6 +66,7 @@ export function Pm2Panel({
   onScrollLogToBottom: (processId: number) => void
   onClearProcessLogs: (processId: number) => void
   onExpandLogs: (process: Pm2Process) => void
+  searchInput?: ReactNode
 }) {
   const { t } = useI18n()
   const clearNamespacesActive = selectedNamespaces.length > 0
@@ -93,6 +95,8 @@ export function Pm2Panel({
           </Button>
         </div>
       </div>
+
+      {searchInput}
 
       <section className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-2">

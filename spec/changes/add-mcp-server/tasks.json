@@ -1,0 +1,107 @@
+[
+  {
+    "number": 1,
+    "category": "阶段 1：协议基础",
+    "task": "新增 src/mcp.rs 骨架并定义 JSON-RPC 2.0 消息类型",
+    "steps": [
+      { "step": "定义 JsonRpcRequest / JsonRpcResponse / JsonRpcError 结构体（serde 序列化，id 支持 number/string/null）", "completed": false },
+      { "step": "定义 McpTool 描述结构体（name、description、input_schema）用于 tools/list 响应", "completed": false },
+      { "step": "在 main.rs 中新增 `mod mcp;` 模块声明", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 2,
+    "category": "阶段 1：协议基础",
+    "task": "实现 MCP 生命周期方法与路由挂载",
+    "steps": [
+      { "step": "实现 handle_initialize（返回 serverInfo/protocolVersion/capabilities）", "completed": false },
+      { "step": "实现 handle_ping", "completed": false },
+      { "step": "实现顶层 dispatch 函数：按 method 分发 initialize/ping/tools/list/tools/call，未知 method 返回 JSON-RPC -32601", "completed": false },
+      { "step": "在 api.rs 的**公开**路由组（与 `/api/auth/status`、`/api/probe/ingest` 同层）新增 `POST /mcp`，**不**走 `require_auth` 中间件；处理函数反序列化 JsonRpcRequest 并调用 mcp::dispatch(state, req)", "completed": false },
+      { "step": "同时把 `GET /api/mcp/info` 也从受保护组移到公开组，响应中 `token` 字段固定为 `null`（不再依赖 token 鉴权）", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 3,
+    "category": "阶段 2：Action 工具",
+    "task": "实现 action_list / action_create / action_run 三个 MCP tool",
+    "steps": [
+      { "step": "action_list：复用 config.commands（可选 group 过滤），映射为 tool 结果", "completed": false },
+      { "step": "action_create：复用 api.rs 的 action_from_request 校验+生成逻辑创建 CommandDefinition 并写回 config", "completed": false },
+      { "step": "action_run：按 action id 查找 CommandDefinition，调用 action_runs.run(action, ActionRunRequest::default 或带 params/cwd/env)", "completed": false },
+      { "step": "为三个 tool 编写 tools/list 的 JSON input_schema（action_create 要求 name/command 必填，group/cwd/env 可选）", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 4,
+    "category": "阶段 2：Action 工具",
+    "task": "实现 action_run_list / action_run_stop / action_run_restart 三个 MCP tool",
+    "steps": [
+      { "step": "action_run_list：复用 action_runs.list()，支持按 action_id 可选过滤", "completed": false },
+      { "step": "action_run_stop：按 run_id 调用 action_runs.stop(run_id)", "completed": false },
+      { "step": "action_run_restart：完全复刻 api.rs 中 restart_action_run 的组合逻辑（get → stop → 轮询非 Running → 从 config.commands 或 term_grid::find_action 重新解析 → run），确保对普通 action 与 term-grid grid 均适用", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 5,
+    "category": "阶段 3：PM2 工具",
+    "task": "实现 pm2_list / pm2_create / pm2_start / pm2_stop / pm2_restart 五个 MCP tool",
+    "steps": [
+      { "step": "pm2_list：调用 crate::pm2::list_processes()", "completed": false },
+      { "step": "pm2_create：反序列化为 Pm2StartRequest，调用 crate::pm2::start_process()", "completed": false },
+      { "step": "pm2_start/pm2_stop/pm2_restart：按 pm2 进程 id 调用 crate::pm2::process_action(id, Pm2ProcessAction::Start/Stop/Restart)", "completed": false },
+      { "step": "为五个 tool 编写 input_schema 并统一错误映射（Pm2CommandResponse.ok=false 时返回 tool 错误内容而非 JSON-RPC 协议错误）", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 6,
+    "category": "阶段 4：Term-Grid 工具",
+    "task": "实现 term_grid_list_links / term_grid_list_grids / term_grid_run_grid 三个 MCP tool",
+    "steps": [
+      { "step": "term_grid_list_links：复用 term_grid::summarize_link 映射 config.term_grid_links", "completed": false },
+      { "step": "term_grid_list_grids：复用 term_grid::actions_for_links/actions_for_link（可选按 link_id 过滤），返回 grid 的 id/name/group/cwd 等信息供 agent 发现", "completed": false },
+      { "step": "term_grid_run_grid：按 grid id（term-grid:{link}:{file}:{cell} 格式）调用 term_grid::find_action 解析后交给 action_runs.run()，未找到时返回明确错误", "completed": false },
+      { "step": "编写 input_schema 并在描述中说明 grid 的停止/重启应使用 action_run_stop/action_run_restart 加上 term_grid_run_grid 返回的 run_id", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 7,
+    "category": "阶段 4：Term-Grid 工具",
+    "task": "在 tools/list 中汇总注册全部 17 个工具（含 3 个 Coding Tools probe_* 工具）",
+    "steps": [
+      { "step": "编写 list_tools() 汇总函数，返回全部 action/pm2/term-grid 工具的 McpTool 描述", "completed": false },
+      { "step": "编写 tools/call 的统一 dispatch（按 tool name 匹配对应处理函数，未知 tool name 返回工具错误而非崩溃）", "completed": false },
+      { "step": "追加 3 个 Coding Tools 工具的注册：`probe_event_query`（查询 Coding Tools 上报的事件）、`probe_app_list`（列出所有出现过的 Coding Tools 应用标识）、`probe_session_list`（列出 Coding Tools 调试会话）；工具 description 文本使用 'Coding Tools' 措辞，不使用'探针'", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 8,
+    "category": "阶段 5：测试与验证",
+    "task": "为 mcp.rs 编写单元测试",
+    "steps": [
+      { "step": "测试 initialize/ping/tools/list 的响应结构", "completed": false },
+      { "step": "测试 action_create + action_run + action_run_stop 的端到端流程（基于临时目录 AppState）", "completed": false },
+      { "step": "测试 term_grid_run_grid 复用 action_run_restart 的组合逻辑（针对 term-grid 前缀 id 也能正确重启）", "completed": false },
+      { "step": "测试未知 method / 未知 tool name 的错误响应格式", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 9,
+    "category": "阶段 5：测试与验证",
+    "task": "运行完整测试套件并更新文档",
+    "steps": [
+      { "step": "运行 cargo test 确认全部通过", "completed": false },
+      { "step": "在 README.md / README.en.md 中补充 MCP 接口说明（端点、鉴权方式、工具列表）", "completed": false },
+      { "step": "在 README / SKILL 文档中将面向用户的'探针'措辞统一为'Coding Tools'；明确说明对外模块名是 Coding Tools、底层 HTTP 路径与 tool id 沿用历史 probe 命名", "completed": false }
+    ],
+    "passes": false
+  }
+]

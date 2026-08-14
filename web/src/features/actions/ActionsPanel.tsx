@@ -41,6 +41,11 @@ export function ActionsPanel({
   title,
   description,
   headerAction,
+  headerSlot,
+  searchInput,
+  searchPosition,
+  beforeGroups,
+  hidePanelHeader = false,
 }: {
   actions: ActionDefinition[]
   visibleActions: ActionDefinition[]
@@ -73,6 +78,11 @@ export function ActionsPanel({
   title?: string
   description?: string
   headerAction?: ReactNode
+  headerSlot?: ReactNode
+  searchInput?: ReactNode
+  searchPosition?: 'before' | 'after' | 'before-tabs'
+  beforeGroups?: ReactNode
+  hidePanelHeader?: boolean
 }) {
   const { t } = useI18n()
   const clearGroupsActive = selectedGroups.length > 0
@@ -80,19 +90,29 @@ export function ActionsPanel({
 
   return (
     <section className="space-y-4 pb-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold">{title ?? t('app.actions')}</h2>
-          <p className="text-xs text-muted-foreground">{description ?? t('action.description')}</p>
+      {!hidePanelHeader && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold">{title ?? t('app.actions')}</h2>
+            <p className="text-xs text-muted-foreground">{description ?? t('action.description')}</p>
+          </div>
+          {headerAction}
+          {!readOnly && !headerAction && (
+            <Button onClick={onOpenCreate}>
+              <Plus className="h-4 w-4" />
+              {t('action.add')}
+            </Button>
+          )}
         </div>
-        {headerAction}
-        {!readOnly && !headerAction && (
-          <Button onClick={onOpenCreate}>
-            <Plus className="h-4 w-4" />
-            {t('action.add')}
-          </Button>
-        )}
-      </div>
+      )}
+
+      {searchPosition === 'before-tabs' && searchInput}
+
+      {headerSlot}
+
+      {searchPosition !== 'after' && searchPosition !== 'before-tabs' && searchInput}
+
+      {beforeGroups}
 
       <section className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-2">
@@ -150,6 +170,8 @@ export function ActionsPanel({
           </div>
         </div>
       </section>
+
+      {searchPosition === 'after' && searchInput}
 
       <section className="grid content-start gap-4 lg:grid-cols-2">
         {visibleActions.map((action) => (

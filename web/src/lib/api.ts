@@ -1,3 +1,5 @@
+import type { McpInfo } from '../types'
+
 const defaultApiBaseUrl = import.meta.env.DEV ? 'http://127.0.0.1:37891' : ''
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? defaultApiBaseUrl).replace(/\/$/, '')
 
@@ -53,4 +55,8 @@ export function logout() {
     method: 'POST',
     body: JSON.stringify({}),
   })
+}
+
+export function mcpInfo(signal?: AbortSignal) {
+  return api<McpInfo>('/api/mcp/info', { signal })
 }

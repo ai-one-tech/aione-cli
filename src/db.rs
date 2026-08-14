@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +15,42 @@ pub struct Database {
     conn: Arc<Mutex<Connection>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeEvent {
+    pub id: String,
+    pub app_id: String,
+    pub session_id: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub source: Option<String>,
+    pub level: Option<String>,
+    pub message: Option<String>,
+    pub location: Option<String>,
+    pub payload: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProbeEventFilter {
+    pub app_id: Option<String>,
+    pub session_id: Option<String>,
+    pub event_type: Option<String>,
+    pub level: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeSessionSummary {
+    pub app_id: String,
+    pub session_id: String,
+    pub event_count: i64,
+    pub first_at: DateTime<Utc>,
+    pub last_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RunRecord {
     pub id: String,
     pub command_id: String,
@@ -26,7 +62,6 @@ pub struct RunRecord {
     pub stderr: String,
     pub status: i32,
     pub state: String,
-    pub parsed: Value,
     pub created_at: DateTime<Utc>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -76,6 +111,22 @@ impl Database {
                 created_at text not null,
                 updated_at text not null
             );
+            create table if not exists probe_events (
+                id text primary key,
+                app_id text not null,
+                session_id text not null,
+                type text not null,
+                source text,
+                level text,
+                message text,
+                location text,
+                payload text not null default '{}',
+                created_at text not null
+            );
+            create index if not exists idx_probe_events_app on probe_events(app_id);
+            create index if not exists idx_probe_events_session on probe_events(session_id);
+            create index if not exists idx_probe_events_created on probe_events(created_at);
+            create index if not exists idx_probe_events_type on probe_events(type);
             "#,
         )?;
         self.ensure_runs_column(&conn, "state", "text not null default 'exited'")?;
@@ -221,20 +272,25 @@ impl Database {
         &self,
         command_id: Option<&str>,
         limit: i64,
+        log_lines: usize,
     ) -> anyhow::Result<Vec<RunRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut records = Vec::new();
         if let Some(command_id) = command_id {
-            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, parsed, created_at, started_at, finished_at, updated_at from runs where command_id = ?1 order by started_at desc limit ?2")?;
+            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at from runs where command_id = ?1 order by started_at desc limit ?2")?;
             let rows = stmt.query_map(params![command_id, limit], map_run)?;
             for row in rows {
-                records.push(row?);
+                let mut record = row?;
+                record.trim_logs(log_lines);
+                records.push(record);
             }
         } else {
-            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, parsed, created_at, started_at, finished_at, updated_at from runs order by started_at desc limit ?1")?;
+            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at from runs order by started_at desc limit ?1")?;
             let rows = stmt.query_map(params![limit], map_run)?;
             for row in rows {
-                records.push(row?);
+                let mut record = row?;
+                record.trim_logs(log_lines);
+                records.push(record);
             }
         }
         Ok(records)
@@ -262,14 +318,145 @@ impl Database {
         conn.execute("delete from sessions where id = ?1", params![id])?;
         Ok(())
     }
+
+    pub fn insert_probe_event(&self, event: &ProbeEvent) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "insert into probe_events (id, app_id, session_id, type, source, level, message, location, payload, created_at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                event.id,
+                event.app_id,
+                event.session_id,
+                event.event_type,
+                event.source,
+                event.level,
+                event.message,
+                event.location,
+                serde_json::to_string(&event.payload)?,
+                event.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_probe_events(
+        &self,
+        filter: &ProbeEventFilter,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<ProbeEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "select id, app_id, session_id, type, source, level, message, location, payload, created_at from probe_events where 1 = 1",
+        );
+        let mut bindings: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        if let Some(app_id) = &filter.app_id {
+            sql.push_str(" and app_id = ?");
+            bindings.push(Box::new(app_id.clone()));
+        }
+        if let Some(session_id) = &filter.session_id {
+            sql.push_str(" and session_id = ?");
+            bindings.push(Box::new(session_id.clone()));
+        }
+        if let Some(event_type) = &filter.event_type {
+            sql.push_str(" and type = ?");
+            bindings.push(Box::new(event_type.clone()));
+        }
+        if let Some(level) = &filter.level {
+            sql.push_str(" and level = ?");
+            bindings.push(Box::new(level.clone()));
+        }
+        if let Some(since) = &filter.since {
+            sql.push_str(" and created_at >= ?");
+            bindings.push(Box::new(since.to_rfc3339()));
+        }
+        if let Some(until) = &filter.until {
+            sql.push_str(" and created_at <= ?");
+            bindings.push(Box::new(until.to_rfc3339()));
+        }
+        if let Some(q) = &filter.q {
+            sql.push_str(" and message like ?");
+            bindings.push(Box::new(format!("%{q}%")));
+        }
+        sql.push_str(" order by created_at desc limit ? offset ?");
+        bindings.push(Box::new(limit));
+        bindings.push(Box::new(offset));
+
+        let params: Vec<&dyn rusqlite::ToSql> = bindings.iter().map(|b| b.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params.as_slice(), map_probe_event)?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    pub fn get_probe_event(&self, id: &str) -> anyhow::Result<Option<ProbeEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("select id, app_id, session_id, type, source, level, message, location, payload, created_at from probe_events where id = ?1")?;
+        let mut rows = stmt.query_map(params![id], map_probe_event)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_probe_apps(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("select distinct app_id from probe_events order by app_id")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut apps = Vec::new();
+        for row in rows {
+            apps.push(row?);
+        }
+        Ok(apps)
+    }
+
+    pub fn list_probe_sessions(
+        &self,
+        app_id: Option<&str>,
+    ) -> anyhow::Result<Vec<ProbeSessionSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let mut records = Vec::new();
+        if let Some(app_id) = app_id {
+            let mut stmt = conn.prepare(
+                "select app_id, session_id, count(*), min(created_at), max(created_at) from probe_events where app_id = ?1 group by app_id, session_id order by max(created_at) desc",
+            )?;
+            let rows = stmt.query_map(params![app_id], map_probe_session_summary)?;
+            for row in rows {
+                records.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "select app_id, session_id, count(*), min(created_at), max(created_at) from probe_events group by app_id, session_id order by max(created_at) desc",
+            )?;
+            let rows = stmt.query_map([], map_probe_session_summary)?;
+            for row in rows {
+                records.push(row?);
+            }
+        }
+        Ok(records)
+    }
+
+    pub fn delete_probe_events_older_than(&self, days: u32) -> anyhow::Result<usize> {
+        let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute(
+            "delete from probe_events where created_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
 }
 
 fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
-    let parsed_str: String = row.get(10)?;
-    let created_at_str: String = row.get(11)?;
-    let started_at_str: String = row.get(12)?;
-    let finished_at_str: Option<String> = row.get(13)?;
-    let updated_at_str: String = row.get(14)?;
+    let created_at_str: String = row.get(10)?;
+    let started_at_str: String = row.get(11)?;
+    let finished_at_str: Option<String> = row.get(12)?;
+    let updated_at_str: String = row.get(13)?;
     Ok(RunRecord {
         id: row.get(0)?,
         command_id: row.get(1)?,
@@ -281,7 +468,6 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         stderr: row.get(7)?,
         status: row.get(8)?,
         state: row.get(9)?,
-        parsed: serde_json::from_str(&parsed_str).unwrap_or(Value::Null),
         created_at: parse_datetime(&created_at_str),
         started_at: parse_datetime(&started_at_str),
         finished_at: finished_at_str.map(|value| parse_datetime(&value)),
@@ -289,6 +475,164 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     })
 }
 
+impl RunRecord {
+    pub fn trim_logs(&mut self, log_lines: usize) {
+        if log_lines == 0 {
+            self.stdout.clear();
+            self.stderr.clear();
+            return;
+        }
+        self.stdout = take_last_lines(&self.stdout, log_lines);
+        self.stderr = take_last_lines(&self.stderr, log_lines);
+    }
+}
+
+fn take_last_lines(output: &str, limit: usize) -> String {
+    let mut lines = VecDeque::with_capacity(limit.min(64));
+    for line in output.lines() {
+        if lines.len() == limit {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+    }
+    lines.into_iter().collect::<Vec<_>>().join("\n")
+}
+
 fn parse_datetime(value: &str) -> DateTime<Utc> {
     value.parse().unwrap_or_else(|_| Utc::now())
+}
+
+fn map_probe_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProbeEvent> {
+    let payload_str: String = row.get(8)?;
+    let created_at_str: String = row.get(9)?;
+    Ok(ProbeEvent {
+        id: row.get(0)?,
+        app_id: row.get(1)?,
+        session_id: row.get(2)?,
+        event_type: row.get(3)?,
+        source: row.get(4)?,
+        level: row.get(5)?,
+        message: row.get(6)?,
+        location: row.get(7)?,
+        payload: serde_json::from_str(&payload_str).unwrap_or(Value::Null),
+        created_at: parse_datetime(&created_at_str),
+    })
+}
+
+fn map_probe_session_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProbeSessionSummary> {
+    let count: i64 = row.get(2)?;
+    let first_at_str: String = row.get(3)?;
+    let last_at_str: String = row.get(4)?;
+    Ok(ProbeSessionSummary {
+        app_id: row.get(0)?,
+        session_id: row.get(1)?,
+        event_count: count,
+        first_at: parse_datetime(&first_at_str),
+        last_at: parse_datetime(&last_at_str),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_db() -> (tempfile::TempDir, Database) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
+        (dir, db)
+    }
+
+    fn sample_event(app_id: &str, session_id: &str, level: &str, message: &str) -> ProbeEvent {
+        ProbeEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            app_id: app_id.to_string(),
+            session_id: session_id.to_string(),
+            event_type: "log".to_string(),
+            source: Some("manual".to_string()),
+            level: Some(level.to_string()),
+            message: Some(message.to_string()),
+            location: None,
+            payload: serde_json::json!({}),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn inserts_and_lists_probe_events() {
+        let (_dir, db) = test_db();
+        db.insert_probe_event(&sample_event("demo", "s1", "info", "hello"))
+            .unwrap();
+        db.insert_probe_event(&sample_event("demo", "s2", "error", "boom"))
+            .unwrap();
+        db.insert_probe_event(&sample_event("other", "s3", "info", "hi"))
+            .unwrap();
+
+        let all = db
+            .list_probe_events(&ProbeEventFilter::default(), 10, 0)
+            .unwrap();
+        assert_eq!(all.len(), 3);
+
+        let filtered = db
+            .list_probe_events(
+                &ProbeEventFilter {
+                    app_id: Some("demo".to_string()),
+                    level: Some("error".to_string()),
+                    ..Default::default()
+                },
+                10,
+                0,
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].message.as_deref(), Some("boom"));
+
+        let keyword = db
+            .list_probe_events(
+                &ProbeEventFilter {
+                    q: Some("hel".to_string()),
+                    ..Default::default()
+                },
+                10,
+                0,
+            )
+            .unwrap();
+        assert_eq!(keyword.len(), 1);
+    }
+
+    #[test]
+    fn lists_probe_apps_and_sessions() {
+        let (_dir, db) = test_db();
+        db.insert_probe_event(&sample_event("demo", "s1", "info", "a"))
+            .unwrap();
+        db.insert_probe_event(&sample_event("demo", "s1", "info", "b"))
+            .unwrap();
+        db.insert_probe_event(&sample_event("other", "s2", "info", "c"))
+            .unwrap();
+
+        let apps = db.list_probe_apps().unwrap();
+        assert_eq!(apps, vec!["demo".to_string(), "other".to_string()]);
+
+        let sessions = db.list_probe_sessions(Some("demo")).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].event_count, 2);
+    }
+
+    #[test]
+    fn deletes_probe_events_older_than_retention() {
+        let (_dir, db) = test_db();
+        let mut old_event = sample_event("demo", "s1", "info", "old");
+        old_event.created_at = Utc::now() - chrono::Duration::days(30);
+        db.insert_probe_event(&old_event).unwrap();
+        db.insert_probe_event(&sample_event("demo", "s1", "info", "new"))
+            .unwrap();
+
+        let deleted = db.delete_probe_events_older_than(14).unwrap();
+        assert_eq!(deleted, 1);
+
+        let remaining = db
+            .list_probe_events(&ProbeEventFilter::default(), 10, 0)
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].message.as_deref(), Some("new"));
+    }
 }
