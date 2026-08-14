@@ -1,9 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import Search from 'lucide-react/dist/esm/icons/search'
-import Plus from 'lucide-react/dist/esm/icons/plus'
-import Unlink from 'lucide-react/dist/esm/icons/unlink'
-import X from 'lucide-react/dist/esm/icons/x'
 import Sun from 'lucide-react/dist/esm/icons/sun'
 import Moon from 'lucide-react/dist/esm/icons/moon'
 import LockKeyhole from 'lucide-react/dist/esm/icons/lock-keyhole'
@@ -17,20 +13,26 @@ import { ActionFormDialog } from './features/actions/ActionFormDialog'
 import { ActionHistoryDialog } from './features/actions/ActionHistoryDialog'
 import { ActionLogsDialog } from './features/actions/ActionLogsDialog'
 import { ActionViewDialog } from './features/actions/ActionViewDialog'
-import { ActionsPanel } from './features/actions/ActionsPanel'
+import { ActionsModulePage } from './features/actions/ActionsModulePage'
 import { DeleteActionDialog } from './features/actions/DeleteActionDialog'
 import { DeletePm2Dialog } from './features/pm2/DeletePm2Dialog'
 import { Pm2FormDialog } from './features/pm2/Pm2FormDialog'
 import { Pm2LogsDialog } from './features/pm2/Pm2LogsDialog'
-import { Pm2Panel } from './features/pm2/Pm2Panel'
+import { Pm2ModulePage } from './features/pm2/Pm2ModulePage'
+import { ProbeEventDetailDialog } from './features/probe/ProbeEventDetailDialog'
+import { ProbeIntegrationDialog } from './features/probe/ProbeIntegrationDialog'
+import { ProbeModulePage } from './features/probe/ProbeModulePage'
 import { SettingsDialog } from './features/settings/SettingsDialog'
 import { DeleteTermGridLinkDialog } from './features/term-grid/DeleteTermGridLinkDialog'
 import { TermGridLinkDialog } from './features/term-grid/TermGridLinkDialog'
+import { TermGridModulePage } from './features/term-grid/TermGridModulePage'
 import { actionMatchesSearch, actionPayload, formFromAction, groupName } from './lib/actions'
 import { translate, useI18n, type Language } from './i18n'
-import { api, apiUrl, authStatus, login, logout } from './lib/api'
+import { api, apiUrl, authStatus, login, logout, mcpInfo } from './lib/api'
 import { scrollElementToBottom } from './lib/logs'
+import { moduleForActivePanel, resolveTermGridPanel, termGridLinkId } from './lib/navigation'
 import { pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
+import { probeEventMatchesSearch } from './lib/probe'
 import type {
   ActionDefinition,
   ActionFormState,
@@ -42,6 +44,7 @@ import type {
   Pm2FormState,
   Pm2LogEvent,
   Pm2Process,
+  ProbeEvent,
   TermGridLink,
   TermGridLinkFormState,
   ToastMessage,
@@ -54,6 +57,7 @@ const emptyRuns: ActionRun[] = []
 const emptyPm2Processes: Pm2Process[] = []
 const emptyTermGridLinks: TermGridLink[] = []
 const emptyTermGridActions: ActionDefinition[] = []
+const emptyProbeEvents: ProbeEvent[] = []
 const activePanelStorageKey = 'aione-cli-active-panel'
 const panelScrollPositionsStorageKey = 'aione-cli-panel-scroll-positions'
 
@@ -61,7 +65,7 @@ function savedActivePanel(): ActivePanel {
   if (typeof window === 'undefined') return 'actions'
 
   const saved = localStorage.getItem(activePanelStorageKey)
-  if (saved === 'actions' || saved === 'pm2' || saved?.startsWith('term-grid:')) return saved as ActivePanel
+  if (saved === 'actions' || saved === 'pm2' || saved === 'probe' || saved?.startsWith('term-grid:')) return saved as ActivePanel
   return 'actions'
 }
 
@@ -144,6 +148,11 @@ export function App() {
     queryFn: ({ signal }) => api<AppSettings>('/api/settings', { signal }),
     enabled: isAuthenticated,
   })
+  const mcpInfoQuery = useQuery({
+    queryKey: ['mcp-info'],
+    queryFn: ({ signal }) => mcpInfo(signal),
+    enabled: isAuthenticated,
+  })
   const termGridLinksQuery = useQuery({
     queryKey: ['term-grid-links'],
     queryFn: ({ signal }) => api<TermGridLink[]>('/api/term-grid/links', { signal }),
@@ -154,6 +163,11 @@ export function App() {
     queryFn: ({ signal }) => api<ActionDefinition[]>('/api/term-grid/actions', { signal }),
     enabled: isAuthenticated,
     refetchInterval: isAuthenticated ? 3000 : false,
+  })
+  const probeEventsQuery = useQuery({
+    queryKey: ['probe-events'],
+    queryFn: ({ signal }) => api<ProbeEvent[]>('/api/probe/events?limit=200', { signal }),
+    enabled: isAuthenticated,
   })
   const actionHistoryQuery = useQuery({
     queryKey: ['runs', historyAction?.id],
@@ -167,8 +181,11 @@ export function App() {
   const pm2Processes = pm2Query.data ?? emptyPm2Processes
   const termGridLinks = termGridLinksQuery.data ?? emptyTermGridLinks
   const termGridActions = termGridActionsQuery.data ?? emptyTermGridActions
+  const probeEvents = probeEventsQuery.data ?? emptyProbeEvents
   const terminalLogLines = settingsQuery.data?.terminal_log_lines ?? 5000
-  const activeTermGridLinkId = activePanel.startsWith('term-grid:') ? activePanel.slice('term-grid:'.length) : null
+  const probeRetentionDays = settingsQuery.data?.probe_retention_days ?? 14
+  const currentModule = moduleForActivePanel(activePanel)
+  const activeTermGridLinkId = termGridLinkId(activePanel)
   const activeTermGridLink = termGridLinks.find((link) => link.id === activeTermGridLinkId) ?? null
   const activeTermGridActions = activeTermGridLinkId
     ? termGridActions.filter((action) => action.id.startsWith(`term-grid:${activeTermGridLinkId}:`))
@@ -198,9 +215,14 @@ export function App() {
   const [pm2LogsByProcess, setPm2LogsByProcess] = useState<Record<number, Pm2LogEvent[]>>({})
   const [pm2Form, setPm2Form] = useState<Pm2FormState>(emptyPm2Form)
   const [termGridLinkForm, setTermGridLinkForm] = useState<TermGridLinkFormState>(emptyTermGridLinkForm)
+  const [selectedProbeApps, setSelectedProbeApps] = useState<string[]>([])
+  const [selectedProbeLevels, setSelectedProbeLevels] = useState<string[]>([])
+  const [selectedProbeEventId, setSelectedProbeEventId] = useState<string | null>(null)
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [toolsIntegrationOpen, setToolsIntegrationOpen] = useState(false)
   const [terminalLogLinesInput, setTerminalLogLinesInput] = useState('5000')
+  const [probeRetentionDaysInput, setProbeRetentionDaysInput] = useState('14')
   const [languageInput, setLanguageInput] = useState<Language>(language)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [form, setForm] = useState<ActionFormState>(emptyForm)
@@ -219,6 +241,17 @@ export function App() {
     savePanelScrollPosition(activePanel)
     pendingScrollRestore.current = panel
     setActivePanel(panel)
+  }
+
+  const lastTermGridId = useRef<string | null>(termGridLinkId(activePanel))
+
+  useEffect(() => {
+    const id = termGridLinkId(activePanel)
+    if (id) lastTermGridId.current = id
+  }, [activePanel])
+
+  function selectTermGridModule() {
+    selectPanel(resolveTermGridPanel(lastTermGridId.current, termGridLinks))
   }
 
   useEffect(() => {
@@ -251,7 +284,9 @@ export function App() {
       ? actionsQuery.isLoading || runsQuery.isLoading
       : activePanel === 'pm2'
         ? pm2Query.isLoading
-        : termGridLinksQuery.isLoading || termGridActionsQuery.isLoading
+        : activePanel === 'probe'
+          ? probeEventsQuery.isLoading
+          : termGridLinksQuery.isLoading || termGridActionsQuery.isLoading
     if (panelContentIsLoading) return
 
     const frame = requestAnimationFrame(() => {
@@ -266,13 +301,17 @@ export function App() {
     actionsQuery.isLoading,
     runsQuery.isLoading,
     pm2Query.isLoading,
+    probeEventsQuery.isLoading,
     termGridLinksQuery.isLoading,
     termGridActionsQuery.isLoading,
   ])
 
   useEffect(() => {
     if (!termGridLinksQuery.isSuccess || !activePanel.startsWith('term-grid:')) return
-    if (!termGridLinks.some((link) => `term-grid:${link.id}` === activePanel)) selectPanel('actions')
+    const currentId = termGridLinkId(activePanel)
+    if (currentId && termGridLinks.some((link) => link.id === currentId)) return
+    const next = resolveTermGridPanel(lastTermGridId.current, termGridLinks)
+    if (next !== activePanel) selectPanel(next)
   }, [activePanel, termGridLinks, termGridLinksQuery.isSuccess])
 
   function showToast(tone: ToastTone, message: string) {
@@ -420,9 +459,8 @@ export function App() {
 
   const deleteTermGridLinkMutation = useMutation({
     mutationFn: (id: string) => api(`/api/term-grid/links/${id}`, { method: 'DELETE' }),
-    onSuccess: (_, id) => {
+    onSuccess: () => {
       setDeletingTermGridLink(null)
-      if (activePanel === `term-grid:${id}`) selectPanel('actions')
       setSelectedGroups([])
       setSelectedStatuses([])
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
@@ -502,10 +540,17 @@ export function App() {
   })
 
   const updateSettingsMutation = useMutation({
-    mutationFn: ({ terminalLogLines }: { terminalLogLines: number; language: Language }) =>
+    mutationFn: ({
+      terminalLogLines,
+      probeRetentionDays,
+    }: {
+      terminalLogLines: number
+      probeRetentionDays: number
+      language: Language
+    }) =>
       api<AppSettings>('/api/settings', {
         method: 'PUT',
-        body: JSON.stringify({ terminal_log_lines: terminalLogLines }),
+        body: JSON.stringify({ terminal_log_lines: terminalLogLines, probe_retention_days: probeRetentionDays }),
       }),
     onSuccess: (settings, values) => {
       queryClient.setQueryData(['settings'], settings)
@@ -526,6 +571,7 @@ export function App() {
   const expandedRun = runs.find((run) => run.id === expandedRunId)
   const runningActionsCount = actions.filter((action) => latestRun(action.id)?.status === 'running').length
   const runningPm2Count = pm2Processes.filter((process) => process.status === 'online').length
+  const runningTermGridCount = termGridActions.filter((action) => latestRun(action.id)?.status === 'running').length
   const pm2Statuses = useMemo(
     () => Array.from(new Set(pm2Processes.map((process) => process.status))).sort(),
     [pm2Processes],
@@ -540,6 +586,23 @@ export function App() {
       return next.length === current.length ? current : next
     })
   }, [pm2Namespaces])
+  const probeApps = useMemo(() => Array.from(new Set(probeEvents.map((event) => event.app_id))).sort(), [probeEvents])
+  const probeLevels = useMemo(
+    () => Array.from(new Set(probeEvents.map((event) => event.level || 'unknown'))).sort(),
+    [probeEvents],
+  )
+  useEffect(() => {
+    setSelectedProbeApps((current) => {
+      const next = current.filter((app) => probeApps.includes(app))
+      return next.length === current.length ? current : next
+    })
+  }, [probeApps])
+  useEffect(() => {
+    setSelectedProbeLevels((current) => {
+      const next = current.filter((level) => probeLevels.includes(level))
+      return next.length === current.length ? current : next
+    })
+  }, [probeLevels])
   const normalizedSearchQuery = searchQuery.trim().toLowerCase()
 
   const visibleActions = actions.filter((action) => {
@@ -563,6 +626,13 @@ export function App() {
     const statusMatches = !selectedStatuses.length || selectedStatuses.includes(status)
     return groupMatches && statusMatches && actionMatchesSearch(action, normalizedSearchQuery)
   })
+  const visibleProbeEvents = probeEvents.filter((event) => {
+    const appMatches = !selectedProbeApps.length || selectedProbeApps.includes(event.app_id)
+    const level = event.level || 'unknown'
+    const levelMatches = !selectedProbeLevels.length || selectedProbeLevels.includes(level)
+    return appMatches && levelMatches && probeEventMatchesSearch(event, normalizedSearchQuery)
+  })
+  const selectedProbeEvent = probeEvents.find((event) => event.id === selectedProbeEventId) ?? null
   const visiblePm2ProcessIds = visiblePm2Processes.map((process) => process.id).join(',')
   const actionLogScrollKey = visibleActions
     .map((action) => {
@@ -607,6 +677,21 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePanel, isAuthenticated, terminalLogLines, visiblePm2ProcessIds])
 
+  useEffect(() => {
+    if (!isAuthenticated || activePanel !== 'probe') return
+    const source = new EventSource(apiUrl('/api/probe/events/stream'), { withCredentials: true })
+    source.onmessage = (event) => {
+      try {
+        const item = JSON.parse(event.data) as ProbeEvent
+        queryClient.setQueryData<ProbeEvent[]>(['probe-events'], (current) => [item, ...(current ?? [])].slice(0, 200))
+      } catch {
+        // Ignore malformed SSE payloads.
+      }
+    }
+    source.onerror = () => source.close()
+    return () => source.close()
+  }, [activePanel, isAuthenticated, queryClient])
+
   useLayoutEffect(() => {
     visibleActions.forEach((action) => {
       if (stickyLogRefs.current[action.id] ?? true) {
@@ -643,6 +728,14 @@ export function App() {
     )
   }
 
+  function toggleProbeApp(app: string) {
+    setSelectedProbeApps((current) => (current.includes(app) ? current.filter((item) => item !== app) : [...current, app]))
+  }
+
+  function toggleProbeLevel(level: string) {
+    setSelectedProbeLevels((current) => (current.includes(level) ? current.filter((item) => item !== level) : [...current, level]))
+  }
+
   function scrollLogToBottom(actionId: string) {
     stickyLogRefs.current[actionId] = true
     scrollElementToBottom(logRefs.current[actionId])
@@ -675,6 +768,7 @@ export function App() {
   function openSettings() {
     setSettingsError(null)
     setTerminalLogLinesInput(String(terminalLogLines))
+    setProbeRetentionDaysInput(String(probeRetentionDays))
     setLanguageInput(language)
     setSettingsOpen(true)
   }
@@ -715,8 +809,13 @@ export function App() {
       setSettingsError(t('settings.invalidLogLines'))
       return
     }
+    const retentionDays = Number(probeRetentionDaysInput)
+    if (!Number.isSafeInteger(retentionDays) || retentionDays < 1) {
+      setSettingsError(t('settings.invalidProbeRetentionDays'))
+      return
+    }
     setSettingsError(null)
-    updateSettingsMutation.mutate({ terminalLogLines: value, language: languageInput })
+    updateSettingsMutation.mutate({ terminalLogLines: value, probeRetentionDays: retentionDays, language: languageInput })
   }
 
   const loginMutation = useMutation({
@@ -730,6 +829,7 @@ export function App() {
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
+      queryClient.invalidateQueries({ queryKey: ['probe-events'] })
     },
     onError: (err) => setError(errorMessage(err, t('auth.loginFailed'))),
   })
@@ -742,12 +842,14 @@ export function App() {
       setExpandedRunId(null)
       setExpandedPm2Process(null)
       setPm2LogsByProcess({})
+      setSelectedProbeEventId(null)
       queryClient.setQueryData(['auth-status'], { enabled: true, authenticated: false })
       queryClient.removeQueries({ queryKey: ['actions'] })
       queryClient.removeQueries({ queryKey: ['action-runs'] })
       queryClient.removeQueries({ queryKey: ['pm2-processes'] })
       queryClient.removeQueries({ queryKey: ['term-grid-links'] })
       queryClient.removeQueries({ queryKey: ['term-grid-actions'] })
+      queryClient.removeQueries({ queryKey: ['probe-events'] })
     },
     onError: (err) => setError(errorMessage(err, t('auth.logoutFailed'))),
   })
@@ -809,31 +911,29 @@ export function App() {
             <p className="text-sm font-medium text-primary">Aione CLI</p>
             <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
           </div>
-          <div className="relative order-3 w-full sm:order-none sm:mx-auto sm:max-w-xl">
-            <label htmlFor="global-search" className="sr-only">
-              {t('common.search')}
-            </label>
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              id="global-search"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder={t('app.searchPlaceholder')}
-              className="h-10 pl-10 pr-10"
-            />
-            {searchQuery && (
-              <Button
-                type="button"
-                variant="ghost"
-                className="absolute right-1 top-1/2 h-8 w-8 -translate-y-1/2 px-0 text-muted-foreground hover:text-foreground"
-                onClick={() => setSearchQuery('')}
-                aria-label={t('app.clearSearch')}
-                title={t('app.clearSearch')}
-              >
-                <X className="h-4 w-4" />
-              </Button>
-            )}
-          </div>
+          <TabsList className="flex-1 justify-center">
+            <TabsTrigger active={currentModule === 'actions'} className="relative pr-6" onClick={() => selectPanel('actions')}>
+              {t('app.actions')}
+              <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-primary px-1 text-[11px] font-semibold leading-none text-primary-foreground">
+                {runningActionsCount}
+              </span>
+            </TabsTrigger>
+            <TabsTrigger active={currentModule === 'pm2'} className="relative pr-6" onClick={() => selectPanel('pm2')}>
+              {t('app.pm2')}
+              <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-emerald-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-emerald-300 dark:text-slate-950">
+                {runningPm2Count}
+              </span>
+            </TabsTrigger>
+            <TabsTrigger active={currentModule === 'termGrid'} className="relative pr-6" onClick={selectTermGridModule}>
+              {t('app.termGrid')}
+              <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-cyan-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-cyan-300 dark:text-slate-950">
+                {runningTermGridCount}
+              </span>
+            </TabsTrigger>
+            <TabsTrigger active={currentModule === 'probe'} onClick={() => selectPanel('probe')}>
+              {t('app.probe')}
+            </TabsTrigger>
+          </TabsList>
           <div className="flex items-center gap-2">
             <Button
               variant="ghost"
@@ -868,45 +968,10 @@ export function App() {
           </div>
         </header>
 
-        <TabsList className="border-b pb-4">
-          <TabsTrigger active={activePanel === 'actions'} className="relative pr-6" onClick={() => selectPanel('actions')}>
-            {t('app.actions')}
-            <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-primary px-1 text-[11px] font-semibold leading-none text-primary-foreground">
-              {runningActionsCount}
-            </span>
-          </TabsTrigger>
-          <TabsTrigger active={activePanel === 'pm2'} className="relative pr-6" onClick={() => selectPanel('pm2')}>
-            PM2
-            <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-emerald-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-emerald-300 dark:text-slate-950">
-              {runningPm2Count}
-            </span>
-          </TabsTrigger>
-          {termGridLinks.map((link) => {
-            const runningCount = termGridActions
-              .filter((action) => action.id.startsWith(`term-grid:${link.id}:`))
-              .filter((action) => latestRun(action.id)?.status === 'running').length
-            return (
-              <TabsTrigger
-                key={link.id}
-                active={activePanel === `term-grid:${link.id}`}
-                className="relative pr-6"
-                onClick={() => selectPanel(`term-grid:${link.id}`)}
-                title={link.path}
-              >
-                {link.name}
-                <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-cyan-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-cyan-300 dark:text-slate-950">
-                  {runningCount}
-                </span>
-              </TabsTrigger>
-            )
-          })}
-          <Button variant="outline" className="h-9 w-11 px-0" onClick={openLinkTermGrid} aria-label={t('app.linkTermGrid')} title={t('app.linkTermGrid')}>
-            <Plus className="h-4 w-4" />
-          </Button>
-        </TabsList>
-
-        {activePanel === 'actions' && (
-          <ActionsPanel
+        {currentModule === 'actions' && (
+          <ActionsModulePage
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
             actions={actions}
             visibleActions={visibleActions}
             groups={groups}
@@ -948,8 +1013,10 @@ export function App() {
           />
         )}
 
-        {activePanel === 'pm2' && (
-          <Pm2Panel
+        {currentModule === 'pm2' && (
+          <Pm2ModulePage
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
             visibleProcesses={visiblePm2Processes}
             pm2Statuses={pm2Statuses}
             pm2Namespaces={pm2Namespaces}
@@ -985,8 +1052,42 @@ export function App() {
           />
         )}
 
-        {activePanel.startsWith('term-grid:') && (
-          <ActionsPanel
+        {currentModule === 'probe' && (
+          <ProbeModulePage
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            onOpenIntegrate={() => setToolsIntegrationOpen(true)}
+            visibleEvents={visibleProbeEvents}
+            apps={probeApps}
+            levels={probeLevels}
+            selectedApps={selectedProbeApps}
+            selectedLevels={selectedProbeLevels}
+            loadFailed={probeEventsQuery.isError}
+            onToggleApp={toggleProbeApp}
+            onClearApps={() => setSelectedProbeApps([])}
+            onToggleLevel={toggleProbeLevel}
+            onClearLevels={() => setSelectedProbeLevels([])}
+            onOpenDetail={(event) => setSelectedProbeEventId(event.id)}
+          />
+        )}
+
+        {currentModule === 'termGrid' && (
+          <TermGridModulePage
+            links={termGridLinks}
+            activeLinkId={activeTermGridLinkId}
+            onSelectLink={(id) => selectPanel(`term-grid:${id}`)}
+            onOpenLink={openLinkTermGrid}
+            onUnlinkLink={(link) => {
+              setError(null)
+              setDeletingTermGridLink(link)
+            }}
+            runningCountForLink={(linkId) =>
+              termGridActions
+                .filter((action) => action.id.startsWith(`term-grid:${linkId}:`))
+                .filter((action) => latestRun(action.id)?.status === 'running').length
+            }
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
             actions={activeTermGridActions}
             visibleActions={visibleTermGridActions}
             groups={termGridGroups}
@@ -1023,22 +1124,6 @@ export function App() {
             onExpandLogs={(runId) => setExpandedRunId(runId)}
             onOpenHistory={(action) => setHistoryAction(action)}
             readOnly
-            title={activeTermGridLink ? `TermGrid: ${activeTermGridLink.name}` : 'TermGrid'}
-            description={activeTermGridLink ? activeTermGridLink.path : t('app.linkedScripts')}
-            headerAction={
-              activeTermGridLink ? (
-                <Button
-                  variant="destructive"
-                  onClick={() => {
-                    setError(null)
-                    setDeletingTermGridLink(activeTermGridLink)
-                  }}
-                >
-                  <Unlink className="h-4 w-4" />
-                  {t('app.unlink')}
-                </Button>
-              ) : null
-            }
           />
         )}
       </section>
@@ -1131,15 +1216,22 @@ export function App() {
         onClose={() => setDeletingPm2(null)}
         onConfirm={(process) => deletePm2Mutation.mutate(process.id)}
       />
+      <ProbeEventDetailDialog event={selectedProbeEvent} onClose={() => setSelectedProbeEventId(null)} />
+      <ProbeIntegrationDialog open={toolsIntegrationOpen} onClose={() => setToolsIntegrationOpen(false)} />
       <SettingsDialog
         open={settingsOpen}
         terminalLogLines={terminalLogLinesInput}
+        probeRetentionDays={probeRetentionDaysInput}
         language={languageInput}
         error={settingsError}
         isSaving={updateSettingsMutation.isPending}
+        mcpEndpoint={new URL(apiUrl('/mcp'), window.location.origin).toString()}
+        mcpEnabled={mcpInfoQuery.data?.enabled ?? false}
+        mcpToken={mcpInfoQuery.data?.token ?? null}
         onClose={() => setSettingsOpen(false)}
         onSubmit={submitSettings}
         onTerminalLogLinesChange={setTerminalLogLinesInput}
+        onProbeRetentionDaysChange={setProbeRetentionDaysInput}
         onLanguageChange={setLanguageInput}
       />
     </main>

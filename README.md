@@ -111,6 +111,48 @@ PM2 页面用于查看和控制 PM2 管理的进程。用户可以新增 PM2 任
 
 项目引用：[TermGrid](https://github.com/ai-one-tech/term-grid)
 
+### MCP 接口
+
+控制台内置一个最小化的 MCP（Model Context Protocol）JSON-RPC 2.0 server，供 AI agent 以标准协议远程发现并调用 action、pm2、term-grid grid 相关能力，无需理解具体的 REST API 形状。
+
+- **端点**：`POST /mcp`，**公开端点，不鉴权**。MCP 是面向本地 AI agent 接入的远程控制协议，按设计保持开放（与 `/api/probe/ingest` 同层），任何能访问到该端点的客户端都可以直接调用，无需 `Authorization` / `x-api-key` / cookie / `?token=`。
+- **协议方法**：`initialize`、`ping`、`tools/list`、`tools/call`。工具调用失败（如缺少必填参数、id 不存在）会以 `isError: true` 的成功响应返回，而不是 JSON-RPC 协议层错误；只有请求本身格式非法或调用了未知 method 才会返回标准 JSON-RPC 错误对象。
+- **可用工具（17 个）**：
+  - Action：`action_list`、`action_create`、`action_run`、`action_run_list`、`action_run_stop`、`action_run_restart`
+  - PM2：`pm2_list`、`pm2_create`、`pm2_start`、`pm2_stop`、`pm2_restart`
+  - TermGrid：`term_grid_list_links`、`term_grid_list_grids`、`term_grid_run_grid`
+  - Coding Tools（对外模块名；底层 HTTP 路径沿用历史 `probe` 命名，对应 tool id 保留 `probe_*` 前缀）：`probe_event_query`、`probe_app_list`、`probe_session_list`
+- TermGrid grid 没有独立的停止/重启工具：grid 底层会被解析为普通 action 并通过同一个执行器启动 run，因此 `term_grid_run_grid` 返回的 run id 可以直接传给 `action_run_stop` / `action_run_restart` 来停止或重启该 grid。
+
+### AI Debug Coding Tools
+
+控制台内置一个通用的 **Coding Tools**（对外模块名；底层 HTTP 接口与历史 `probe` 命名保持一致，路径均为 `/api/probe/*`）上报与查询能力，供 AI 在调试时把日志实时上报到 aione-cli，再通过 MCP 或 Web 页面快速定位问题。数据模型使用统一的 `type` 字段区分事件种类，当前只使用 `type=log`（未来会扩展 `network`/`storage`/`env` 等浏览器 Coding Tools 事件，复用同一套接口，无需升级客户端协议）。
+
+- **上报端点**：`POST /api/probe/ingest`（单条）、`POST /api/probe/ingest/batch`（数组批量），**不需要鉴权**，方便没有 token 的调试脚本直接调用。
+- **必填字段**：`app_id`（应用/项目标识，自定义字符串）、`session_id`（调试会话 id，客户端自生成，如 uuid，用于区分同一应用的不同调试会话）、`message`（当 `type=log` 时必填）。
+- **可选字段**：`level`（如 `info`/`warn`/`error`/`debug`）、`location`（如 `file.ts:42`）、`payload`（任意 JSON，附加上下文数据）。
+
+上报示例：
+
+```bash
+curl -X POST http://127.0.0.1:37891/api/probe/ingest \
+  -H "Content-Type: application/json" \
+  -d '{
+    "app_id": "my-project",
+    "session_id": "debug-8f3c",
+    "level": "info",
+    "message": "checkout handler received empty cart",
+    "location": "src/checkout.ts:88",
+    "payload": { "cartId": "c_123" }
+  }'
+```
+
+- **查询方式**：
+  - MCP（公开、无鉴权）：`probe_event_query`（按 `app_id`/`session_id`/`type`/`level`/`since`/`until`/关键词 `q` 过滤）、`probe_app_list`、`probe_session_list`，工具描述统一以 "Coding Tools" 措辞。
+  - REST（需鉴权，与其余 `/api/*` 一致）：`GET /api/probe/events`、`GET /api/probe/events/:id`、`GET /api/probe/apps`、`GET /api/probe/sessions`、`GET /api/probe/events/stream`（SSE 实时推送）。
+  - Web 控制台的"Coding Tools" Tab 提供按应用/会话/级别筛选的可视化列表与详情查看。
+- **保留策略**：Coding Tools 事件按天数自动清理，默认保留 14 天，可在 Web 控制台的"设置"中调整（对应配置文件 `settings.probe_retention_days`）。
+
 ## 快速开始
 
 ### 启动本地服务
@@ -335,6 +377,14 @@ commands:
 - `DELETE /api/term-grid/links/{id}`
 - `GET /api/term-grid/actions`
 - `POST /api/term-grid/actions/{id}/run`
+- `POST /api/probe/ingest` — 免鉴权，Coding Tools 事件上报，详见 [AI Debug Coding Tools](#ai-debug-coding-tools)
+- `POST /api/probe/ingest/batch` — 免鉴权，Coding Tools 事件批量上报
+- `GET /api/probe/events`
+- `GET /api/probe/events/{id}`
+- `GET /api/probe/apps`
+- `GET /api/probe/sessions`
+- `GET /api/probe/events/stream` — SSE 实时推送
+- `POST /mcp` — MCP JSON-RPC 2.0 接口，详见 [MCP 接口](#mcp-接口)
 
 ## 常见问题
 

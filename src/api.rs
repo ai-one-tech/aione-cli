@@ -23,8 +23,9 @@ use uuid::Uuid;
 use crate::action::{ActionRunManager, ActionRunRequest};
 use crate::command::{run_defined_command, RunRequest};
 use crate::config::{self, ActionType, AppConfig, AppSettings, CommandDefinition, ParserDefinition, Paths};
-use crate::db::Database;
+use crate::db::{Database, ProbeEvent, ProbeEventFilter};
 use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
+use crate::probe::{IngestProbeEventRequest, ProbeEventManager};
 use crate::session::{CreateSessionRequest, SendCommandRequest, SessionManager, SetEnvRequest};
 use crate::term_grid::{self, TermGridLinkSummary};
 
@@ -34,7 +35,7 @@ const AUTH_COOKIE: &str = "aione_auth";
 
 #[derive(Clone)]
 pub struct AppState {
-    inner: Arc<AppStateInner>,
+    pub(crate) inner: Arc<AppStateInner>,
 }
 
 pub struct AppStateInner {
@@ -43,6 +44,7 @@ pub struct AppStateInner {
     pub db: Database,
     pub sessions: SessionManager,
     pub action_runs: ActionRunManager,
+    pub probe: ProbeEventManager,
     pub auth: AuthSettings,
 }
 
@@ -61,6 +63,13 @@ pub struct LoginRequest {
 pub struct AuthStatusResponse {
     enabled: bool,
     authenticated: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct McpInfoResponse {
+    path: &'static str,
+    enabled: bool,
+    token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +91,80 @@ pub struct ListRunsQuery {
 
 fn default_limit() -> i64 {
     50
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListProbeEventsQuery {
+    app_id: Option<String>,
+    session_id: Option<String>,
+    #[serde(rename = "type")]
+    event_type: Option<String>,
+    level: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    q: Option<String>,
+    #[serde(default = "default_probe_limit")]
+    limit: i64,
+}
+
+fn default_probe_limit() -> i64 {
+    100
+}
+
+impl ListProbeEventsQuery {
+    fn into_filter(self) -> Result<(ProbeEventFilter, i64), ApiError> {
+        let since = self
+            .since
+            .as_deref()
+            .map(crate::probe::parse_rfc3339)
+            .transpose()
+            .map_err(|err| ApiError::bad_request(&err.to_string()))?;
+        let until = self
+            .until
+            .as_deref()
+            .map(crate::probe::parse_rfc3339)
+            .transpose()
+            .map_err(|err| ApiError::bad_request(&err.to_string()))?;
+        let filter = ProbeEventFilter {
+            app_id: self.app_id,
+            session_id: self.session_id,
+            event_type: self.event_type,
+            level: self.level,
+            since,
+            until,
+            q: self.q,
+        };
+        Ok((filter, self.limit.clamp(1, 1000)))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListProbeSessionsQuery {
+    app_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProbeEventsStreamQuery {
+    app_id: Option<String>,
+    session_id: Option<String>,
+    #[serde(rename = "type")]
+    event_type: Option<String>,
+    level: Option<String>,
+}
+
+impl ProbeEventsStreamQuery {
+    fn matches(&self, event: &ProbeEvent) -> bool {
+        self.app_id.as_deref().is_none_or(|v| v == event.app_id)
+            && self
+                .session_id
+                .as_deref()
+                .is_none_or(|v| v == event.session_id)
+            && self
+                .event_type
+                .as_deref()
+                .is_none_or(|v| v == event.event_type)
+            && self.level.as_deref().is_none_or(|v| Some(v) == event.level.as_deref())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -119,6 +202,8 @@ pub struct LinkTermGridRequest {
 #[derive(Debug, Deserialize)]
 pub struct UpdateSettingsRequest {
     pub terminal_log_lines: usize,
+    #[serde(default = "config::default_probe_retention_days")]
+    pub probe_retention_days: u32,
 }
 
 fn default_action_type() -> ActionType {
@@ -142,6 +227,7 @@ impl AppState {
         let db = Database::open(&paths.database)?;
         let sessions = SessionManager::new(db.clone());
         let action_runs = ActionRunManager::new(db.clone(), config.settings.terminal_log_lines);
+        let probe = ProbeEventManager::new(db.clone());
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 paths,
@@ -149,6 +235,7 @@ impl AppState {
                 db,
                 sessions,
                 action_runs,
+                probe,
                 auth,
             }),
         })
@@ -183,7 +270,7 @@ impl AuthSettings {
     }
 }
 
-pub fn router(state: AppState) -> Router {
+pub fn router(state: AppState, dev: bool) -> Router {
     let protected = Router::new()
         .route("/api/health", get(health))
         .route("/api/settings", get(get_settings).put(update_settings))
@@ -236,30 +323,58 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions/:id/env", post(set_session_env))
         .route("/api/sessions/:id/events", get(session_events))
         .route("/api/sessions/:id", delete(delete_session))
+        .route("/api/probe/events", get(list_probe_events))
+        .route("/api/probe/events/stream", get(probe_events_stream))
+        .route("/api/probe/events/:id", get(get_probe_event))
+        .route("/api/probe/apps", get(list_probe_apps))
+        .route("/api/probe/sessions", get(list_probe_sessions))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::mirror_request())
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE, COOKIE])
+        .allow_credentials(true)
+        .allow_private_network(true);
+
+    if dev {
+        println!("  NOTE: Run `cd web && npm run dev` to start Vite dev server for hot reload");
+        // In dev mode, we use AppState but proxy web requests to Vite
+        return Router::new()
+            .route("/", get(dev_index))
+            .route("/assets/*path", get(dev_asset))
+            .route("/favicon.ico", get(dev_asset))
+            .route("/api/auth/status", get(auth_status))
+            .route("/api/auth/login", post(auth_login))
+            .route("/api/auth/logout", post(auth_logout))
+            .route("/api/probe/ingest", post(ingest_probe_event))
+            .route("/api/probe/ingest/batch", post(ingest_probe_events_batch))
+            .merge(protected)
+            .route("/mcp", post(mcp_handler))
+            .route("/api/mcp/info", get(mcp_info))
+            .layer(cors)
+            .with_state(state.clone());
+    }
 
     Router::new()
         .route("/", get(index))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
+        .route("/api/probe/ingest", post(ingest_probe_event))
+        .route("/api/probe/ingest/batch", post(ingest_probe_events_batch))
         .merge(protected)
         .route("/assets/*path", get(asset))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(AllowOrigin::mirror_request())
-                .allow_methods([
-                    Method::GET,
-                    Method::POST,
-                    Method::PUT,
-                    Method::DELETE,
-                    Method::OPTIONS,
-                ])
-                .allow_headers([AUTHORIZATION, CONTENT_TYPE, COOKIE])
-                .allow_credentials(true)
-                .allow_private_network(true),
-        )
-        .with_state(state)
+        .route("/mcp", post(mcp_handler))
+        .route("/api/mcp/info", get(mcp_info))
+        .layer(cors)
+        .with_state(state.clone())
 }
 
 async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
@@ -451,6 +566,22 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+async fn mcp_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::mcp::JsonRpcRequest>,
+) -> Json<crate::mcp::JsonRpcResponse> {
+    Json(crate::mcp::dispatch(&state, req).await)
+}
+
+async fn mcp_info(State(_state): State<AppState>) -> Json<McpInfoResponse> {
+    // MCP 端点为公开端点，不再需要 token；`enabled` 永远为 true，`token` 永远为 None。
+    Json(McpInfoResponse {
+        path: "/mcp",
+        enabled: true,
+        token: None,
+    })
+}
+
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let config = state.inner.config.read().await;
     Json(json!({
@@ -474,9 +605,15 @@ async fn update_settings(
             "terminal_log_lines must be greater than 0",
         ));
     }
+    if req.probe_retention_days == 0 {
+        return Err(ApiError::bad_request(
+            "probe_retention_days must be greater than 0",
+        ));
+    }
     let settings = {
         let mut config = state.inner.config.write().await;
         config.settings.terminal_log_lines = req.terminal_log_lines;
+        config.settings.probe_retention_days = req.probe_retention_days;
         config::save_config(&state.inner.paths.config, &config)?;
         config.settings.clone()
     };
@@ -895,6 +1032,82 @@ async fn list_runs(
     ))
 }
 
+async fn ingest_probe_event(
+    State(state): State<AppState>,
+    Json(req): Json<IngestProbeEventRequest>,
+) -> Result<Json<ProbeEvent>, ApiError> {
+    Ok(Json(state.inner.probe.ingest(req).await?))
+}
+
+async fn ingest_probe_events_batch(
+    State(state): State<AppState>,
+    Json(reqs): Json<Vec<IngestProbeEventRequest>>,
+) -> Result<Json<Vec<ProbeEvent>>, ApiError> {
+    Ok(Json(state.inner.probe.ingest_batch(reqs).await?))
+}
+
+async fn list_probe_events(
+    State(state): State<AppState>,
+    Query(query): Query<ListProbeEventsQuery>,
+) -> Result<Json<Vec<ProbeEvent>>, ApiError> {
+    let (filter, limit) = query.into_filter()?;
+    Ok(Json(state.inner.probe.query(&filter, limit)?))
+}
+
+async fn get_probe_event(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ProbeEvent>, ApiError> {
+    state
+        .inner
+        .probe
+        .get(&id)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("probe event not found"))
+}
+
+async fn list_probe_apps(State(state): State<AppState>) -> Result<Json<Vec<String>>, ApiError> {
+    Ok(Json(state.inner.probe.list_apps()?))
+}
+
+async fn list_probe_sessions(
+    State(state): State<AppState>,
+    Query(query): Query<ListProbeSessionsQuery>,
+) -> Result<Json<Vec<crate::db::ProbeSessionSummary>>, ApiError> {
+    Ok(Json(
+        state.inner.probe.list_sessions(query.app_id.as_deref())?,
+    ))
+}
+
+async fn probe_events_stream(
+    State(state): State<AppState>,
+    Query(query): Query<ProbeEventsStreamQuery>,
+) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
+    let mut rx = state.inner.probe.subscribe();
+    let stream = async_stream::stream! {
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    if !query.matches(&event) {
+                        continue;
+                    }
+                    let sse_event = Event::default()
+                        .json_data(event)
+                        .unwrap_or_else(|_| Event::default().data("{}"));
+                    yield Ok::<_, axum::Error>(sse_event);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
+
 async fn create_session(
     State(state): State<AppState>,
     Json(req): Json<CreateSessionRequest>,
@@ -976,9 +1189,13 @@ impl ApiError {
             message: message.to_string(),
         }
     }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
 }
 
-fn action_from_request(
+pub(crate) fn action_from_request(
     req: ActionDefinitionRequest,
     config: &AppConfig,
     existing: Option<&CommandDefinition>,
@@ -1094,5 +1311,54 @@ impl From<anyhow::Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+// Development mode: proxy to Vite dev server
+async fn dev_index() -> Response {
+    proxy_to_vite("http://localhost:5173".parse().unwrap(), "/".to_string()).await
+}
+
+async fn dev_asset(Path(path): Path<String>) -> Response {
+    proxy_to_vite("http://localhost:5173".parse().unwrap(), format!("/{path}")).await
+}
+
+async fn proxy_to_vite(target: http::Uri, path: String) -> Response {
+    let client = reqwest::Client::new();
+
+    let url = format!("{}{}", target, path);
+    match client.get(&url).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = resp.bytes().await.unwrap_or_default();
+
+            let mut response = Response::new(Body::from(body));
+            *response.status_mut() = status;
+            for (key, value) in headers.iter() {
+                if key != "content-encoding" {
+                    if let Ok(key) = http::header::HeaderName::try_from(key.as_str()) {
+                        response.headers_mut().insert(key, value.clone());
+                    }
+                }
+            }
+            response
+        }
+        Err(_) => {
+            // Vite dev server not running
+            let body = format!(
+                r#"<!DOCTYPE html>
+<html>
+<head><title>Vite Dev Server Required</title></head>
+<body>
+<h1>Vite Dev Server Not Running</h1>
+<p>Please start the Vite dev server:</p>
+<pre>cd web && npm run dev</pre>
+<p>Or run without --dev flag to use embedded assets.</p>
+</body>
+</html>"#
+            );
+            ([(CONTENT_TYPE, "text/html")], body).into_response()
+        }
     }
 }

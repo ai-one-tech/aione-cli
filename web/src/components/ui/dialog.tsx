@@ -1,4 +1,4 @@
-import type React from 'react'
+import { useEffect, type React } from 'react'
 import X from 'lucide-react/dist/esm/icons/x'
 import { cn } from '../../lib/utils'
 import { useI18n } from '../../i18n'
@@ -18,6 +18,19 @@ export function Dialog({
   className?: string
 }) {
   const { t } = useI18n()
+
+  useEffect(() => {
+    if (!open) return
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [open, onClose])
+
   if (!open) return null
 
   return (

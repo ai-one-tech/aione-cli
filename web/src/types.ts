@@ -13,7 +13,7 @@ export type ActionDefinition = {
 
 export type ActionRunStatus = 'running' | 'exited' | 'failed' | 'stopped'
 export type ActionStatusFilter = ActionRunStatus | 'not_run'
-export type ActivePanel = 'actions' | 'pm2' | `term-grid:${string}`
+export type ActivePanel = 'actions' | 'pm2' | 'probe' | `term-grid:${string}`
 export type ToastTone = 'success' | 'error'
 
 export type ToastMessage = {
@@ -24,6 +24,34 @@ export type ToastMessage = {
 
 export type AppSettings = {
   terminal_log_lines: number
+  probe_retention_days: number
+}
+
+export type ProbeEvent = {
+  id: string
+  app_id: string
+  session_id: string
+  type: string
+  source?: string | null
+  level?: string | null
+  message?: string | null
+  location?: string | null
+  payload: unknown
+  created_at: string
+}
+
+export type ProbeSessionSummary = {
+  app_id: string
+  session_id: string
+  event_count: number
+  first_at: string
+  last_at: string
+}
+
+export type McpInfo = {
+  path: string
+  enabled: boolean
+  token: string | null
 }
 
 export type ActionRunEvent = {

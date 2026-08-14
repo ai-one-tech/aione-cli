@@ -43,18 +43,25 @@ pub struct AppConfig {
 pub struct AppSettings {
     #[serde(default = "default_terminal_log_lines")]
     pub terminal_log_lines: usize,
+    #[serde(default = "default_probe_retention_days")]
+    pub probe_retention_days: u32,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             terminal_log_lines: default_terminal_log_lines(),
+            probe_retention_days: default_probe_retention_days(),
         }
     }
 }
 
 pub fn default_terminal_log_lines() -> usize {
     5000
+}
+
+pub fn default_probe_retention_days() -> u32 {
+    14
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -1,0 +1,66 @@
+[
+  {
+    "number": 1,
+    "category": "阶段 1：基础设施 / 国际化文案",
+    "task": "为 TermGrid 页面标题与功能介绍新增 i18n 文案",
+    "steps": [
+      { "step": "在 web/src/i18n.tsx 中文区块下新增 termGrid.pageTitle 与 termGrid.pageDescription", "completed": true },
+      { "step": "在 web/src/i18n.tsx 英文区块下同步新增同名键值", "completed": true },
+      { "step": "校验 t('termGrid.pageTitle') / t('termGrid.pageDescription') 在缺失键时的回退表现", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 2,
+    "category": "阶段 2：ActionsPanel 能力扩展",
+    "task": "为 ActionsPanel 增加 beforeGroups slot 与 searchPosition='before-tabs' 支持",
+    "steps": [
+      { "step": "在 ActionsPanel 的 props 类型中新增 beforeGroups?: ReactNode 与 searchPosition 取值联合类型（含 'before-tabs'）", "completed": true },
+      { "step": "在 JSX 中把 beforeGroups 放在'分组'/'运行状态'筛选区上方渲染", "completed": true },
+      { "step": "调整 searchPosition 渲染分支：'before-tabs' 时把搜索框放到 headerSlot 之前", "completed": true },
+      { "step": "在未传入新选项时回归原位置，确保 actions 模块表现不受影响", "completed": true },
+      { "step": "通过静态代码检查 ActionsModulePage 未传 searchPosition，走默认（headerSlot 后）分支", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 3,
+    "category": "阶段 3：TermGridModulePage 内部重排",
+    "task": "在 TermGridModulePage 内按目标顺序组合：标题 / 功能介绍 / 搜索框 / 项目 Tab / 当前项目信息块",
+    "steps": [
+      { "step": "移除 TermGridModulePage 对 title / description / headerAction 的透传（从 actionsPanelProps 与自身 props 中清理）", "completed": true },
+      { "step": "在 TermGridModulePage 内部固定渲染页面标题（t('termGrid.pageTitle')）与功能介绍（t('termGrid.pageDescription')）", "completed": true },
+      { "step": "把搜索框以 searchPosition='before-tabs' 传入 ActionsPanel", "completed": true },
+      { "step": "为当前活动项目渲染一个信息块：项目名 + 路径 + 解绑按钮，通过 beforeGroups slot 注入 ActionsPanel", "completed": true },
+      { "step": "在没有活动项目（links 为空时）保持 TermGridModulePage 现有的空状态卡片行为不变", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 4,
+    "category": "阶段 4：调用方适配",
+    "task": "清理 App.tsx 调用处的 title / description / headerAction 透传",
+    "steps": [
+      { "step": "在 web/src/App.tsx 中删除 TermGridModulePage 的 title / description / headerAction props 传递", "completed": true },
+      { "step": "移除随之不再被使用的变量与导入（如不再需要 Unlink icon import）", "completed": true },
+      { "step": "静态对比调用点传出的 props 与 TermGridModulePage 声明的 props 列表，确保类型匹配", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 5,
+    "category": "阶段 5：质量与验证",
+    "task": "手工与构建验证",
+    "steps": [
+      { "step": "本地启动 web 前端 (npm run dev)，访问 TermGrid 模块，确认布局顺序为：标题 → 搜索框 → 项目 Tab → 当前项目信息（含解绑按钮）→ 分组/状态 → 卡片", "completed": false, "note": "需用户手动运行与验证" },
+      { "step": "切换项目 Tab，确认当前项目信息块中的项目名与路径同步更新", "completed": false, "note": "需用户手动验证" },
+      { "step": "点击解绑按钮，确认弹出现有的 TermGrid 解除关联确认对话框", "completed": false, "note": "需用户手动验证" },
+      { "step": "在搜索框输入关键字，确认搜索可作用于所有已关联项目（与 Tab 选择无关）", "completed": false, "note": "需用户手动验证" },
+      { "step": "关闭所有项目关联，确认空状态卡片正常显示且仍可触发关联流程", "completed": false, "note": "需用户手动验证" },
+      { "step": "切换到 actions / pm2 等其他模块，确认它们沿用 ActionsPanel 默认布局未受影响", "completed": false, "note": "需用户手动验证" },
+      { "step": "构建产物 (npm run build) 通过，无 lint / type 报错", "completed": false, "note": "需用户手动验证" },
+      { "step": "静态验证：4 个修改的文件已传入对应 props，i18n 键齐全，无遗留 Unlink import", "completed": true }
+    ],
+    "passes": false
+  }
+]

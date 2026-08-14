@@ -1,0 +1,114 @@
+[
+  {
+    "number": 1,
+    "category": "阶段 1：基础设施",
+    "task": "新增 AppModule 类型与 ActivePanel → 模块推导纯函数",
+    "steps": [
+      { "step": "新增 web/src/lib/navigation.ts：定义 AppModule = 'actions' | 'pm2' | 'termGrid' | 'probe'", "completed": true },
+      { "step": "在 navigation.ts 中实现 moduleForActivePanel(panel: ActivePanel): AppModule 纯函数（'actions'→'actions'，'pm2'→'pm2'，'probe'→'probe'，任意 term-grid:{id}→'termGrid'）", "completed": true },
+      { "step": "在 navigation.ts 中实现 lastTermGridPanel 辅助（从 ActivePanel 判断是否为 term-grid:* 并提取 id）", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 2,
+    "category": "阶段 1：基础设施",
+    "task": "调整/新增导航与探针相关的中英文案",
+    "steps": [
+      { "step": "app.actions 由 'Actions' 改为 '快捷指令'/'Quick Actions'（同时作为一级导航文案与 ActionsPanel 默认标题，两处语义一致，无需拆分为独立 key）", "completed": true },
+      { "step": "新增 app.pm2='PM2 管理'/'PM2'、app.termGrid='TermGrid'/'TermGrid' 两个一级导航文案", "completed": true },
+      { "step": "app.probe 由 'Debug 探针'/'Debug Probe' 改为 'Coding 探针'/'Coding Probe'，同步替换 probe.title 中的措辞", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 3,
+    "category": "阶段 2：共享组件",
+    "task": "抽取可复用的模块专属搜索框展示组件",
+    "steps": [
+      { "step": "新增 web/src/components/ModuleSearchInput.tsx，从 App.tsx 现有头部搜索框（含清除按钮、Search 图标）抽取为纯展示组件，props: id/value/placeholder/onChange/onClear", "completed": true },
+      { "step": "组件不包含任何匹配逻辑，仅负责渲染与交互回调，保持原有样式与可访问性（label sr-only、aria-label）", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 4,
+    "category": "阶段 3：模块页面拆分",
+    "task": "拆分快捷指令模块页面",
+    "steps": [
+      { "step": "新增 web/src/features/actions/ActionsModulePage.tsx，组合 ModuleSearchInput（绑定 searchQuery，占位符沿用 app.searchPlaceholder）与既有 ActionsPanel", "completed": true },
+      { "step": "ActionsModulePage 透传 ActionsPanel 现有全部 props，不改动 ActionsPanel 内部逻辑", "completed": true },
+      { "step": "在 App.tsx 中用 ActionsModulePage 替换原 activePanel === 'actions' 渲染分支", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 5,
+    "category": "阶段 3：模块页面拆分",
+    "task": "拆分 PM2 模块页面",
+    "steps": [
+      { "step": "新增 web/src/features/pm2/Pm2ModulePage.tsx，组合 ModuleSearchInput 与既有 Pm2Panel", "completed": true },
+      { "step": "Pm2ModulePage 透传 Pm2Panel 现有全部 props，不改动 Pm2Panel 内部逻辑", "completed": true },
+      { "step": "在 App.tsx 中用 Pm2ModulePage 替换原 activePanel === 'pm2' 渲染分支", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 6,
+    "category": "阶段 3：模块页面拆分",
+    "task": "拆分 TermGrid 模块页面（含二级项目选择与关联入口）",
+    "steps": [
+      { "step": "新增 web/src/features/term-grid/TermGridModulePage.tsx：顶部渲染已关联项目的二级选择（子 tab 列表）与'关联新项目'（+）按钮", "completed": true },
+      { "step": "二级选择下方渲染 ModuleSearchInput（绑定 searchQuery）与当前选中项目的 ActionsPanel（保持 readOnly、title、description、headerAction 解除关联按钮不变）", "completed": true },
+      { "step": "已关联项目为空时展示空状态提示（新增 termGrid.emptyState 文案）+ 关联新项目入口，不渲染搜索框与 ActionsPanel", "completed": true },
+      { "step": "在 App.tsx 中用 TermGridModulePage 替换原 activePanel.startsWith('term-grid:') 渲染分支，原顶层导航栏旁的 + 按钮从头部移除", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 7,
+    "category": "阶段 3：模块页面拆分",
+    "task": "拆分 Coding 探针模块页面（含'当前子页面'占位概念）",
+    "steps": [
+      { "step": "新增 web/src/lib/navigation.ts 中的 ProbeSubPage 类型（当前仅 'console-logs' 一个取值），命名不绑定'探针'，便于未来其他模块复用", "completed": true },
+      { "step": "新增 web/src/features/probe/ProbeModulePage.tsx：内部维护当前子页面 state（初始 'console-logs'），顶层不渲染 ModuleSearchInput", "completed": true },
+      { "step": "'控制台日志'子页面内部渲染 ModuleSearchInput（绑定 searchQuery）+ 既有 ProbePanel（应用/调试会话/级别筛选与事件列表不变）", "completed": true },
+      { "step": "在 App.tsx 中用 ProbeModulePage 替换原 activePanel === 'probe' 渲染分支", "completed": false }
+    ],
+    "passes": false
+  },
+  {
+    "number": 8,
+    "category": "阶段 4：顶层导航重构",
+    "task": "重构 App.tsx 头部：四个固定一级导航替换全局搜索框",
+    "steps": [
+      { "step": "移除头部原全局搜索输入框（Search 图标 + Input + 清除按钮），保留应用标题、设置入口、退出登录、主题切换按钮位置与行为不变", "completed": true },
+      { "step": "在原搜索框所在行渲染新的一级导航栏：快捷指令/PM2 管理/TermGrid/Coding 探针四项，使用 moduleForActivePanel(activePanel) 判断高亮态", "completed": true },
+      { "step": "快捷指令、PM2 管理导航项右上角徽标沿用现有 runningActionsCount / runningPm2Count 展示逻辑", "completed": true },
+      { "step": "TermGrid 导航项徽标改为全部已关联项目正在运行脚本数量之和（新增 runningTermGridCount，基于 termGridActions + latestRun 汇总）", "completed": true },
+      { "step": "确认导航栏在窄屏下可正常换行/横向滚动（复用 TabsList 现有 flex-wrap 样式，四个模块页面均已用 ActionsModulePage/Pm2ModulePage/ProbeModulePage/TermGridModulePage 替换原有渲染分支，npm run build 通过）", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 9,
+    "category": "阶段 4：顶层导航重构",
+    "task": "TermGrid 导航点击的项目记忆与回退逻辑",
+    "steps": [
+      { "step": "新增 lastTermGridId ref（随 activePanel 变化同步记录最近一次的 term-grid:{id}），点击 TermGrid 一级导航时调用 selectTermGridModule()：通过 resolveTermGridPanel(lastTermGridId, termGridLinks) 恢复上次项目/首项/空态哨兵 'term-grid:'（复用现有 ActivePanel 取值范围 term-grid:${string}，不新增类型）", "completed": true },
+      { "step": "调整解除关联成功后的回退逻辑（deleteTermGridLinkMutation onSuccess）：移除硬编码回退到 'actions'，改由监听 termGridLinks 变化的 effect（resolveTermGridPanel）自动回退到下一个可用项目或空态哨兵", "completed": true },
+      { "step": "确认原有滚动位置记忆逻辑（panelScrollPositions、pendingScrollRestore）在新的模块页面结构下不受影响（未改动相关 effect，npm run build 通过）", "completed": true }
+    ],
+    "passes": true
+  },
+  {
+    "number": 10,
+    "category": "阶段 5：验证",
+    "task": "类型检查、构建与手工验证",
+    "steps": [
+      { "step": "运行 npm run build（web/ 目录，tsc -b && vite build）确认无类型错误", "completed": true },
+      { "step": "四个一级导航切换、TermGrid 二级项目选择/空状态/记忆逻辑、三模块搜索框、探针子页面、徽标、响应式表现——由用户在已运行的 dev 服务（37891 后端 + 5173 前端）中自行手工验证，本次会话不启动浏览器", "completed": false }
+    ],
+    "passes": false
+  }
+]

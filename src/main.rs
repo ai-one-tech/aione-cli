@@ -4,8 +4,10 @@ mod command;
 mod config;
 mod db;
 mod env_file;
+mod mcp;
 mod parser;
 mod pm2;
+mod probe;
 mod service;
 mod session;
 mod shell;
@@ -56,6 +58,9 @@ enum Commands {
             default_missing_value = GENERATE_AUTH_TOKEN
         )]
         auth_token: Option<String>,
+        /// Enable development mode: proxy web requests to Vite dev server (http://localhost:5173).
+        #[arg(long)]
+        dev: bool,
     },
     /// Install and enable the local service for the current operating system.
     Install {
@@ -119,8 +124,9 @@ async fn main() -> anyhow::Result<()> {
             config,
             database,
             auth_token,
+            dev,
         } => {
-            serve(host, port, config, database, auth_token).await?;
+            serve(host, port, config, database, auth_token, dev).await?;
         }
         Commands::Install {
             host,
@@ -184,6 +190,7 @@ async fn serve(
     config: Option<PathBuf>,
     database: Option<PathBuf>,
     auth_token: Option<String>,
+    dev: bool,
 ) -> anyhow::Result<()> {
     config::ensure_home_layout(config.as_deref()).context("initializing ~/.aione-cli")?;
     if let Some(env_path) = service::load_synced_environment()? {
@@ -193,11 +200,31 @@ async fn serve(
     let printed_auth_token = auth_token.clone();
     let state = api::AppState::new(config, database, auth_token).await?;
     let shutdown_state = state.clone();
-    let app = api::router(state).layer(TraceLayer::new_for_http());
+    let cleanup_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let retention_days = cleanup_state
+                .inner
+                .config
+                .read()
+                .await
+                .settings
+                .probe_retention_days;
+            if let Err(err) = cleanup_state.inner.probe.cleanup_once(retention_days).await {
+                tracing::warn!("probe events cleanup failed: {err}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    });
+    let app = api::router(state, dev).layer(TraceLayer::new_for_http());
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
-    println!("aione-cli listening on http://{local_addr}");
+    if dev {
+        println!("aione-cli listening on http://{local_addr} (dev mode - proxying to Vite at http://localhost:5173)");
+    } else {
+        println!("aione-cli listening on http://{local_addr}");
+    }
     if let Some(token) = printed_auth_token {
         println!("auth token: {token}");
         println!("web ui: http://{local_addr}/?token={}", url_encode(&token));
