@@ -5,12 +5,9 @@ description: >
   Coding Tools（控制中心 → Coding Tools）。覆盖上报、批量上报、按应用/会话/
   级别/时间窗口查询、SSE 实时订阅、端点速览与参数定义，并给出 curl、
   TypeScript、Python、Go、Java 多语言示例。当用户要求「接入 Coding Tools」、
-  「把日志发到控制中心」、「通过 HTTP 上报调试事件」、「订阅 Coding Tools 事件流」时使用。
+  「把日志发到控制中心」、「通过 HTTP 上报调试事件」、「订阅 Coding Tools 事件流」、
+  「用 MCP 反查上报日志」「通过 session id 查 debug 日志」时使用。
 ---
-
-# Coding Tools 对接指南
-
-> AI Agent / 后端服务通过 HTTP 上报调试事件，并在「控制中心 → Coding Tools」实时看到
 
 ## 上报地址（Base URL）
 
@@ -467,3 +464,247 @@ source.onerror = () => source.close()
 ---
 
 Base URL（动态生成）：`__PROBE_BASE_URL__`。请始终从当前「Coding Tools」控制中心复制，不要硬编码。
+
+## MCP 接入：用 MCP 反查上报日志（debug 场景）
+
+上报侧可以走 HTTP（前面所有 `/api/probe/*` 端点），查询侧可以走 MCP。本节介绍同一个 Coding Tools 模块如何通过 MCP 让 AI Agent / 调试工具反向拉取已上报的事件 —— 最典型的场景是：你已经按 `session_id` 上报了一整轮调试任务，现在想直接问 AI「这一轮里所有 `error` 和 `warn` 事件是什么」「某个关键步骤前后报了什么」，由 AI 主动调 MCP tool 把数据拉回来，不用你再翻 Web UI。
+
+适用前提：
+
+- 你的应用已经按本文「上报参数详解」一节通过 HTTP 上报事件，并保持 `app_id` / `session_id` 在整轮任务内稳定。
+- 接入方能访问到 aione-cli 服务的本地端口（默认 `127.0.0.1:37891`），并支持 MCP 协议（Claude Code、Codex 等均可）。
+
+### MCP 端点
+
+| Method | Path | 说明 |
+| --- | --- | --- |
+| POST | `/mcp` | MCP JSON-RPC 2.0 端点。**面向本地 Agent 接入，按设计保持开放，不走 token 鉴权**（参考 `src/mcp.rs` 的 `dispatch` 与 `list_tools`）。无论服务端是否启用了 aione-cli 全局 token，这里都不需要带 `Authorization` 头。 |
+| GET | `/api/mcp/info` | 仅供前端「设置」弹窗读取连接信息用的辅助端点，请勿直接拼接到 MCP 客户端。 |
+
+完整 URL：`__PROBE_BASE_URL__/mcp`
+
+> 注意：MCP 服务端是按 JSON-RPC over HTTP POST 工作，每次请求都必须用 `POST /mcp`。不要把 `GET /mcp` 之类当 ws endpoint。
+
+### 在 MCP 客户端中配置
+
+把下面这段写到 Claude Code 的 `mcpServers`（或等价的客户端配置）里即可。`url` 复制自 aione-cli「设置 → MCP 接入 → MCP 地址」展示的当前 Base URL（一般就是 `http://127.0.0.1:37891/mcp`），**不要硬编码** —— 服务重启或端口变更后 Base URL 可能变化。
+
+```json
+{
+  "mcpServers": {
+    "aione-cli": {
+      "url": "__PROBE_BASE_URL__/mcp"
+    }
+  }
+}
+```
+
+> 如果日后 aione-cli 服务端为 `/mcp` 加上了鉴权（例如生产环境），会在「设置 → MCP 接入 → 认证凭证」里出现一段 token；同时 `url` 应改写为 `http://127.0.0.1:37891/mcp?token=<token>`，或保留 `Authorization: Bearer <token>` 头。MCP 客户端配置会自动随设置更新。
+
+### 服务端暴露了哪些 MCP 端点（工具发现）
+
+先调一次 `tools/list`，拿到当前服务端注册的全部 MCP tool 列表，**只筛出 Coding Tools 相关**的 3 个 `probe_*` 工具来用：
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/list",
+  "params": null
+}
+```
+
+每个 tool 都会带 `name` / `description` / `inputSchema`。本节相关的三个：
+
+| tool name | 描述（节选） | 用途 |
+| --- | --- | --- |
+| `probe_event_query` | 查询 Coding Tools 上报的事件（如 AI/后端通过 HTTP 上报的调试日志），支持按 app_id/session_id/type/level/时间范围/关键词过滤，按时间倒序返回 | 反查具体事件，最常用 |
+| `probe_app_list` | 列出所有出现过的 Coding Tools 应用标识（app_id） | 不记得上报方用了什么 `app_id` 时先看一眼 |
+| `probe_session_list` | 列出 Coding Tools 调试会话（session_id），含每个会话的事件数、首次/最近上报时间，可按 app_id 过滤 | 想看一轮对话一共报了多少 event、起止时间 |
+
+### 通过 session_id 查询一轮调试的全部日志
+
+最常用的流程：先 `probe_session_list` 找到目标 session，再 `probe_event_query` 按 `session_id` 反查。两次 RPC 都用 `tools/call`。
+
+#### 第 1 步：列出某 app 下所有的 session
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "probe_session_list",
+    "arguments": {
+      "app_id": "demo-agent"
+    }
+  }
+}
+```
+
+响应（`result.content[0].text` 是 JSON 字符串）会告诉你每个 session 共报了多少 event、首次/最近的时间戳，例如：
+
+```json
+[
+  {
+    "app_id": "demo-agent",
+    "session_id": "run-2026-01-15-001",
+    "event_count": 42,
+    "first_at": "2026-01-15T03:21:44.123Z",
+    "last_at":  "2026-01-15T03:24:11.987Z"
+  }
+]
+```
+
+#### 第 2 步：按 session_id 查事件，再叠加 level / 关键词 / 时间窗
+
+下列示例展示几种典型组合，任选其一：
+
+**a. 拉一整轮的所有日志（默认最多 100 条，按时间倒序）：**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "tools/call",
+  "params": {
+    "name": "probe_event_query",
+    "arguments": {
+      "app_id": "demo-agent",
+      "session_id": "run-2026-01-15-001"
+    }
+  }
+}
+```
+
+**b. 只看报错与告警（最常用于 debug）：**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "method": "tools/call",
+  "params": {
+    "name": "probe_event_query",
+    "arguments": {
+      "app_id": "demo-agent",
+      "session_id": "run-2026-01-15-001",
+      "level": "error"
+    }
+  }
+}
+```
+
+> 当前 `probe_event_query` 入参里 `level` 是单值（不是数组），需要 union 多个级别时只能分别调用几次，或先拉回全部再用 client 端过滤。
+
+**c. 关键词模糊查询（匹配 `message` 字段）：**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "method": "tools/call",
+  "params": {
+    "name": "probe_event_query",
+    "arguments": {
+      "app_id": "demo-agent",
+      "session_id": "run-2026-01-15-001",
+      "q": "timeout",
+      "limit": 50
+    }
+  }
+}
+```
+
+**d. 时间窗 + 上限 1000 条（debug 一整段长跑任务时常用）：**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "method": "tools/call",
+  "params": {
+    "name": "probe_event_query",
+    "arguments": {
+      "app_id": "demo-agent",
+      "session_id": "run-2026-01-15-001",
+      "since": "2026-01-15T03:22:00Z",
+      "until": "2026-01-15T03:24:00Z",
+      "limit": 1000
+    }
+  }
+}
+```
+
+返回的事件 JSON 与上文 `POST /api/probe/ingest` 的响应字段完全一致（`id` / `app_id` / `session_id` / `type` / `level` / `source` / `message` / `location` / `payload` / `created_at`），MCP 与 HTTP 查询的是同一份数据。
+
+### 自己用 curl 调 `/mcp`（不依赖任何 MCP 客户端）
+
+任何能发 HTTP POST 的环境都可以直接发 JSON-RPC 2.0 请求，常用于临时 debug 或自检：
+
+```bash
+# 1) 发现服务端注册了哪些 probe_* 工具
+curl -s -X POST "__PROBE_BASE_URL__/mcp" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/list",
+    "params": null
+  }' | jq '.result.tools[] | select(.name | startswith("probe_"))'
+
+# 2) 列 app 下的所有 session
+curl -s -X POST "__PROBE_BASE_URL__/mcp" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {
+      "name": "probe_session_list",
+      "arguments": { "app_id": "demo-agent" }
+    }
+  }'
+
+# 3) 按 session_id 反查该轮的 error 事件
+curl -s -X POST "__PROBE_BASE_URL__/mcp" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "probe_event_query",
+      "arguments": {
+        "app_id": "demo-agent",
+        "session_id": "run-2026-01-15-001",
+        "level": "error",
+        "limit": 200
+      }
+    }
+  }'
+```
+
+> MCP 响应体里实际数据在 `result.content[0].text`，是一个 JSON 字符串；想看裸事件数组可接 `... | jq '.result.content[0].text | fromjson'`。
+
+### 调试清单（按 session 反查时）
+
+1. **不知道上报方用了什么 `app_id`** → 先 `probe_app_list`，再选一个目标。
+2. **不知道有哪些 session** → `probe_session_list`，看 `first_at` / `last_at` / `event_count` 收敛到目标区间。
+3. **想看一整轮的全部事件** → `probe_event_query` 不带任何过滤，`limit` 默认 100，最大 1000。
+4. **只想看报错** → 加 `level: "error"`（或分别查 `warn` / `warning`）。
+5. **想按关键词搜** → 加 `q: "<keyword>"`，会模糊匹配 `message`。
+6. **只想看时间窗内的某一段** → 用 `since` / `until`（RFC3339）。
+7. **怀疑工具可用性** → 调一次 `tools/list`，确认服务端是否仍注册了这 3 个 `probe_*` 工具，再决定是否升级 aione-cli。
+
+### MCP 与 HTTP 上报查询的关系
+
+两者背后是同一份 SQLite、同一份逻辑：
+
+| 场景 | 推荐入口 | 调用方式 |
+| --- | --- | --- |
+| 写入事件 | `POST /api/probe/ingest` | 上报侧，由应用 / Agent 在事件发生时主动调用 |
+| 由 AI 反查已有事件做 debug | `POST /mcp`（`probe_event_query` / `probe_app_list` / `probe_session_list`） | 查询侧，由 AI Agent 在调试对话中自动调用 |
+| 历史回看 / 一次性脚本查询 | `GET /api/probe/events`、`GET /api/probe/apps`、`GET /api/probe/sessions` | 同上但走 HTTP，便于人肉排查或脚本集成 |
+
+工具描述、字段名、过滤语义都在 MCP 与 HTTP 之间保持一致 —— 上报用 `app_id` / `session_id`，MCP 查询也用同名字段。

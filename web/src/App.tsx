@@ -5,6 +5,7 @@ import Moon from 'lucide-react/dist/esm/icons/moon'
 import LockKeyhole from 'lucide-react/dist/esm/icons/lock-keyhole'
 import LogOut from 'lucide-react/dist/esm/icons/log-out'
 import Settings from 'lucide-react/dist/esm/icons/settings'
+import BookOpen from 'lucide-react/dist/esm/icons/book-open'
 import { ToastStack } from './components/ToastStack'
 import { Button } from './components/ui/button'
 import { SseStatusIndicator } from './components/SseStatusIndicator'
@@ -24,6 +25,7 @@ import { ProbeEventDetailDialog } from './features/probe/ProbeEventDetailDialog'
 import { ProbeIntegrationDialog } from './features/probe/ProbeIntegrationDialog'
 import { ProbeModulePage } from './features/probe/ProbeModulePage'
 import { SettingsDialog } from './features/settings/SettingsDialog'
+import { SkillsDialog } from './features/skills/SkillsDialog'
 import { DeleteTermGridLinkDialog } from './features/term-grid/DeleteTermGridLinkDialog'
 import { TermGridLinkDialog } from './features/term-grid/TermGridLinkDialog'
 import { TermGridModulePage } from './features/term-grid/TermGridModulePage'
@@ -445,6 +447,7 @@ export function App() {
   const [selectedProbeEventId, setSelectedProbeEventId] = useState<string | null>(null)
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [skillsOpen, setSkillsOpen] = useState(false)
   const [toolsIntegrationOpen, setToolsIntegrationOpen] = useState(false)
   const [terminalLogLinesInput, setTerminalLogLinesInput] = useState('5000')
   const [probeRetentionDaysInput, setProbeRetentionDaysInput] = useState('14')
@@ -1221,6 +1224,15 @@ export function App() {
             <Button
               variant="ghost"
               className="h-9 w-9 px-0"
+              onClick={() => setSkillsOpen(true)}
+              aria-label={t('app.skills')}
+              title={t('app.skillsHint')}
+            >
+              <BookOpen className="h-5 w-5" />
+            </Button>
+            <Button
+              variant="ghost"
+              className="h-9 w-9 px-0"
               onClick={openSettings}
               aria-label={t('common.settings')}
               title={t('common.settings')}
@@ -1506,6 +1518,7 @@ export function App() {
       />
       <ProbeEventDetailDialog event={selectedProbeEvent} onClose={() => setSelectedProbeEventId(null)} />
       <ProbeIntegrationDialog open={toolsIntegrationOpen} onClose={() => setToolsIntegrationOpen(false)} />
+      <SkillsDialog open={skillsOpen} onClose={() => setSkillsOpen(false)} />
       <SettingsDialog
         open={settingsOpen}
         terminalLogLines={terminalLogLinesInput}
