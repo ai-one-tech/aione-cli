@@ -1180,7 +1180,7 @@ export function App() {
   return (
     <main className="flex h-screen flex-col overflow-hidden bg-background text-foreground transition-colors duration-300">
       <ToastStack toasts={toasts} />
-      <section className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 overflow-auto px-4 pb-5">
+      <section className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 overflow-auto scrollbar-hidden px-4 pb-5">
         <header className="sticky top-0 z-20 -mx-4 -mt-5 flex flex-wrap items-center justify-between gap-3 border-b bg-background px-4 pb-4 pt-5">
           <div className="flex-shrink-0">
             <p className="text-sm font-medium text-primary">Aione CLI</p>
