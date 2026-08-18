@@ -12,6 +12,7 @@ mod runs_event;
 mod service;
 mod session;
 mod shell;
+mod skills;
 mod templates;
 mod term_grid;
 
@@ -195,19 +196,68 @@ async fn serve(
     let auth_token = resolve_auth_token(auth_token);
     let printed_auth_token = auth_token.clone();
     let state = api::AppState::new(config, database, auth_token).await?;
-    let shutdown_state = state.clone();
-    let cleanup_state = state.clone();
-    tokio::spawn(async move {
-        loop {
-            let retention_days = cleanup_state
+    // Startup orphan reconciler: a hard service restart (panic / OOM /
+    // SIGKILL) can leave `runs` rows in `state='running'` because
+    // `finish_run` never had a chance to record a terminal status. Mark
+    // them `abandoned` here so the next `/api/action-runs` snapshot
+    // surfaces a stable, non-`running` state to the frontend instead of
+    // a "ghost" running badge.
+    {
+        let grace_secs = {
+            state
                 .inner
                 .config
                 .read()
                 .await
                 .settings
-                .probe_retention_days;
-            if let Err(err) = cleanup_state.inner.probe.cleanup_once(retention_days).await {
+                .runs_reconcile_grace_secs
+        };
+        match state.inner.db.reconcile_running_runs(grace_secs) {
+            Ok(ids) if !ids.is_empty() => {
+                tracing::info!(
+                    count = ids.len(),
+                    grace_secs,
+                    "reconciled orphan action runs to abandoned"
+                );
+            }
+            Ok(_) => {
+                tracing::debug!("startup orphan reconciler found no stale running rows");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "startup orphan reconciler failed");
+            }
+        }
+    }
+    let shutdown_state = state.clone();
+    let cleanup_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let (probe_retention, runs_retention) = {
+                let cfg = cleanup_state.inner.config.read().await;
+                (
+                    cfg.settings.probe_retention_days,
+                    cfg.settings.runs_retention_days,
+                )
+            };
+            if let Err(err) = cleanup_state
+                .inner
+                .probe
+                .cleanup_once(probe_retention)
+                .await
+            {
                 tracing::warn!("probe events cleanup failed: {err}");
+            }
+            if let Err(err) = cleanup_state
+                .inner
+                .db
+                .delete_runs_older_than(runs_retention)
+            {
+                tracing::warn!("runs cleanup failed: {err}");
+            } else {
+                tracing::debug!(
+                    retention_days = runs_retention,
+                    "runs retention sweep completed"
+                );
             }
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }

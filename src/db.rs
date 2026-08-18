@@ -127,6 +127,8 @@ impl Database {
             create index if not exists idx_probe_events_session on probe_events(session_id);
             create index if not exists idx_probe_events_created on probe_events(created_at);
             create index if not exists idx_probe_events_type on probe_events(type);
+            create index if not exists idx_runs_finished_at on runs(finished_at);
+            create index if not exists idx_runs_started_at on runs(started_at);
             "#,
         )?;
         self.ensure_runs_column(&conn, "state", "text not null default 'exited'")?;
@@ -296,6 +298,20 @@ impl Database {
         Ok(records)
     }
 
+    /// Fetch a single run by id. Used by `ActionRunManager::get` to fall
+    /// back to SQLite for completed runs that have been released from
+    /// memory. Returns `Ok(None)` when the row no longer exists (e.g. the
+    /// retention sweep pruned it).
+    pub fn get_run(&self, id: &str) -> anyhow::Result<Option<RunRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at from runs where id = ?1")?;
+        let mut rows = stmt.query_map(params![id], map_run)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn upsert_session(
         &self,
         id: &str,
@@ -449,6 +465,81 @@ impl Database {
             params![cutoff],
         )?;
         Ok(deleted)
+    }
+
+    /// Delete `runs` rows whose `finished_at` (falling back to `started_at`
+    /// / `created_at` for legacy rows) is older than `days` days. Returns the
+    /// number of rows removed. Used by the periodic cleanup task in `main.rs`
+    /// to bound the on-disk history that backs the `/api/runs` and
+    /// `/api/action-runs` endpoints.
+    pub fn delete_runs_older_than(&self, days: u32) -> anyhow::Result<usize> {
+        let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute(
+            "delete from runs where coalesce(finished_at, started_at, created_at) < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Reconcile `runs` rows left in `state='running'` because a previous
+    /// aione-cli process died (panic, OOM, SIGKILL) before `finish_run` could
+    /// record a terminal status. Such rows are write-half-finished: the child
+    /// process may have been killed by `PR_SET_PDEATHSIG` on Linux, but aione
+    /// lost its handle (stdout/stderr pipes + `Child` wait task) and can no
+    /// longer control them, so the row is materially "abandoned" from this
+    /// service's point of view.
+    ///
+    /// Marks each affected row as `state='abandoned'`, stamps
+    /// `finished_at = now` so the retention sweep can pick it up on its next
+    /// pass, and bumps `updated_at`. Returns the affected ids for logging /
+    /// SSE reconciliation events.
+    ///
+    /// `grace_secs` only marks rows whose `started_at` is older than
+    /// `now - grace_secs`. With the default `0` (see
+    /// `AppSettings::runs_reconcile_grace_secs`) every leftover `running`
+    /// row is reclaimed immediately. A non-zero grace gives a short window
+    /// during which a sub-second restart-and-rejoin can keep a row
+    /// `running`, but should be used with care: aione already lost its
+    /// child handle, so a "still running" label is misleading.
+    pub fn reconcile_running_runs(
+        &self,
+        grace_secs: u64,
+    ) -> anyhow::Result<Vec<String>> {
+        let now = Utc::now();
+        let cutoff = (now - chrono::Duration::seconds(grace_secs as i64)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "select id from runs where state = 'running' and coalesce(started_at, created_at) < ?1",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![cutoff], |row| row.get::<_, String>(0))?
+            .filter_map(|row| row.ok())
+            .collect();
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        let now_str = now.to_rfc3339();
+        // Build the `id = ? OR id = ? OR ...` placeholder list so we can
+        // release each affected id from a single transaction.
+        let placeholders = std::iter::repeat("?")
+            .take(ids.len())
+            .collect::<Vec<_>>()
+            .join(" OR id = ");
+        let sql = format!(
+            "update runs set state = 'abandoned', \
+             finished_at = coalesce(finished_at, ?1), \
+             updated_at = ?1 \
+             where id = {placeholders}",
+        );
+        let mut params: Vec<&dyn rusqlite::ToSql> =
+            Vec::with_capacity(ids.len() + 1);
+        params.push(&now_str);
+        for id in &ids {
+            params.push(id);
+        }
+        conn.execute(&sql, params.as_slice())?;
+        Ok(ids)
     }
 }
 
@@ -634,5 +725,83 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].message.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn deletes_runs_older_than_retention() {
+        let (_dir, db) = test_db();
+        let now = Utc::now();
+        let old_started = now - chrono::Duration::days(30);
+        let mut old = sample_run_response();
+        old.id = "old-run".into();
+        db.insert_started_run(&old, "demo", "tools", old_started)
+            .unwrap();
+        db.finish_run(&old, "exited", old_started).unwrap();
+
+        let recent_started = now - chrono::Duration::days(2);
+        let mut recent = sample_run_response();
+        recent.id = "recent-run".into();
+        db.insert_started_run(&recent, "demo", "tools", recent_started)
+            .unwrap();
+        db.finish_run(&recent, "exited", recent_started).unwrap();
+
+        let deleted = db.delete_runs_older_than(7).unwrap();
+        assert_eq!(deleted, 1, "only the 30-day-old row should be pruned");
+
+        let remaining = db.list_runs(None, 10, 0).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "recent-run");
+    }
+
+    #[test]
+    fn reconciles_running_runs_to_abandoned() {
+        // Simulate the situation the service hits on a hard restart:
+        // `runs` rows left in `state='running'` because the previous aione
+        // process died before `finish_run` could record a terminal state.
+        let (_dir, db) = test_db();
+        let now = Utc::now();
+        let orphan_started = now - chrono::Duration::seconds(600);
+        let mut orphan = sample_run_response();
+        orphan.id = "orphan-run".into();
+        db.insert_started_run(&orphan, "demo", "tools", orphan_started)
+            .unwrap();
+
+        // Grace=0 reclaims every leftover `running` row.
+        let reclaimed = db.reconcile_running_runs(0).unwrap();
+        assert_eq!(reclaimed, vec!["orphan-run".to_string()]);
+        let record = db.get_run("orphan-run").unwrap().expect("row present");
+        assert_eq!(record.state, "abandoned");
+        assert_eq!(record.finished_at, Some(now.to_rfc3339()));
+
+        // Grace>0 lets recently-started rows survive a brief restart.
+        let fresh_started = now - chrono::Duration::seconds(1);
+        let mut fresh = sample_run_response();
+        fresh.id = "fresh-run".into();
+        db.insert_started_run(&fresh, "demo", "tools", fresh_started)
+            .unwrap();
+
+        let kept = db.reconcile_running_runs(60).unwrap();
+        assert!(kept.is_empty(), "fresh row should be inside grace window");
+        let still_running = db.get_run("fresh-run").unwrap().expect("row present");
+        assert_eq!(still_running.state, "running");
+
+        // Drop the grace window to flush the fresh row too.
+        let reclaimed_again = db.reconcile_running_runs(0).unwrap();
+        assert_eq!(reclaimed_again, vec!["fresh-run".to_string()]);
+        let now_record = db.get_run("fresh-run").unwrap().expect("row present");
+        assert_eq!(now_record.state, "abandoned");
+    }
+
+    fn sample_run_response() -> RunResponse {
+        RunResponse {
+            id: uuid::Uuid::new_v4().to_string(),
+            command_id: "demo".into(),
+            rendered_command: "echo demo".into(),
+            cwd: None,
+            stdout: "demo\n".into(),
+            stderr: String::new(),
+            status: 0,
+            parsed: serde_json::json!({ "type": "raw", "text": "demo" }),
+        }
     }
 }

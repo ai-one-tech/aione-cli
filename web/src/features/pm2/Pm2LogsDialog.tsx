@@ -3,7 +3,7 @@ import ArrowDownToLine from 'lucide-react/dist/esm/icons/arrow-down-to-line'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
 import { Dialog } from '../../components/ui/dialog'
 import { Button } from '../../components/ui/button'
-import { pm2LogClassName, scrollElementToBottom, stripAnsi } from '../../lib/logs'
+import { isBlankLogLine, pm2LogClassName, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import type { Pm2LogEvent, Pm2Process } from '../../types'
 import { useI18n } from '../../i18n'
 
@@ -76,12 +76,15 @@ export function Pm2LogsDialog({
         </div>
         <div ref={logRef} className="max-h-[65vh] min-h-72 overflow-auto rounded-md border border-border bg-slate-950 p-4 font-mono text-xs">
           {process && logs.length ? (
-            logs.slice(-logLineLimit).map((event, index) => (
-              <div key={`${event.stream}-${index}`} className={`whitespace-pre-wrap ${pm2LogClassName(event.stream)}`}>
-                <span className="text-muted-foreground/80">[{event.stream}] </span>
-                {stripAnsi(event.data)}
-              </div>
-            ))
+            logs
+              .slice(-logLineLimit)
+              .filter((event) => !isBlankLogLine(event.data))
+              .map((event, index) => (
+                <div key={`${event.stream}-${index}`} className={`whitespace-pre-wrap ${pm2LogClassName(event.stream)}`}>
+                  <span className="text-muted-foreground/80">[{event.stream}] </span>
+                  {stripAnsi(event.data)}
+                </div>
+              ))
           ) : (
             <p className="text-muted-foreground/80">{t('pm2.waitingLogs')}</p>
           )}

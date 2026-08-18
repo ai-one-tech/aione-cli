@@ -22,11 +22,50 @@ use crate::shell;
 
 const ACTION_STOP_GRACE_PERIOD: Duration = Duration::from_millis(500);
 
+/// Bundle of all log retention knobs. Held by `ActionRunManager` as
+/// `Arc<AtomicUsize>`s and shared with every `ManagedActionRun` so that
+/// updates via `update_log_settings` take effect immediately for both new
+/// events and the eviction of existing ones.
+#[derive(Debug, Clone, Copy)]
+pub struct LogRetention {
+    pub lines: usize,
+    pub bytes_per_line: usize,
+    pub bytes_per_run: usize,
+    pub list_lines: usize,
+}
+
+/// Controls how many log events are embedded in a snapshot returned to the
+/// client. `None` omits `logs` entirely; `Tail(n)` returns at most the last
+/// `n` events; `Full` returns every retained event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogInclusion {
+    None,
+    Tail(usize),
+    Full,
+}
+
+impl LogInclusion {
+    /// Resolve from a query string value. Unknown / missing values fall back
+    /// to `Tail(default_list_lines)` so list endpoints stay bounded by
+    /// default while remaining backward-compatible (existing clients that
+    /// expected full logs simply hit `/api/action-runs/:id` for detail).
+    pub fn from_query(s: Option<&str>, default_list_lines: usize) -> Self {
+        match s.map(str::trim_ascii).map(str::to_ascii_lowercase).as_deref() {
+            Some("none") | Some("off") | Some("0") => Self::None,
+            Some("full") => Self::Full,
+            _ => Self::Tail(default_list_lines.max(1)),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ActionRunManager {
     runs: Arc<RwLock<HashMap<String, Arc<ManagedActionRun>>>>,
     active_by_action: Arc<RwLock<HashMap<String, String>>>,
     terminal_log_lines: Arc<AtomicUsize>,
+    terminal_log_bytes_per_line: Arc<AtomicUsize>,
+    terminal_log_bytes_per_run: Arc<AtomicUsize>,
+    terminal_log_list_lines: Arc<AtomicUsize>,
     db: Database,
     /// Global event bus: every state change sent to a per-run `sender` is also
     /// mirrored here so SSE handlers can subscribe to *all* runs at once.
@@ -40,6 +79,8 @@ struct ManagedActionRun {
     meta: RwLock<ActionRunMeta>,
     logs: Mutex<VecDeque<ActionRunEvent>>,
     terminal_log_lines: Arc<AtomicUsize>,
+    terminal_log_bytes_per_line: Arc<AtomicUsize>,
+    terminal_log_bytes_per_run: Arc<AtomicUsize>,
     stdout: Mutex<String>,
     stderr: Mutex<String>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
@@ -60,10 +101,19 @@ pub enum ActionRunStatus {
     Exited,
     Failed,
     Stopped,
+    /// The `runs` row was left in `state='running'` because the previous
+    /// aione-cli process died (panic, OOM, SIGKILL) before `finish_run`
+    /// could record a terminal status. Reconciled to this status on the
+    /// next service start so the frontend can render it distinctly from a
+    /// live run. See `db::Database::reconcile_running_runs`.
+    Abandoned,
 }
 
 impl ActionRunStatus {
     pub fn is_terminal(&self) -> bool {
+        // Only `Running` is non-terminal. `Abandoned` is terminal because a
+        // reconciled row will never transition out of it — the only follow-up
+        // is for the user to start a new run.
         !matches!(self, Self::Running)
     }
 }
@@ -80,13 +130,34 @@ pub struct ActionRunMeta {
     pub exit_code: Option<i32>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// 已运行时长（秒），仅在 `status == Running` 时由 snapshot/heartbeat 实时
+    /// 计算填充。前端直接读取展示，避免依赖本地 setInterval 计算。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub uptime_secs: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionRunSnapshot {
     #[serde(flatten)]
     pub meta: ActionRunMeta,
-    pub logs: Vec<ActionRunEvent>,
+    /// `None` means the client asked for the list endpoint without logs and
+    /// should fetch full logs via `GET /api/action-runs/:id`. `Some(vec)`
+    /// returns at most the requested number of trailing events.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub logs: Option<Vec<ActionRunEvent>>,
+}
+
+/// 轻量级 heartbeat 帧：仅携带运行中 run 的元数据，**不**携带 logs。服务端在
+/// SSE 流中周期性地 yield 此帧，让前端"已运行 X"标签的秒级显示不需要依赖本地
+/// setInterval。
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionRunHeartbeat {
+    pub run_id: String,
+    pub action_id: String,
+    pub status: ActionRunStatus,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub uptime_secs: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,16 +192,35 @@ impl Default for ActionRunRequest {
 }
 
 impl ActionRunManager {
-    pub fn new(db: Database, terminal_log_lines: usize) -> Self {
+    /// Construct with explicit `LogRetention` knobs. Tests use this directly.
+    pub fn new(db: Database, retention: LogRetention) -> Self {
         let (all_sender, _) = broadcast::channel(1024);
         Self {
             runs: Arc::new(RwLock::new(HashMap::new())),
             active_by_action: Arc::new(RwLock::new(HashMap::new())),
-            terminal_log_lines: Arc::new(AtomicUsize::new(terminal_log_lines)),
+            terminal_log_lines: Arc::new(AtomicUsize::new(retention.lines)),
+            terminal_log_bytes_per_line: Arc::new(AtomicUsize::new(retention.bytes_per_line)),
+            terminal_log_bytes_per_run: Arc::new(AtomicUsize::new(retention.bytes_per_run)),
+            terminal_log_list_lines: Arc::new(AtomicUsize::new(retention.list_lines)),
             db,
             all_sender,
             runs_sender: None,
         }
+    }
+
+    /// Backward-compatible constructor used by tests that only care about the
+    /// line cap. Equivalent to `new(db, LogRetention { lines, ..defaults })`.
+    #[allow(dead_code)]
+    pub fn new_with_lines(db: Database, terminal_log_lines: usize) -> Self {
+        Self::new(
+            db,
+            LogRetention {
+                lines: terminal_log_lines,
+                bytes_per_line: 64 * 1024,
+                bytes_per_run: 1024 * 1024,
+                list_lines: 100,
+            },
+        )
     }
 
     /// Construct an `ActionRunManager` that also publishes lifecycle events
@@ -138,10 +228,10 @@ impl ActionRunManager {
     /// to wire `/api/runs/stream`; tests keep using `new` to avoid the dep.
     pub fn with_runs_sender(
         db: Database,
-        terminal_log_lines: usize,
+        retention: LogRetention,
         runs_sender: broadcast::Sender<crate::runs_event::RunsEvent>,
     ) -> Self {
-        let mut manager = Self::new(db, terminal_log_lines);
+        let mut manager = Self::new(db, retention);
         manager.runs_sender = Some(runs_sender);
         manager
     }
@@ -156,15 +246,34 @@ impl ActionRunManager {
         self.all_sender.subscribe()
     }
 
+    /// Atomically swap all log retention knobs and re-evict existing buffers
+    /// that exceed the new caps. Old single-knob setter kept for back-compat
+    /// with code paths that only update the line count.
+    pub async fn update_log_settings(&self, retention: LogRetention) {
+        self.terminal_log_lines
+            .store(retention.lines, Ordering::Relaxed);
+        self.terminal_log_bytes_per_line
+            .store(retention.bytes_per_line, Ordering::Relaxed);
+        self.terminal_log_bytes_per_run
+            .store(retention.bytes_per_run, Ordering::Relaxed);
+        self.terminal_log_list_lines
+            .store(retention.list_lines, Ordering::Relaxed);
+        let runs = self.runs.read().await.values().cloned().collect::<Vec<_>>();
+        for run in runs {
+            run.logs.lock().await.truncate(retention.lines);
+        }
+    }
+
+    /// Legacy single-knob setter retained for back-compat with code paths
+    /// that don't yet construct a full `LogRetention`. Prefer
+    /// `update_log_settings` for new callers.
+    #[allow(dead_code)]
     pub async fn set_terminal_log_lines(&self, terminal_log_lines: usize) {
         self.terminal_log_lines
             .store(terminal_log_lines, Ordering::Relaxed);
         let runs = self.runs.read().await.values().cloned().collect::<Vec<_>>();
         for run in runs {
-            let mut logs = run.logs.lock().await;
-            while logs.len() > terminal_log_lines {
-                logs.pop_front();
-            }
+            run.logs.lock().await.truncate(terminal_log_lines);
         }
     }
 
@@ -176,7 +285,7 @@ impl ActionRunManager {
         if let Some(run_id) = self.active_by_action.read().await.get(&action.id).cloned() {
             if let Some(existing) = self.runs.read().await.get(&run_id).cloned() {
                 if existing.meta.read().await.status == ActionRunStatus::Running {
-                    return Ok(snapshot(&existing).await);
+                    return Ok(snapshot(&existing, LogInclusion::Full).await);
                 }
             }
         }
@@ -226,9 +335,12 @@ impl ActionRunManager {
                 exit_code: None,
                 started_at: Utc::now(),
                 finished_at: None,
+                uptime_secs: None,
             }),
             logs: Mutex::new(VecDeque::new()),
             terminal_log_lines: Arc::clone(&self.terminal_log_lines),
+            terminal_log_bytes_per_line: Arc::clone(&self.terminal_log_bytes_per_line),
+            terminal_log_bytes_per_run: Arc::clone(&self.terminal_log_bytes_per_run),
             stdout: Mutex::new(String::new()),
             stderr: Mutex::new(String::new()),
             stop_tx: Mutex::new(Some(stop_tx)),
@@ -278,30 +390,102 @@ impl ActionRunManager {
             stderr_task,
             self.db.clone(),
             Arc::clone(&self.active_by_action),
+            Arc::clone(&self.runs),
         );
 
-        Ok(snapshot(&run).await)
+        Ok(snapshot(&run, LogInclusion::Full).await)
     }
 
-    pub async fn list(&self) -> Vec<ActionRunSnapshot> {
-        let runs = self.runs.read().await;
-        let mut snapshots = Vec::new();
-        for run in runs.values() {
-            snapshots.push(snapshot(run).await);
+    /// Snapshot every known run. `inclusion` controls how many log events are
+    /// embedded in each snapshot; the default for the list HTTP endpoint is
+    /// `LogInclusion::Tail(list_lines)` to keep payloads bounded.
+    ///
+    /// The in-memory `self.runs` HashMap only holds *running* runs — once a
+    /// run reaches a terminal state we persist it via `finish_persist_run`,
+    /// release the buffered stdout/stderr/logs, and remove the entry. To
+    /// keep `/api/action-runs` showing recent history, this method merges
+    /// the live in-memory runs with the most recent
+    /// `COMPLETED_HISTORY_LIMIT` rows from the `runs` table.
+    pub async fn list(&self, inclusion: LogInclusion) -> Vec<ActionRunSnapshot> {
+        let mut snapshots: Vec<ActionRunSnapshot> = Vec::new();
+        let mut live_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        {
+            let runs = self.runs.read().await;
+            for run in runs.values() {
+                let meta = run.meta.read().await;
+                live_ids.insert(meta.id.clone());
+                snapshots.push(snapshot(run, inclusion).await);
+            }
         }
+
+        // Pull recent history from SQLite. `command_id` is `None` so we span
+        // every action, matching the in-memory list semantics.
+        if let Ok(records) = self
+            .db
+            .list_runs(None, COMPLETED_HISTORY_LIMIT, usize::MAX)
+        {
+            for mut record in records {
+                // Drop records that are still live in memory — the in-memory
+                // copy is authoritative and has the most up-to-date logs.
+                if live_ids.contains(&record.id) {
+                    continue;
+                }
+                // Trim again here for completeness; `list_runs` already
+                // applies the configured cap when called from the HTTP layer,
+                // but the manager's internal callers may want to override.
+                record.trim_logs(usize::MAX);
+                snapshots.push(snapshot_from_record(&record, inclusion));
+            }
+        }
+
         snapshots.sort_by(|a, b| b.meta.started_at.cmp(&a.meta.started_at));
         snapshots
     }
 
-    pub async fn get(&self, run_id: &str) -> anyhow::Result<ActionRunSnapshot> {
-        let run = self
-            .runs
-            .read()
-            .await
-            .get(run_id)
-            .cloned()
+    /// Collect a lightweight heartbeat frame for every currently running run.
+    /// Used by `/api/action-runs/stream` to push a `running_tick` delta event
+    /// on a fixed cadence, so the frontend's "已运行 X" label can refresh
+    /// without spinning a client-side interval. `None` returned when there
+    /// are no running runs so callers can skip serializing/paying for an
+    /// empty payload.
+    pub async fn running_heartbeat(&self) -> Vec<ActionRunHeartbeat> {
+        let now = Utc::now();
+        let runs = self.runs.read().await;
+        let mut out = Vec::new();
+        for run in runs.values() {
+            let meta = run.meta.read().await;
+            if meta.status != ActionRunStatus::Running {
+                continue;
+            }
+            let uptime_secs = (now - meta.started_at).num_seconds().max(0);
+            out.push(ActionRunHeartbeat {
+                run_id: meta.id.clone(),
+                action_id: meta.action_id.clone(),
+                status: meta.status.clone(),
+                started_at: meta.started_at,
+                finished_at: meta.finished_at,
+                uptime_secs,
+            });
+        }
+        out
+    }
+
+    pub async fn get(
+        &self,
+        run_id: &str,
+        inclusion: LogInclusion,
+    ) -> anyhow::Result<ActionRunSnapshot> {
+        if let Some(run) = self.runs.read().await.get(run_id).cloned() {
+            return Ok(snapshot(&run, inclusion).await);
+        }
+        // Completed runs only live on disk; fall back to the SQLite record.
+        let mut record = self
+            .db
+            .get_run(run_id)?
             .ok_or_else(|| anyhow!("unknown action run `{run_id}`"))?;
-        Ok(snapshot(&run).await)
+        record.trim_logs(usize::MAX);
+        Ok(snapshot_from_record(&record, inclusion))
     }
 
     pub async fn stop(&self, run_id: &str) -> anyhow::Result<ActionRunSnapshot> {
@@ -317,7 +501,7 @@ impl ActionRunManager {
                 let _ = tx.send(());
             }
         }
-        Ok(snapshot(&run).await)
+        Ok(snapshot(&run, LogInclusion::Full).await)
     }
 
     pub async fn clear_logs(&self, run_id: &str) -> anyhow::Result<ActionRunSnapshot> {
@@ -331,7 +515,7 @@ impl ActionRunManager {
         run.logs.lock().await.clear();
         run.stdout.lock().await.clear();
         run.stderr.lock().await.clear();
-        Ok(snapshot(&run).await)
+        Ok(snapshot(&run, LogInclusion::Full).await)
     }
 
     pub async fn stop_action(&self, action_id: &str) -> anyhow::Result<()> {
@@ -461,6 +645,7 @@ fn spawn_waiter(
     stderr_task: tokio::task::JoinHandle<()>,
     db: Database,
     active_by_action: Arc<RwLock<HashMap<String, String>>>,
+    runs: Arc<RwLock<HashMap<String, Arc<ManagedActionRun>>>>,
 ) {
     tokio::spawn(async move {
         let (exit_code, stopped) = tokio::select! {
@@ -484,9 +669,11 @@ fn spawn_waiter(
         finish_persist_run(&run, db).await;
 
         let meta = run.meta.read().await.clone();
-        let mut active = active_by_action.write().await;
-        if active.get(&meta.action_id) == Some(&meta.id) {
-            active.remove(&meta.action_id);
+        {
+            let mut active = active_by_action.write().await;
+            if active.get(&meta.action_id) == Some(&meta.id) {
+                active.remove(&meta.action_id);
+            }
         }
 
         if stopped {
@@ -498,7 +685,28 @@ fn spawn_waiter(
             )
             .await;
         }
+
+        // 释放大字段并从 in-memory map 移除。后续读请求通过 `list` / `get`
+        // 会 fallback 到 `runs` SQLite 表读取完整 stdout/stderr/logs。
+        // 这是方案 C 的核心修复点：之前这两个 String 缓冲区会在每次 run 完
+        // 成后永久驻留内存，长时间运行后导致 OOM。
+        release_run_buffers(&run).await;
+        runs.write().await.remove(&meta.id);
     });
+}
+
+/// Drop the per-run stdout/stderr string buffers and the bounded log
+/// `VecDeque`. Called from `spawn_waiter` after the run has been persisted
+/// to SQLite and the SSE terminal event has been broadcast. Keeping the
+/// `meta` `RwLock` alive is fine — it's just a handful of small strings.
+async fn release_run_buffers(run: &Arc<ManagedActionRun>) {
+    run.stdout.lock().await.clear();
+    run.stdout.lock().await.shrink_to_fit();
+    run.stderr.lock().await.clear();
+    run.stderr.lock().await.shrink_to_fit();
+    let mut logs = run.logs.lock().await;
+    logs.clear();
+    logs.shrink_to_fit();
 }
 
 #[cfg(unix)]
@@ -582,8 +790,12 @@ async fn finish_run(run: &Arc<ManagedActionRun>, exit_code: i32, stopped: bool) 
 
 async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
     let meta = run.meta.read().await.clone();
-    let stdout = run.stdout.lock().await.clone();
-    let stderr = run.stderr.lock().await.clone();
+    // Take the in-memory buffers by value instead of cloning — `stdout` /
+    // `stderr` can be tens of MB for verbose actions and cloning just to
+    // hand them off to SQLite wastes both time and RSS. The caller is
+    // responsible for not re-reading the buffers after this point.
+    let stdout = std::mem::take(&mut *run.stdout.lock().await);
+    let stderr = std::mem::take(&mut *run.stderr.lock().await);
     let parsed = parser::parse_output(&crate::config::ParserDefinition::Raw, &stdout)
         .unwrap_or_else(|_| serde_json::json!({ "type": "raw", "text": stdout }));
     let status = meta.exit_code.unwrap_or(-1);
@@ -592,6 +804,10 @@ async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
         ActionRunStatus::Exited => "exited",
         ActionRunStatus::Failed => "failed",
         ActionRunStatus::Stopped => "stopped",
+        // `Abandoned` is only ever written by the startup reconciler, not
+        // from `finish_run`, so it's listed here defensively to keep the
+        // match exhaustive.
+        ActionRunStatus::Abandoned => "abandoned",
     };
     let response = RunResponse {
         id: meta.id.clone(),
@@ -645,6 +861,11 @@ async fn push_event(
     status: Option<ActionRunStatus>,
 ) {
     let meta = run.meta.read().await;
+    // Truncate the per-line payload if it exceeds the configured cap. Without
+    // this a single pathological stdout line (e.g. a Protobuf `Debug` dump) can
+    // blow past every other cap and inflate list payloads to tens of MB.
+    let bytes_per_line = run.terminal_log_bytes_per_line.load(Ordering::Relaxed);
+    let (data, was_truncated) = truncate_log_data(data, bytes_per_line);
     let event = ActionRunEvent {
         run_id: meta.id.clone(),
         action_id: meta.action_id.clone(),
@@ -659,10 +880,20 @@ async fn push_event(
     // rather than command output and should not appear as a `[status]` log line.
     if event.status.is_none() {
         let terminal_log_lines = run.terminal_log_lines.load(Ordering::Relaxed);
+        let bytes_per_run = run.terminal_log_bytes_per_run.load(Ordering::Relaxed);
         let mut logs = run.logs.lock().await;
         logs.push_back(event.clone());
         while logs.len() > terminal_log_lines {
             logs.pop_front();
+        }
+        // Evict oldest events until total bytes fit under the cap. Skipped
+        // when the cap is 0 (disabled) or the run is under the cap already.
+        if bytes_per_run > 0 {
+            let mut total: usize = logs.iter().map(event_byte_size).sum();
+            while total > bytes_per_run && !logs.is_empty() {
+                let evicted = logs.pop_front().expect("non-empty by guard");
+                total = total.saturating_sub(event_byte_size(&evicted));
+            }
         }
     }
     let _ = run.sender.send(event.clone());
@@ -670,12 +901,151 @@ async fn push_event(
     // see it too. Both channels are independent `broadcast::Sender`s backed by
     // cheap `Arc`s, so the double `send` is O(1).
     let _ = run.all_sender.send(event);
+    let _ = was_truncated; // future-proof: surface to subscribers when desired
 }
 
-async fn snapshot(run: &Arc<ManagedActionRun>) -> ActionRunSnapshot {
+/// UTF-8-safe hard cap. Returns the original string when it already fits,
+/// otherwise truncates to `cap` bytes on a char boundary and appends a marker.
+fn truncate_log_data(data: String, cap: usize) -> (String, bool) {
+    if cap == 0 || data.len() <= cap {
+        return (data, false);
+    }
+    let marker_len = TRUNCATE_MARKER.len();
+    if cap <= marker_len {
+        // Cap is so small that the marker alone does not fit — just hand back
+        // as many bytes as we can from a valid char boundary, no marker.
+        let mut end = cap;
+        while end > 0 && !data.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (data[..end].to_string(), true);
+    }
+    let mut end = cap - marker_len;
+    while end > 0 && !data.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + marker_len);
+    out.push_str(&data[..end]);
+    out.push_str(TRUNCATE_MARKER);
+    (out, true)
+}
+
+const TRUNCATE_MARKER: &str = "\n…[truncated]";
+
+fn event_byte_size(event: &ActionRunEvent) -> usize {
+    // Only the user-visible payload counts toward the per-run byte budget.
+    // Metadata (run_id / action_id / stream / kind / status) is part of the
+    // event envelope, not the operator-controllable "log volume".
+    event.data.len()
+}
+
+/// Default cap on how many completed runs `ActionRunManager::list` pulls
+/// from SQLite per call. Picked to comfortably cover the typical "recent
+/// activity" panel without dragging the full history into memory.
+const COMPLETED_HISTORY_LIMIT: i64 = 100;
+
+async fn snapshot(run: &Arc<ManagedActionRun>, inclusion: LogInclusion) -> ActionRunSnapshot {
+    let mut meta = run.meta.read().await.clone();
+    // 仅 running 状态的 snapshot 计算 uptime；终态 finished_at 已经把总时长
+    // 暴露给前端 / 历史记录，这里再带 uptime_secs 会冗余。
+    if meta.status == ActionRunStatus::Running {
+        let elapsed = (Utc::now() - meta.started_at).num_seconds();
+        meta.uptime_secs = Some(elapsed.max(0));
+    }
+    let logs = match inclusion {
+        LogInclusion::None => None,
+        LogInclusion::Full => Some(run.logs.lock().await.iter().cloned().collect()),
+        LogInclusion::Tail(n) => {
+            let guard = run.logs.lock().await;
+            let start = guard.len().saturating_sub(n.max(1));
+            Some(guard.iter().skip(start).cloned().collect())
+        }
+    };
+    ActionRunSnapshot { meta, logs }
+}
+
+/// Build an `ActionRunSnapshot` for a completed run that already lives on
+/// disk in the `runs` table. We only keep lightweight meta in memory for
+/// running runs; once `finish_persist_run` lands and the in-memory entry is
+/// released, the source of truth for the snapshot moves to SQLite. Logs are
+/// reconstructed by splitting the persisted `stdout`/`stderr` columns on
+/// `\n` boundaries — the `spawn_reader` writer always emits one log event
+/// per line, so a round-trip through SQLite is lossless except for the
+/// per-event `created_at` timestamp.
+fn snapshot_from_record(
+    record: &crate::db::RunRecord,
+    inclusion: LogInclusion,
+) -> ActionRunSnapshot {
+    let status = match record.state.as_str() {
+        "running" => ActionRunStatus::Running,
+        "stopped" => ActionRunStatus::Stopped,
+        "failed" => ActionRunStatus::Failed,
+        "abandoned" => ActionRunStatus::Abandoned,
+        // Treat any unknown terminal state as `exited` — the persistence
+        // layer only ever writes one of
+        // {running, exited, failed, stopped, abandoned}.
+        _ => ActionRunStatus::Exited,
+    };
+    let logs = match inclusion {
+        LogInclusion::None => None,
+        LogInclusion::Full | LogInclusion::Tail(_) => {
+            let stdout_lines: Vec<&str> = record.stdout.lines().collect();
+            let stderr_lines: Vec<&str> = record.stderr.lines().collect();
+            let total = stdout_lines.len() + stderr_lines.len();
+            let take = match inclusion {
+                LogInclusion::Full => total,
+                LogInclusion::Tail(n) => total.min(n.max(1)),
+                LogInclusion::None => 0,
+            };
+            let skip = total.saturating_sub(take);
+            let mut events: Vec<ActionRunEvent> = Vec::with_capacity(take);
+            let mut cursor = 0usize;
+            for line in stdout_lines.iter() {
+                if cursor >= skip {
+                    events.push(ActionRunEvent {
+                        run_id: record.id.clone(),
+                        action_id: record.command_id.clone(),
+                        kind: "log".to_string(),
+                        stream: "stdout".to_string(),
+                        data: (*line).to_string(),
+                        status: None,
+                        created_at: record.started_at,
+                    });
+                }
+                cursor += 1;
+            }
+            for line in stderr_lines.iter() {
+                if cursor >= skip {
+                    events.push(ActionRunEvent {
+                        run_id: record.id.clone(),
+                        action_id: record.command_id.clone(),
+                        kind: "log".to_string(),
+                        stream: "stderr".to_string(),
+                        data: (*line).to_string(),
+                        status: None,
+                        created_at: record.started_at,
+                    });
+                }
+                cursor += 1;
+            }
+            Some(events)
+        }
+    };
     ActionRunSnapshot {
-        meta: run.meta.read().await.clone(),
-        logs: run.logs.lock().await.iter().cloned().collect(),
+        meta: ActionRunMeta {
+            id: record.id.clone(),
+            action_id: record.command_id.clone(),
+            action_name: record.action_name.clone().unwrap_or_default(),
+            group: record.group.clone().unwrap_or_default(),
+            rendered_command: record.rendered_command.clone(),
+            cwd: record.cwd.as_ref().map(std::path::PathBuf::from),
+            status,
+            exit_code: Some(record.status),
+            started_at: record.started_at,
+            finished_at: record.finished_at,
+            uptime_secs: None,
+        },
+        logs,
     }
 }
 
@@ -704,7 +1074,7 @@ mod tests {
     #[tokio::test]
     async fn runs_shell_action_and_captures_logs() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new(
+        let manager = ActionRunManager::new_with_lines(
             Database::open(&dir.path().join("db.sqlite")).unwrap(),
             5000,
         );
@@ -721,13 +1091,14 @@ mod tests {
             finished.meta.exit_code,
             finished.logs
         );
-        assert!(finished.logs.iter().any(|event| event.data == "hello"));
+        let logs = finished.logs.as_ref().expect("full inclusion returns logs");
+        assert!(logs.iter().any(|event| event.data == "hello"));
     }
 
     #[tokio::test]
     async fn stops_running_action() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new(
+        let manager = ActionRunManager::new_with_lines(
             Database::open(&dir.path().join("db.sqlite")).unwrap(),
             5000,
         );
@@ -752,7 +1123,7 @@ mod tests {
             heartbeat.display(),
             pidfile.display()
         );
-        let manager = ActionRunManager::new(
+        let manager = ActionRunManager::new_with_lines(
             Database::open(&dir.path().join("db.sqlite")).unwrap(),
             5000,
         );
@@ -788,19 +1159,19 @@ mod tests {
         status: ActionRunStatus,
     ) -> ActionRunSnapshot {
         for _ in 0..50 {
-            let snapshot = manager.get(run_id).await.unwrap();
+            let snapshot = manager.get(run_id, LogInclusion::Full).await.unwrap();
             if snapshot.meta.status == status {
                 return snapshot;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        manager.get(run_id).await.unwrap()
+        manager.get(run_id, LogInclusion::Full).await.unwrap()
     }
 
     #[tokio::test]
     async fn subscribe_all_receives_status_events_for_every_run() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new(
+        let manager = ActionRunManager::new_with_lines(
             Database::open(&dir.path().join("db.sqlite")).unwrap(),
             5000,
         );
@@ -847,7 +1218,16 @@ mod tests {
         let db = Database::open(&dir.path().join("db.sqlite")).unwrap();
         let runs = RunsManager::new();
         let mut rx = runs.subscribe();
-        let manager = ActionRunManager::with_runs_sender(db.clone(), 5000, runs.sender_clone());
+        let manager = ActionRunManager::with_runs_sender(
+            db.clone(),
+            LogRetention {
+                lines: 5000,
+                bytes_per_line: 64 * 1024,
+                bytes_per_run: 1024 * 1024,
+                list_lines: 100,
+            },
+            runs.sender_clone(),
+        );
 
         let started = manager
             .run(action("echo runs-event"), ActionRunRequest::default())
@@ -875,5 +1255,271 @@ mod tests {
             }
         }
         assert!(saw_added, "runs_sender never received Added event");
+    }
+
+    #[test]
+    fn truncate_log_data_is_noop_when_under_cap() {
+        let (out, truncated) = truncate_log_data("hello".into(), 64);
+        assert_eq!(out, "hello");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn truncate_log_data_marks_oversize_lines() {
+        let huge = "a".repeat(10_000);
+        let (out, truncated) = truncate_log_data(huge, 100);
+        assert!(truncated);
+        assert!(out.len() <= 100 + TRUNCATE_MARKER.len());
+        assert!(out.ends_with(TRUNCATE_MARKER));
+    }
+
+    #[test]
+    fn truncate_log_data_is_utf8_safe() {
+        // Each "�" is 4 bytes. With cap=5 we'd slice mid-codepoint; verify
+        // we land on a char boundary instead.
+        let emoji = "🦀".repeat(10); // 40 bytes
+        let (out, truncated) = truncate_log_data(emoji, 5);
+        assert!(truncated);
+        assert!(out.starts_with("🦀"));
+    }
+
+    #[test]
+    fn log_inclusion_from_query_defaults_to_tail() {
+        let inclusion = LogInclusion::from_query(None, 50);
+        assert_eq!(inclusion, LogInclusion::Tail(50));
+    }
+
+    #[test]
+    fn log_inclusion_from_query_recognises_none_and_full() {
+        assert_eq!(LogInclusion::from_query(Some("none"), 50), LogInclusion::None);
+        assert_eq!(LogInclusion::from_query(Some("FULL"), 50), LogInclusion::Full);
+        assert_eq!(LogInclusion::from_query(Some("off"), 50), LogInclusion::None);
+    }
+
+    #[tokio::test]
+    async fn list_respects_log_inclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ActionRunManager::new(
+            Database::open(&dir.path().join("db.sqlite")).unwrap(),
+            LogRetention {
+                lines: 100,
+                bytes_per_line: 1024,
+                bytes_per_run: 64 * 1024,
+                list_lines: 100,
+            },
+        );
+        // Push a handful of events directly into a managed run by going through
+        // `run` to create the meta, then `push_event` to fill logs. We use
+        // a long-running command so the entry stays in `self.runs` while we
+        // mutate it (a `true`-only command races against the cleanup path).
+        let started = manager
+            .run(action("sleep 5"), ActionRunRequest::default())
+            .await
+            .unwrap();
+        let live_run = manager
+            .runs
+            .read()
+            .await
+            .get(&started.meta.id)
+            .cloned()
+            .expect("sleep run stays in self.runs until stopped");
+        for i in 0..10 {
+            push_event(&live_run, "stdout", format!("line-{i}"), None).await;
+        }
+        let none = manager.list(LogInclusion::None).await;
+        let tail = manager.list(LogInclusion::Tail(3)).await;
+        let full = manager.list(LogInclusion::Full).await;
+        // Stop the run so the spawned child doesn't leak into other tests.
+        let _ = manager.stop(&started.meta.id).await;
+
+        assert_eq!(none.len(), 1);
+        assert!(none[0].logs.is_none(), "None inclusion must omit logs field");
+
+        let logs = tail[0].logs.as_ref().expect("tail returns logs");
+        assert_eq!(logs.len(), 3);
+        assert_eq!(logs.first().unwrap().data, "line-7");
+        assert_eq!(logs.last().unwrap().data, "line-9");
+
+        let logs = full[0].logs.as_ref().expect("full returns logs");
+        assert_eq!(logs.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn push_event_truncates_oversize_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ActionRunManager::new(
+            Database::open(&dir.path().join("db.sqlite")).unwrap(),
+            LogRetention {
+                lines: 100,
+                bytes_per_line: 32,
+                bytes_per_run: 1024 * 1024,
+                list_lines: 100,
+            },
+        );
+        // Long-running so the in-memory entry stays put while we mutate it.
+        let started = manager
+            .run(action("sleep 5"), ActionRunRequest::default())
+            .await
+            .unwrap();
+        let huge = "x".repeat(2048);
+        let live_run = manager
+            .runs
+            .read()
+            .await
+            .get(&started.meta.id)
+            .cloned()
+            .expect("sleep run stays in self.runs until stopped");
+        push_event(&live_run, "stdout", huge.clone(), None).await;
+        // Stop the run to free the manager and avoid leaking the spawned
+        // child into other tests sharing the process.
+        let _ = manager.stop(&started.meta.id).await;
+        let snap = manager
+            .get(&started.meta.id, LogInclusion::Full)
+            .await
+            .unwrap();
+        let logs = snap.logs.expect("logs present");
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].data.len() < huge.len());
+        assert!(logs[0].data.ends_with(TRUNCATE_MARKER));
+    }
+
+    #[tokio::test]
+    async fn push_event_evicts_oldest_when_run_bytes_exceeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ActionRunManager::new(
+            Database::open(&dir.path().join("db.sqlite")).unwrap(),
+            LogRetention {
+                lines: 1000,
+                bytes_per_line: 1024 * 1024,
+                bytes_per_run: 64, // very small to force eviction
+                list_lines: 100,
+            },
+        );
+        // Use a long-running command so the run stays in `self.runs` long
+        // enough for the test to push events into it. The `true`-only form
+        // raced against `spawn_waiter` removing the entry.
+        let started = manager
+            .run(action("sleep 5"), ActionRunRequest::default())
+            .await
+            .unwrap();
+        let run = manager
+            .runs
+            .read()
+            .await
+            .get(&started.meta.id)
+            .cloned()
+            .expect("sleep run stays in self.runs until stopped");
+        for i in 0..5 {
+            push_event(&run, "stdout", format!("line-{i}-payload"), None).await;
+        }
+        // Stop the run to free the manager and avoid leaking the spawned
+        // child into other tests sharing the process.
+        let _ = manager.stop(&started.meta.id).await;
+        let snap = manager.get(&started.meta.id, LogInclusion::Full).await.unwrap();
+        let logs = snap.logs.expect("logs present");
+        assert!(logs.len() < 5, "eviction should drop oldest lines");
+        assert_eq!(
+            logs.last().unwrap().data,
+            "line-4-payload",
+            "newest line must be retained"
+        );
+    }
+
+    /// Regression for the OOM observed after several days of uptime: a
+    /// completed run must NOT stay resident in `self.runs`. The SQLite row
+    /// remains the source of truth for `list`/`get`.
+    #[tokio::test]
+    async fn completed_run_is_released_from_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ActionRunManager::new(
+            Database::open(&dir.path().join("db.sqlite")).unwrap(),
+            LogRetention {
+                lines: 100,
+                bytes_per_line: 64 * 1024,
+                bytes_per_run: 1024 * 1024,
+                list_lines: 100,
+            },
+        );
+        let started = manager
+            .run(action("echo done"), ActionRunRequest::default())
+            .await
+            .unwrap();
+        let id = started.meta.id.clone();
+        let _ = wait_for_status(&manager, &id, ActionRunStatus::Exited).await;
+
+        // `wait_for_status` returns once `get` reports a terminal status, but
+        // `spawn_waiter` releases the in-memory entry slightly later (after
+        // the SQLite `finish_run` write and the SSE terminal event). Poll a
+        // few more times so we observe the steady state rather than racing
+        // the cleanup task.
+        let mut released = false;
+        for _ in 0..50 {
+            if manager.runs.read().await.get(&id).is_none() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            released,
+            "completed run should be removed from in-memory map"
+        );
+
+        // The SQLite-backed fallback must still surface the run with logs.
+        let snap = manager
+            .get(&id, LogInclusion::Full)
+            .await
+            .expect("completed run should still be queryable via SQLite");
+        assert_eq!(snap.meta.status, ActionRunStatus::Exited);
+        let logs = snap.logs.expect("logs reconstructed from SQLite");
+        assert!(
+            logs.iter().any(|event| event.data == "done"),
+            "log line must round-trip through SQLite"
+        );
+    }
+
+    /// `list` merges the live in-memory running runs with the most recent
+    /// completed runs from SQLite, sorted by `started_at` desc.
+    #[tokio::test]
+    async fn list_merges_running_with_recent_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ActionRunManager::new(
+            Database::open(&dir.path().join("db.sqlite")).unwrap(),
+            LogRetention {
+                lines: 100,
+                bytes_per_line: 64 * 1024,
+                bytes_per_run: 1024 * 1024,
+                list_lines: 100,
+            },
+        );
+
+        // Kick off two short-lived runs and wait for both to finish.
+        let first = manager
+            .run(action("echo first"), ActionRunRequest::default())
+            .await
+            .unwrap();
+        let _ = wait_for_status(&manager, &first.meta.id, ActionRunStatus::Exited).await;
+        let second = manager
+            .run(action("echo second"), ActionRunRequest::default())
+            .await
+            .unwrap();
+        let _ = wait_for_status(&manager, &second.meta.id, ActionRunStatus::Exited).await;
+
+        let listed = manager.list(LogInclusion::None).await;
+        let ids: Vec<String> = listed.iter().map(|s| s.meta.id.clone()).collect();
+        assert!(
+            ids.contains(&first.meta.id),
+            "completed run from SQLite must appear"
+        );
+        assert!(
+            ids.contains(&second.meta.id),
+            "completed run from SQLite must appear"
+        );
+
+        // Both must be in a terminal state (regression: live-only listing
+        // would drop these after `runs.write().await.remove`).
+        for snap in &listed {
+            assert_ne!(snap.meta.status, ActionRunStatus::Running);
+        }
     }
 }

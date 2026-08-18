@@ -11,7 +11,7 @@ export type ActionDefinition = {
   command: string
 }
 
-export type ActionRunStatus = 'running' | 'exited' | 'failed' | 'stopped'
+export type ActionRunStatus = 'running' | 'exited' | 'failed' | 'stopped' | 'abandoned'
 export type ActionStatusFilter = ActionRunStatus | 'not_run'
 export type ActivePanel = 'actions' | 'pm2' | 'probe' | `term-grid:${string}`
 export type ToastTone = 'success' | 'error'
@@ -24,7 +24,11 @@ export type ToastMessage = {
 
 export type AppSettings = {
   terminal_log_lines: number
+  terminal_log_bytes_per_line: number
+  terminal_log_bytes_per_run: number
+  terminal_log_list_lines: number
   probe_retention_days: number
+  runs_retention_days: number
   pm2_poll_interval_secs: number
   term_grid_poll_interval_secs: number
 }
@@ -77,7 +81,12 @@ export type ActionRun = {
   exit_code?: number
   started_at: string
   finished_at?: string
-  logs: ActionRunEvent[]
+  /** 已运行秒数。仅在 status === 'running' 时由服务端 snapshot / heartbeat
+   *  实时计算并填充，前端直接读取展示。 */
+  uptime_secs?: number
+  /** May be omitted entirely when the list endpoint was called with
+   *  `include_logs=none`. Callers should treat undefined as "not requested". */
+  logs?: ActionRunEvent[]
 }
 
 export type ActionHistoryRecord = {

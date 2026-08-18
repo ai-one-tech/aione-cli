@@ -11,7 +11,7 @@ import Trash2 from 'lucide-react/dist/esm/icons/trash-2'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
-import { isScrolledToBottom, pm2LogClassName, scrollElementToBottom, stripAnsi } from '../../lib/logs'
+import { isBlankLogLine, isScrolledToBottom, pm2LogClassName, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import { formatBytes, formatUptime, pm2Tone } from '../../lib/pm2'
 import type { Pm2LogEvent, Pm2Process } from '../../types'
 import { statusLabel, useI18n } from '../../i18n'
@@ -55,7 +55,12 @@ export function Pm2ProcessCard({
             pm_id: {process.id} · namespace: {process.namespace || 'default'}
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-2">
+          {process.uptime ? (
+            <span className="text-xs font-medium text-primary tabular-nums">
+              {t('pm2.uptime')}: {formatUptime(process.uptime)}
+            </span>
+          ) : null}
           <Badge tone={pm2Tone(process.status)}>{statusLabel(t, process.status)}</Badge>
           <Button
             variant="ghost"
@@ -73,11 +78,8 @@ export function Pm2ProcessCard({
         <p className="truncate">{t('pm2.cpu')}: {process.cpu.toFixed(1)}%</p>
         <p className="truncate">{t('pm2.memory')}: {formatBytes(process.memory)}</p>
         <p className="truncate">{t('pm2.restarts')}: {process.restarts}</p>
-        <p className="truncate">{t('pm2.uptime')}: {formatUptime(process.uptime)}</p>
-        <p className="truncate sm:col-span-2">{t('pm2.namespace')}: {process.namespace || 'default'}</p>
         <p className="truncate sm:col-span-2">cwd: {process.cwd || '-'}</p>
         <p className="truncate sm:col-span-2">{t('pm2.script')}: {process.script || '-'}</p>
-        <p className="truncate sm:col-span-2">{t('pm2.interpreter')}: {process.interpreter || '-'}</p>
       </div>
 
       <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -151,12 +153,14 @@ export function Pm2ProcessCard({
           <span className="text-slate-400">{t('action.lastLogLines', { count: logLineLimit })}</span>
         </div>
         {logs.length ? (
-          logs.map((event, index) => (
-            <div key={`${event.stream}-${index}`} className={pm2LogClassName(event.stream)}>
-              <span className="text-slate-500">[{event.stream}] </span>
-              {stripAnsi(event.data)}
-            </div>
-          ))
+          logs
+            .filter((event) => !isBlankLogLine(event.data))
+            .map((event, index) => (
+              <div key={`${event.stream}-${index}`} className={pm2LogClassName(event.stream)}>
+                <span className="text-slate-500">[{event.stream}] </span>
+                {stripAnsi(event.data)}
+              </div>
+            ))
         ) : (
           <p className="text-slate-500">{t('pm2.waitingLogs')}</p>
         )}

@@ -1,7 +1,7 @@
 import type { ActionDefinition, ActionFormState, ActionRunStatus, ActionStatusFilter } from '../types'
 import { emptyForm } from '../types'
 
-export const statusFilters: ActionStatusFilter[] = ['not_run', 'running', 'exited', 'failed', 'stopped']
+export const statusFilters: ActionStatusFilter[] = ['not_run', 'running', 'exited', 'failed', 'stopped', 'abandoned']
 
 export function groupName(group?: string) {
   return group?.trim() || 'default'
@@ -52,6 +52,11 @@ export function statusTone(status: ActionRunStatus | 'not_run') {
   if (status === 'exited') return 'success'
   if (status === 'failed') return 'danger'
   if (status === 'stopped') return 'warning'
+  // Abandoned: not an error, not a success — aione lost control of the
+  // child after a hard restart. Render it as a neutral disabled tone so
+  // users see it as "this is historical, the service no longer tracks it"
+  // rather than a live failure.
+  if (status === 'abandoned') return 'default'
   return 'default'
 }
 

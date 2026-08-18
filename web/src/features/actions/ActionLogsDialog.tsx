@@ -26,14 +26,14 @@ export function ActionLogsDialog({
 }) {
   const { language, t } = useI18n()
   const logRef = useRef<HTMLDivElement | null>(null)
-  const logs = run?.logs.slice(-logLineLimit) ?? []
+  const logs = run?.logs?.slice(-logLineLimit) ?? []
   const hasLogs = Boolean(logs.length)
 
   useLayoutEffect(() => {
     if (!open) return
     const frame = requestAnimationFrame(() => scrollElementToBottom(logRef.current))
     return () => cancelAnimationFrame(frame)
-  }, [open, run?.id, run?.logs.length])
+  }, [open, run?.id, run?.logs?.length])
 
   return (
     <Dialog
