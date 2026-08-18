@@ -43,8 +43,45 @@ pub struct AppConfig {
 pub struct AppSettings {
     #[serde(default = "default_terminal_log_lines")]
     pub terminal_log_lines: usize,
+    /// Per-line byte cap. Any single log event whose `data` exceeds this is
+    /// truncated before being stored or broadcast. Defends against pathological
+    /// output (e.g. Protobuf `Debug` dumps) that would otherwise blow up the
+    /// list endpoint payload.
+    #[serde(default = "default_terminal_log_bytes_per_line")]
+    pub terminal_log_bytes_per_line: usize,
+    /// Total byte cap across all retained log events for a single run. Once
+    /// exceeded, the oldest events are dropped first.
+    #[serde(default = "default_terminal_log_bytes_per_run")]
+    pub terminal_log_bytes_per_run: usize,
+    /// Number of trailing log lines returned by `GET /api/action-runs` for each
+    /// run. Set to 0 to omit `logs` entirely from list responses (clients can
+    /// still fetch full logs via `GET /api/action-runs/:id`).
+    #[serde(default = "default_terminal_log_list_lines")]
+    pub terminal_log_list_lines: usize,
     #[serde(default = "default_probe_retention_days")]
     pub probe_retention_days: u32,
+    /// Number of days to keep `runs` rows in SQLite before the periodic
+    /// cleanup task prunes them. Lower bound 1. Defaults to 7. This only
+    /// affects on-disk retention; in-memory action runs are still released as
+    /// soon as the child process exits (see `action::finish_run`).
+    #[serde(default = "default_runs_retention_days")]
+    pub runs_retention_days: u32,
+    /// Grace window in seconds for the startup orphan reconciler.
+    ///
+    /// After a hard service restart (panic/OOM/SIGKILL) any `runs` row left
+    /// in `state='running'` belongs to a child process aione no longer
+    /// controls. On startup the service marks such rows as `abandoned`
+    /// (`see db::Database::reconcile_running_runs`).
+    ///
+    /// `runs_reconcile_grace_secs = 0` (the default) reclaims every leftover
+    /// `running` row immediately. A small positive value (e.g. a few seconds)
+    /// lets the reconciler skip rows that started inside the window, in case
+    /// a sibling process managed to restart aione before the orphan sweep
+    /// caught up. **Use 0 unless you have a specific reason otherwise** —
+    /// keeping a `running` row for which aione has lost its handle only
+    /// misleads the frontend UI.
+    #[serde(default = "default_runs_reconcile_grace_secs")]
+    pub runs_reconcile_grace_secs: u64,
     /// How often the `Pm2Manager` reconcile task runs `pm2 jlist` to detect
     /// processes that were killed or restarted outside of aione-cli. Lower =
     /// faster detection, higher CPU. Default 30s.
@@ -60,7 +97,12 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             terminal_log_lines: default_terminal_log_lines(),
+            terminal_log_bytes_per_line: default_terminal_log_bytes_per_line(),
+            terminal_log_bytes_per_run: default_terminal_log_bytes_per_run(),
+            terminal_log_list_lines: default_terminal_log_list_lines(),
             probe_retention_days: default_probe_retention_days(),
+            runs_retention_days: default_runs_retention_days(),
+            runs_reconcile_grace_secs: default_runs_reconcile_grace_secs(),
             pm2_poll_interval_secs: default_pm2_poll_interval_secs(),
             term_grid_poll_interval_secs: default_term_grid_poll_interval_secs(),
         }
@@ -68,11 +110,27 @@ impl Default for AppSettings {
 }
 
 pub fn default_terminal_log_lines() -> usize {
-    5000
+    100
+}
+
+pub fn default_terminal_log_bytes_per_line() -> usize {
+    64 * 1024 // 64 KiB per single log event
+}
+
+pub fn default_terminal_log_bytes_per_run() -> usize {
+    1024 * 1024 // 1 MiB total per run
+}
+
+pub fn default_terminal_log_list_lines() -> usize {
+    100
 }
 
 pub fn default_probe_retention_days() -> u32 {
     14
+}
+
+pub fn default_runs_retention_days() -> u32 {
+    7
 }
 
 pub fn default_pm2_poll_interval_secs() -> u64 {
@@ -81,6 +139,10 @@ pub fn default_pm2_poll_interval_secs() -> u64 {
 
 pub fn default_term_grid_poll_interval_secs() -> u64 {
     10
+}
+
+pub fn default_runs_reconcile_grace_secs() -> u64 {
+    0
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

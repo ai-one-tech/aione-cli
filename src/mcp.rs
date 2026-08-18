@@ -234,7 +234,19 @@ struct ActionRunListArgs {
 
 async fn tool_action_run_list(state: &AppState, args: Value) -> anyhow::Result<Value> {
     let args: ActionRunListArgs = parse_args_default(args)?;
-    let runs = state.inner.action_runs.list().await;
+    let list_lines = state
+        .inner
+        .config
+        .read()
+        .await
+        .settings
+        .terminal_log_list_lines
+        .max(1);
+    let runs = state
+        .inner
+        .action_runs
+        .list(crate::action::LogInclusion::Tail(list_lines))
+        .await;
     let filtered: Vec<_> = runs
         .into_iter()
         .filter(|run| {
@@ -261,11 +273,19 @@ async fn tool_action_run_restart(state: &AppState, args: Value) -> anyhow::Resul
     let args: RunIdArgs =
         serde_json::from_value(args).context("invalid action_run_restart arguments")?;
     let run_id = args.run_id;
-    let old = state.inner.action_runs.get(&run_id).await?;
+    let old = state
+        .inner
+        .action_runs
+        .get(&run_id, crate::action::LogInclusion::Full)
+        .await?;
     let action_id = old.meta.action_id.clone();
     let _ = state.inner.action_runs.stop(&run_id).await?;
     for _ in 0..20 {
-        let current = state.inner.action_runs.get(&run_id).await?;
+        let current = state
+            .inner
+            .action_runs
+            .get(&run_id, crate::action::LogInclusion::Full)
+            .await?;
         if current.meta.status != ActionRunStatus::Running {
             break;
         }

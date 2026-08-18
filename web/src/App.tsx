@@ -31,7 +31,7 @@ import { TermGridLinkDialog } from './features/term-grid/TermGridLinkDialog'
 import { TermGridModulePage } from './features/term-grid/TermGridModulePage'
 import { actionMatchesSearch, actionPayload, formFromAction, groupName } from './lib/actions'
 import { translate, useI18n, type Language } from './i18n'
-import { api, apiUrl, authStatus, login, logout, mcpInfo } from './lib/api'
+import { api, apiUrl, authStatus, login, logout } from './lib/api'
 import { scrollElementToBottom } from './lib/logs'
 import { moduleForActivePanel, resolveTermGridPanel, termGridLinkId } from './lib/navigation'
 import { pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
@@ -64,7 +64,7 @@ const emptyTermGridLinks: TermGridLink[] = []
 const emptyTermGridActions: ActionDefinition[] = []
 const emptyProbeEvents: ProbeEvent[] = []
 const probePageSize = 100
-const defaultTerminalLogLines = 5000
+const defaultTerminalLogLines = 100
 const activePanelStorageKey = 'aione-cli-active-panel'
 const panelScrollPositionsStorageKey = 'aione-cli-panel-scroll-positions'
 
@@ -140,7 +140,8 @@ export function App() {
   })
   const runsQuery = useQuery({
     queryKey: ['action-runs'],
-    queryFn: ({ signal }) => api<ActionRun[]>('/api/action-runs', { signal }),
+    queryFn: ({ signal }) =>
+      api<ActionRun[]>('/api/action-runs?include_logs=summary', { signal }),
     enabled: isAuthenticated,
   })
   // Replace the prior 2s polling with a global SSE stream. The snapshot frame
@@ -160,7 +161,8 @@ export function App() {
       delta: (raw) => {
         if (typeof raw !== 'object' || raw === null) return
         const event = raw as ActionRunEvent
-        switch (event.kind) {
+        const kind = (raw as { kind?: unknown }).kind
+        switch (kind) {
           case 'status':
             // Lifecycle changed — refresh the list to pull authoritative meta.
             void queryClient.invalidateQueries({ queryKey: ['action-runs'] })
@@ -174,10 +176,40 @@ export function App() {
             queryClient.setQueryData<ActionRun[]>(['action-runs'], (prev) =>
               (prev ?? []).map((run) => {
                 if (run.id !== event.run_id) return run
-                const next = run.logs.concat(event)
+                const next = (run.logs ?? []).concat(event)
                 return next.length > cap
                   ? { ...run, logs: next.slice(next.length - cap) }
                   : { ...run, logs: next }
+              }),
+            )
+            break
+          }
+          case 'running_tick': {
+            // 服务端 heartbeat：仅携带运行中 run 的轻量 meta，不含 logs。
+            // 直接 merge 到 cache 对应 run，仅覆盖 uptime_secs / status 等
+            // 元数据，保留 logs 不变。
+            const tick = raw as {
+              run_id?: unknown
+              status?: unknown
+              started_at?: unknown
+              finished_at?: unknown
+              uptime_secs?: unknown
+            }
+            const runId = typeof tick.run_id === 'string' ? tick.run_id : null
+            const uptime = typeof tick.uptime_secs === 'number' ? tick.uptime_secs : null
+            if (!runId || uptime === null) return
+            queryClient.setQueryData<ActionRun[]>(['action-runs'], (prev) =>
+              (prev ?? []).map((run) => {
+                if (run.id !== runId) return run
+                return {
+                  ...run,
+                  status: (tick.status as ActionRun['status']) ?? run.status,
+                  started_at: typeof tick.started_at === 'string' ? tick.started_at : run.started_at,
+                  finished_at: typeof tick.finished_at === 'string'
+                    ? tick.finished_at
+                    : run.finished_at,
+                  uptime_secs: uptime,
+                }
               }),
             )
             break
@@ -232,11 +264,6 @@ export function App() {
     1,
     settingsQuery.data?.terminal_log_lines ?? defaultTerminalLogLines,
   )
-  const mcpInfoQuery = useQuery({
-    queryKey: ['mcp-info'],
-    queryFn: ({ signal }) => mcpInfo(signal),
-    enabled: isAuthenticated,
-  })
   const termGridLinksQuery = useQuery({
     queryKey: ['term-grid-links'],
     queryFn: ({ signal }) => api<TermGridLink[]>('/api/term-grid/links', { signal }),
@@ -449,8 +476,12 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [skillsOpen, setSkillsOpen] = useState(false)
   const [toolsIntegrationOpen, setToolsIntegrationOpen] = useState(false)
-  const [terminalLogLinesInput, setTerminalLogLinesInput] = useState('5000')
+  const [terminalLogLinesInput, setTerminalLogLinesInput] = useState('100')
+  const [terminalLogBytesPerLineInput, setTerminalLogBytesPerLineInput] = useState('65536')
+  const [terminalLogBytesPerRunInput, setTerminalLogBytesPerRunInput] = useState('1048576')
+  const [terminalLogListLinesInput, setTerminalLogListLinesInput] = useState('100')
   const [probeRetentionDaysInput, setProbeRetentionDaysInput] = useState('14')
+  const [runsRetentionDaysInput, setRunsRetentionDaysInput] = useState('7')
   const [pm2PollIntervalSecsInput, setPm2PollIntervalSecsInput] = useState('30')
   const [termGridPollIntervalSecsInput, setTermGridPollIntervalSecsInput] = useState('10')
   const [languageInput, setLanguageInput] = useState<Language>(language)
@@ -772,12 +803,20 @@ export function App() {
   const updateSettingsMutation = useMutation({
     mutationFn: ({
       terminalLogLines,
+      terminalLogBytesPerLine,
+      terminalLogBytesPerRun,
+      terminalLogListLines,
       probeRetentionDays,
+      runsRetentionDays,
       pm2PollIntervalSecs,
       termGridPollIntervalSecs,
     }: {
       terminalLogLines: number
+      terminalLogBytesPerLine: number
+      terminalLogBytesPerRun: number
+      terminalLogListLines: number
       probeRetentionDays: number
+      runsRetentionDays: number
       pm2PollIntervalSecs: number
       termGridPollIntervalSecs: number
       language: Language
@@ -786,7 +825,11 @@ export function App() {
         method: 'PUT',
         body: JSON.stringify({
           terminal_log_lines: terminalLogLines,
+          terminal_log_bytes_per_line: terminalLogBytesPerLine,
+          terminal_log_bytes_per_run: terminalLogBytesPerRun,
+          terminal_log_list_lines: terminalLogListLines,
           probe_retention_days: probeRetentionDays,
+          runs_retention_days: runsRetentionDays,
           pm2_poll_interval_secs: pm2PollIntervalSecs,
           term_grid_poll_interval_secs: termGridPollIntervalSecs,
         }),
@@ -876,7 +919,7 @@ export function App() {
   const actionLogScrollKey = visibleActions
     .map((action) => {
       const run = latestRun(action.id)
-      return `${action.id}:${run?.id ?? ''}:${run?.logs.length ?? 0}`
+      return `${action.id}:${run?.id ?? ''}:${run?.logs?.length ?? 0}`
     })
     .join('|')
   const pm2LogScrollKey = visiblePm2Processes
@@ -1025,7 +1068,17 @@ export function App() {
   function openSettings() {
     setSettingsError(null)
     setTerminalLogLinesInput(String(terminalLogLines))
+    setTerminalLogBytesPerLineInput(
+      String(settingsQuery.data?.terminal_log_bytes_per_line ?? 65536),
+    )
+    setTerminalLogBytesPerRunInput(
+      String(settingsQuery.data?.terminal_log_bytes_per_run ?? 1048576),
+    )
+    setTerminalLogListLinesInput(String(settingsQuery.data?.terminal_log_list_lines ?? 100))
     setProbeRetentionDaysInput(String(probeRetentionDays))
+    setRunsRetentionDaysInput(
+      String(settingsQuery.data?.runs_retention_days ?? 7),
+    )
     setPm2PollIntervalSecsInput(String(settingsQuery.data?.pm2_poll_interval_secs ?? 30))
     setTermGridPollIntervalSecsInput(String(settingsQuery.data?.term_grid_poll_interval_secs ?? 10))
     setLanguageInput(language)
@@ -1073,6 +1126,11 @@ export function App() {
       setSettingsError(t('settings.invalidProbeRetentionDays'))
       return
     }
+    const runsRetentionDays = Number(runsRetentionDaysInput)
+    if (!Number.isSafeInteger(runsRetentionDays) || runsRetentionDays < 1) {
+      setSettingsError(t('settings.invalidRunsRetentionDays'))
+      return
+    }
     const pm2Interval = Number(pm2PollIntervalSecsInput)
     if (!Number.isSafeInteger(pm2Interval) || pm2Interval < 1) {
       setSettingsError(t('settings.invalidPm2PollInterval'))
@@ -1083,10 +1141,29 @@ export function App() {
       setSettingsError(t('settings.invalidTermGridPollInterval'))
       return
     }
+    const bytesPerLine = Number(terminalLogBytesPerLineInput)
+    if (!Number.isSafeInteger(bytesPerLine) || bytesPerLine < 1) {
+      setSettingsError(t('settings.invalidLogBytesPerLine'))
+      return
+    }
+    const bytesPerRun = Number(terminalLogBytesPerRunInput)
+    if (!Number.isSafeInteger(bytesPerRun) || bytesPerRun < 1) {
+      setSettingsError(t('settings.invalidLogBytesPerRun'))
+      return
+    }
+    const listLines = Number(terminalLogListLinesInput)
+    if (!Number.isSafeInteger(listLines) || listLines < 1) {
+      setSettingsError(t('settings.invalidLogListLines'))
+      return
+    }
     setSettingsError(null)
     updateSettingsMutation.mutate({
       terminalLogLines: value,
+      terminalLogBytesPerLine: bytesPerLine,
+      terminalLogBytesPerRun: bytesPerRun,
+      terminalLogListLines: listLines,
       probeRetentionDays: retentionDays,
+      runsRetentionDays,
       pm2PollIntervalSecs: pm2Interval,
       termGridPollIntervalSecs: termGridInterval,
       language: languageInput,
@@ -1180,7 +1257,7 @@ export function App() {
   return (
     <main className="flex h-screen flex-col overflow-hidden bg-background text-foreground transition-colors duration-300">
       <ToastStack toasts={toasts} />
-      <section className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 overflow-auto px-4 pb-5">
+      <section className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 overflow-auto scrollbar-hidden px-4 pb-5">
         <header className="sticky top-0 z-20 -mx-4 -mt-5 flex flex-wrap items-center justify-between gap-3 border-b bg-background px-4 pb-4 pt-5">
           <div className="flex-shrink-0">
             <p className="text-sm font-medium text-primary">Aione CLI</p>
@@ -1518,23 +1595,28 @@ export function App() {
       />
       <ProbeEventDetailDialog event={selectedProbeEvent} onClose={() => setSelectedProbeEventId(null)} />
       <ProbeIntegrationDialog open={toolsIntegrationOpen} onClose={() => setToolsIntegrationOpen(false)} />
-      <SkillsDialog open={skillsOpen} onClose={() => setSkillsOpen(false)} />
+      <SkillsDialog open={skillsOpen} isAuthenticated={isAuthenticated} onClose={() => setSkillsOpen(false)} />
       <SettingsDialog
         open={settingsOpen}
         terminalLogLines={terminalLogLinesInput}
+        terminalLogBytesPerLine={terminalLogBytesPerLineInput}
+        terminalLogBytesPerRun={terminalLogBytesPerRunInput}
+        terminalLogListLines={terminalLogListLinesInput}
         probeRetentionDays={probeRetentionDaysInput}
+        runsRetentionDays={runsRetentionDaysInput}
         pm2PollIntervalSecs={pm2PollIntervalSecsInput}
         termGridPollIntervalSecs={termGridPollIntervalSecsInput}
         language={languageInput}
         error={settingsError}
         isSaving={updateSettingsMutation.isPending}
-        mcpEndpoint={new URL(apiUrl('/mcp'), window.location.origin).toString()}
-        mcpEnabled={mcpInfoQuery.data?.enabled ?? false}
-        mcpToken={mcpInfoQuery.data?.token ?? null}
         onClose={() => setSettingsOpen(false)}
         onSubmit={submitSettings}
         onTerminalLogLinesChange={setTerminalLogLinesInput}
+        onTerminalLogBytesPerLineChange={setTerminalLogBytesPerLineInput}
+        onTerminalLogBytesPerRunChange={setTerminalLogBytesPerRunInput}
+        onTerminalLogListLinesChange={setTerminalLogListLinesInput}
         onProbeRetentionDaysChange={setProbeRetentionDaysInput}
+        onRunsRetentionDaysChange={setRunsRetentionDaysInput}
         onPm2PollIntervalSecsChange={setPm2PollIntervalSecsInput}
         onTermGridPollIntervalSecsChange={setTermGridPollIntervalSecsInput}
         onLanguageChange={setLanguageInput}

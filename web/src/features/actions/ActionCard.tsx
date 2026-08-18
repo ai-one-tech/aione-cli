@@ -15,6 +15,7 @@ import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { statusTone } from '../../lib/actions'
+import { formatDuration } from '../../lib/duration'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import type { ActionDefinition, ActionRun } from '../../types'
 import { statusLabel, useI18n } from '../../i18n'
@@ -61,7 +62,19 @@ export function ActionCard({
   const { language, t } = useI18n()
   const status = run?.status ?? 'not_run'
   const isRunning = status === 'running'
-  const logs = run?.logs.slice(-logLineLimit) ?? []
+  const logs = run?.logs?.slice(-logLineLimit) ?? []
+  // 服务端在 snapshot / 每 5s heartbeat 帧里实时计算 uptime_secs，前端直接
+  // 读取展示，避免本地 setInterval 驱动重渲染。
+  const runningForLabel = isRunning && typeof run?.uptime_secs === 'number'
+    ? t('action.runningFor', {
+        duration: formatDuration(run.uptime_secs * 1000, {
+          days: t('action.duration.days'),
+          hours: t('action.duration.hours'),
+          minutes: t('action.duration.minutes'),
+          seconds: t('action.duration.seconds'),
+        }),
+      })
+    : null
 
   return (
     <Card className="flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>
@@ -71,6 +84,15 @@ export function ActionCard({
           <p className="mt-1 truncate text-xs text-muted-foreground">{action.id}</p>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          {runningForLabel && (
+            <span
+              className="text-xs font-medium text-primary tabular-nums"
+              title={runningForLabel}
+              aria-live="polite"
+            >
+              {runningForLabel}
+            </span>
+          )}
           <Badge tone={statusTone(status)}>{statusLabel(t, status)}</Badge>
           <Button variant="ghost" className="h-8 w-8 px-0" onClick={(event) => { event.stopPropagation(); onView(action) }} aria-label={t('action.view')} title={t('action.view')}>
             <Eye className="h-4 w-4" />

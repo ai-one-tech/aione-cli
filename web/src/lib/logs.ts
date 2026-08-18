@@ -21,3 +21,14 @@ export function pm2LogClassName(stream: string) {
   if (stream === 'status') return 'text-amber-200'
   return 'text-slate-300'
 }
+
+/**
+ * Treat a log event as blank when its `data` is empty or only whitespace.
+ * `pm2 logs --raw` occasionally emits empty lines between stream boundaries;
+ * forwarding those to the renderer would produce a `[stdout]` row with no
+ * payload. Skip them at the frontend to stay robust regardless of whether
+ * the backend filters them out server-side.
+ */
+export function isBlankLogLine(data: string) {
+  return data.trim().length === 0
+}

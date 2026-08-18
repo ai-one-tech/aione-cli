@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, SET_COOKIE,
+};
 use axum::http::{HeaderMap, HeaderValue, Request};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -221,6 +223,14 @@ pub struct UpdateSettingsRequest {
     pub terminal_log_lines: usize,
     #[serde(default = "config::default_probe_retention_days")]
     pub probe_retention_days: u32,
+    #[serde(default = "config::default_runs_retention_days")]
+    pub runs_retention_days: u32,
+    #[serde(default = "config::default_terminal_log_bytes_per_line")]
+    pub terminal_log_bytes_per_line: usize,
+    #[serde(default = "config::default_terminal_log_bytes_per_run")]
+    pub terminal_log_bytes_per_run: usize,
+    #[serde(default = "config::default_terminal_log_list_lines")]
+    pub terminal_log_list_lines: usize,
 }
 
 fn default_action_type() -> ActionType {
@@ -250,7 +260,12 @@ impl AppState {
         let runs = crate::runs_event::RunsManager::new();
         let action_runs = ActionRunManager::with_runs_sender(
             db.clone(),
-            config.settings.terminal_log_lines,
+            crate::action::LogRetention {
+                lines: config.settings.terminal_log_lines,
+                bytes_per_line: config.settings.terminal_log_bytes_per_line,
+                bytes_per_run: config.settings.terminal_log_bytes_per_run,
+                list_lines: config.settings.terminal_log_list_lines,
+            },
             runs.sender_clone(),
         );
         let config_lock = Arc::new(RwLock::new(config));
@@ -387,6 +402,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/probe/ingest", post(ingest_probe_event))
         .route("/api/probe/ingest/batch", post(ingest_probe_events_batch))
+        .route("/api/skills", get(list_skills))
+        .route("/api/skills/:id/download", get(download_skill))
         .merge(protected)
         .route("/assets/*path", get(asset))
         .route("/mcp", post(mcp_handler))
@@ -600,6 +617,46 @@ async fn mcp_info(State(_state): State<AppState>) -> Json<McpInfoResponse> {
     })
 }
 
+/// List every skill embedded at build time. Returns a JSON object so the
+/// response shape can grow (e.g. add `total` / pagination later) without
+/// breaking existing clients.
+async fn list_skills() -> Json<serde_json::Value> {
+    let summaries = crate::skills::list_summaries();
+    Json(json!({ "skills": summaries }))
+}
+
+/// Download the raw `SKILL.md` of a skill as a UTF-8 text attachment so the
+/// browser's "Save As" dialog gets a meaningful filename.
+///
+/// Returns 404 if no skill with the given id is embedded.
+async fn download_skill(Path(id): Path<String>) -> Response {
+    let Some(skill) = crate::skills::find(&id) else {
+        return (StatusCode::NOT_FOUND, "skill not found").into_response();
+    };
+    // Skill ids are validated as `[A-Za-z0-9_-]+` in build.rs, so the
+    // filename is guaranteed ASCII and safe to embed in a header value.
+    let filename = format!("{}.SKILL.md", skill.id);
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+        .expect("ASCII filename should always be a valid header value");
+
+    let mut response = (
+        StatusCode::OK,
+        [(CONTENT_TYPE, HeaderValue::from_static("text/markdown; charset=utf-8"))],
+        skill.body.to_string(),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(CONTENT_DISPOSITION, disposition);
+    // Skills are baked into the binary at build time, so they are immutable
+    // per release; safe to cache forever.
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    response
+}
+
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let config = state.inner.config.read().await;
     Json(json!({
@@ -628,17 +685,31 @@ async fn update_settings(
             "probe_retention_days must be greater than 0",
         ));
     }
+    if req.runs_retention_days == 0 {
+        return Err(ApiError::bad_request(
+            "runs_retention_days must be greater than 0",
+        ));
+    }
     let settings = {
         let mut config = state.inner.config.write().await;
         config.settings.terminal_log_lines = req.terminal_log_lines;
+        config.settings.terminal_log_bytes_per_line = req.terminal_log_bytes_per_line;
+        config.settings.terminal_log_bytes_per_run = req.terminal_log_bytes_per_run;
+        config.settings.terminal_log_list_lines = req.terminal_log_list_lines;
         config.settings.probe_retention_days = req.probe_retention_days;
+        config.settings.runs_retention_days = req.runs_retention_days;
         config::save_config(&state.inner.paths.config, &config)?;
         config.settings.clone()
     };
     state
         .inner
         .action_runs
-        .set_terminal_log_lines(settings.terminal_log_lines)
+        .update_log_settings(crate::action::LogRetention {
+            lines: settings.terminal_log_lines,
+            bytes_per_line: settings.terminal_log_bytes_per_line,
+            bytes_per_run: settings.terminal_log_bytes_per_run,
+            list_lines: settings.terminal_log_list_lines,
+        })
         .await;
     Ok(Json(settings))
 }
@@ -910,17 +981,62 @@ async fn run_term_grid_action(
     Ok(Json(state.inner.action_runs.run(action, req).await?))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct ListActionRunsQuery {
+    /// Controls how many log events are embedded in each snapshot.
+    /// `"none"` omits `logs` entirely; `"full"` returns every retained event;
+    /// `"summary"` (default) returns at most the trailing `log_lines` events.
+    #[serde(default)]
+    include_logs: Option<String>,
+    /// Override the trailing-line count used by the `"summary"` mode.
+    /// Falls back to `settings.terminal_log_list_lines` when absent.
+    #[serde(default)]
+    log_lines: Option<usize>,
+}
+
 async fn list_action_runs(
     State(state): State<AppState>,
+    Query(query): Query<ListActionRunsQuery>,
 ) -> Json<Vec<crate::action::ActionRunSnapshot>> {
-    Json(state.inner.action_runs.list().await)
+    let default_list_lines = state
+        .inner
+        .config
+        .read()
+        .await
+        .settings
+        .terminal_log_list_lines
+        .max(1);
+    let resolved_lines = query.log_lines.unwrap_or(default_list_lines).max(1);
+    let raw_inclusion = query.include_logs.as_deref();
+    let inclusion = if query.log_lines.is_some() && raw_inclusion.is_none() {
+        crate::action::LogInclusion::Tail(resolved_lines)
+    } else {
+        crate::action::LogInclusion::from_query(raw_inclusion, resolved_lines)
+    };
+    Json(state.inner.action_runs.list(inclusion).await)
 }
 
 async fn get_action_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<ListActionRunsQuery>,
 ) -> Result<Json<crate::action::ActionRunSnapshot>, ApiError> {
-    Ok(Json(state.inner.action_runs.get(&id).await?))
+    let default_list_lines = state
+        .inner
+        .config
+        .read()
+        .await
+        .settings
+        .terminal_log_list_lines
+        .max(1);
+    let resolved_lines = query.log_lines.unwrap_or(default_list_lines).max(1);
+    let raw_inclusion = query.include_logs.as_deref();
+    let inclusion = if query.log_lines.is_some() && raw_inclusion.is_none() {
+        crate::action::LogInclusion::Tail(resolved_lines)
+    } else {
+        crate::action::LogInclusion::from_query(raw_inclusion, resolved_lines)
+    };
+    Ok(Json(state.inner.action_runs.get(&id, inclusion).await?))
 }
 
 async fn stop_action_run(
@@ -941,11 +1057,19 @@ async fn restart_action_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<crate::action::ActionRunSnapshot>, ApiError> {
-    let old = state.inner.action_runs.get(&id).await?;
+    let old = state
+        .inner
+        .action_runs
+        .get(&id, crate::action::LogInclusion::Full)
+        .await?;
     let action_id = old.meta.action_id.clone();
     let _ = state.inner.action_runs.stop(&id).await?;
     for _ in 0..20 {
-        let current = state.inner.action_runs.get(&id).await?;
+        let current = state
+            .inner
+            .action_runs
+            .get(&id, crate::action::LogInclusion::Full)
+            .await?;
         if current.meta.status != crate::action::ActionRunStatus::Running {
             break;
         }
@@ -1018,7 +1142,14 @@ async fn action_runs_stream(
     // would let an event fire between snapshot emission and subscribe, and that
     // event would be lost because no one was listening yet.
     let mut rx = state.inner.action_runs.subscribe_all();
-    let snapshot = state.inner.action_runs.list().await;
+    let snapshot = state
+        .inner
+        .action_runs
+        .list(crate::action::LogInclusion::Full)
+        .await;
+    // 周期性 heartbeat 间隔。1 足够分钟级 UI 刷新且开销低；上限定为 30s 以
+    // 保证秒级进度（如 `已运行 1 分` -> `已运行 2 分`）不会超过 30s 才更新。
+    let heartbeat_interval = Duration::from_secs(5);
     let stream = async_stream::stream! {
         // Snapshot frame first — payload mirrors GET /api/action-runs so the
         // frontend can call setQueryData unchanged.
@@ -1034,22 +1165,66 @@ async fn action_runs_stream(
             }
         }
 
+        // 优先从广播通道接收 delta 事件；每隔 `heartbeat_interval` 拉一次运行
+        // 中 run 的最新 uptime，让前端 "已运行 X" 标签可以实时刷新而不依赖
+        // 本地 setInterval。`tokio::select!` 同时监听两个分支，第一个完成
+        // 即 yield，保持 SSE 顺序。
+        let mut ticker = tokio::time::interval(heartbeat_interval);
+        // `interval` 默认立即触发一次；这里我们不需要这次触发，交给后续
+        // delta 分支收尾。
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+
         loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let sse_event = Event::default()
-                        .event("delta")
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
+            tokio::select! {
+                biased;
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(event) => {
+                            let sse_event = Event::default()
+                                .event("delta")
+                                .json_data(event)
+                                .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
+                            yield Ok::<_, axum::Error>(sse_event);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            // Three-defence layer 1: lagged send — main business is not
+                            // affected, the next snapshot via reconnect will reconcile.
+                            tracing::warn!(skipped, "action-runs stream broadcast lagged");
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    // Three-defence layer 1: lagged send — main business is not
-                    // affected, the next snapshot via reconnect will reconcile.
-                    tracing::warn!(skipped, "action-runs stream broadcast lagged");
-                    continue;
+                _ = ticker.tick() => {
+                    // 拉取所有 running run 的最新 uptime 并 push 为 delta 帧
+                    // `{ kind: 'running_tick', ... }`。前端通过 kind 判别，
+                    // 直接 merge 到现有 cache（保留 logs 不变）。
+                    let heartbeats = state.inner.action_runs.running_heartbeat().await;
+                    if heartbeats.is_empty() {
+                        continue;
+                    }
+                    for heartbeat in heartbeats {
+                        let payload = serde_json::json!({
+                            "kind": "running_tick",
+                            "run_id": heartbeat.run_id,
+                            "action_id": heartbeat.action_id,
+                            "status": heartbeat.status,
+                            "started_at": heartbeat.started_at,
+                            "finished_at": heartbeat.finished_at,
+                            "uptime_secs": heartbeat.uptime_secs,
+                        });
+                        match serde_json::to_string(&payload) {
+                            Ok(text) => {
+                                let evt = Event::default().event("delta").data(text);
+                                yield Ok::<_, axum::Error>(evt);
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "action-runs heartbeat serialize failed");
+                            }
+                        }
+                    }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     };

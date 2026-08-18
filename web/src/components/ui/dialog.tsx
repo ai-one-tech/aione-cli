@@ -8,12 +8,21 @@ export function Dialog({
   open,
   title,
   children,
+  footer,
   onClose,
   className,
 }: {
   open: boolean
   title: string
   children: ReactNode
+  /**
+   * Optional footer pinned to the bottom of the dialog. Use this when the
+   * dialog has a primary/secondary button row that should stay visible while
+   * the body scrolls. When `footer` is provided, the children container keeps
+   * its own scroll behavior, but the footer is rendered outside that scroll
+   * region so it never moves with the content.
+   */
+  footer?: ReactNode
   onClose: () => void
   className?: string
 }) {
@@ -43,6 +52,11 @@ export function Dialog({
           </Button>
         </div>
         <div className={cn('flex-1 overflow-auto p-4')}>{children}</div>
+        {footer ? (
+          <div className="flex flex-none items-center justify-end gap-2 border-t bg-card px-4 py-3">
+            {footer}
+          </div>
+        ) : null}
       </div>
     </div>
   )
