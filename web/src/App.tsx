@@ -473,6 +473,9 @@ export function App() {
   const [selectedProbeLevels, setSelectedProbeLevels] = useState<string[]>([])
   const [selectedProbeEventId, setSelectedProbeEventId] = useState<string | null>(null)
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
+  // 记录当前放大窗口对应的 action_id，便于 runMutation/restartMutation
+  // onSuccess 里直接比对，不依赖 closure 里 runs 的新鲜度
+  const expandedActionIdRef = useRef<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [skillsOpen, setSkillsOpen] = useState(false)
   const [toolsIntegrationOpen, setToolsIntegrationOpen] = useState(false)
@@ -637,6 +640,10 @@ export function App() {
     onSuccess: (run) => {
       setSelectedRunId(run.id)
       setSelectedActionId(run.action_id)
+      // 放大窗口如果正显示同一 action 的旧 run，跟随跳到新 run，保证日志流不中断
+      setExpandedRunId((current) =>
+        current && expandedActionIdRef.current === run.action_id ? run.id : current,
+      )
       showToast('success', t('action.runStarted'))
       queryClient.invalidateQueries({ queryKey: ['action-runs'] })
     },
@@ -662,9 +669,11 @@ export function App() {
 
   const restartMutation = useMutation({
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/restart`, { method: 'POST', body: JSON.stringify({}) }),
-    onSuccess: (run) => {
+    onSuccess: (run, oldRunId) => {
       setSelectedRunId(run.id)
       setSelectedActionId(run.action_id)
+      // 放大窗口如果正显示被重启的旧 run，跟随跳到新 run，避免新日志看不到
+      setExpandedRunId((current) => (current === oldRunId ? run.id : current))
       showToast('success', t('action.runRestarted'))
       queryClient.invalidateQueries({ queryKey: ['action-runs'] })
     },
@@ -851,6 +860,12 @@ export function App() {
   }
 
   const expandedRun = runs.find((run) => run.id === expandedRunId)
+  // 放大窗口需要 action 来支持 "运行" 按钮（重启/停止直接吃 run.id）
+  const expandedAction = expandedRun ? actions.find((action) => action.id === expandedRun.action_id) : undefined
+  // 让 mutation onSuccess 也能拿到最新的 action_id（不依赖 closure 里 runs）
+  useEffect(() => {
+    expandedActionIdRef.current = expandedRun?.action_id ?? null
+  }, [expandedRun])
   const runningActionsCount = actions.filter((action) => latestRun(action.id)?.status === 'running').length
   const runningPm2Count = pm2Processes.filter((process) => process.status === 'online').length
   const runningTermGridCount = termGridActions.filter((action) => latestRun(action.id)?.status === 'running').length
@@ -1518,9 +1533,16 @@ export function App() {
       <ActionLogsDialog
         open={expandedRunId !== null}
         run={expandedRun}
+        action={expandedAction}
+        runPending={runMutation.isPending}
+        restartPending={restartMutation.isPending}
+        stopPending={stopMutation.isPending}
         clearLogsPending={clearLogsMutation.isPending}
         logLineLimit={terminalLogLines}
         onClose={() => setExpandedRunId(null)}
+        onRun={(actionId) => runMutation.mutate(actionId)}
+        onRestart={(runId) => restartMutation.mutate(runId)}
+        onStop={(runId) => stopMutation.mutate(runId)}
         onScrollToBottom={() => {
           if (expandedRun) scrollLogToBottom(expandedRun.action_id)
         }}
