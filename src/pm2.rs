@@ -14,6 +14,13 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, RwLock};
 
+/// Hard upper bound for any single `pm2` subprocess invocation. PM2
+/// commands (`stop`, `jlist`, ...) can hang indefinitely if the daemon is
+/// wedged or a managed process refuses to exit gracefully, so every caller
+/// wraps the subprocess in `tokio::time::timeout` to keep HTTP handlers
+/// from blocking the request task forever.
+const PM2_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Snapshot/delta events emitted by `Pm2Manager` on its broadcast bus.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -27,6 +34,7 @@ pub enum Pm2Event {
 /// Holds PM2 state and the broadcast bus that downstream SSE handlers (and
 /// tests) subscribe to. Wire this with `Pm2Manager::with_poll_interval(...)`
 /// when you want the external-change fallback loop. Phase 2b.
+#[derive(Clone)]
 pub struct Pm2Manager {
     cache: Arc<RwLock<HashMap<i64, Pm2Process>>>,
     sender: broadcast::Sender<Pm2Event>,
@@ -122,10 +130,9 @@ impl Pm2Manager {
     }
 
     async fn run_jlist(&self) -> anyhow::Result<Vec<Pm2Process>> {
-        let output = Command::new("pm2")
-            .arg("jlist")
-            .output()
+        let output = tokio::time::timeout(PM2_COMMAND_TIMEOUT, Command::new("pm2").arg("jlist").output())
             .await
+            .map_err(|_| anyhow!("pm2 jlist timed out after {:?}", PM2_COMMAND_TIMEOUT))?
             .context("running pm2 jlist")?;
         ensure_success("pm2 jlist", &output)?;
         parse_jlist(&String::from_utf8_lossy(&output.stdout))
@@ -196,10 +203,9 @@ impl Pm2Manager {
     }
 
     async fn run_jlist_static() -> anyhow::Result<Vec<Pm2Process>> {
-        let output = Command::new("pm2")
-            .arg("jlist")
-            .output()
+        let output = tokio::time::timeout(PM2_COMMAND_TIMEOUT, Command::new("pm2").arg("jlist").output())
             .await
+            .map_err(|_| anyhow!("pm2 jlist timed out after {:?}", PM2_COMMAND_TIMEOUT))?
             .context("running pm2 jlist")?;
         ensure_success("pm2 jlist", &output)?;
         parse_jlist(&String::from_utf8_lossy(&output.stdout))
@@ -213,8 +219,15 @@ impl Pm2Manager {
         let args = build_start_args(&req)?;
         let response = run_pm2(args).await?;
         // After successful start, refresh cache and broadcast Added events so
-        // SSE subscribers see the new process within the same mutate window.
-        self.update_cache_from_jlist().await;
+        // SSE subscribers see the new process. Run on a detached task so a
+        // wedged pm2 daemon (or slow jlist) cannot hold the HTTP handler
+        // open; the cache + broadcast channel are the source of truth for
+        // downstream readers and will catch up via the periodic reconcile
+        // loop even if this detached jlist fails.
+        let me = self.clone();
+        tokio::spawn(async move {
+            me.update_cache_from_jlist().await;
+        });
         Ok(response)
     }
 
@@ -224,7 +237,13 @@ impl Pm2Manager {
         action: Pm2ProcessAction,
     ) -> anyhow::Result<Pm2CommandResponse> {
         let response = run_pm2(vec![action.as_arg().to_string(), id.to_string()]).await?;
-        self.update_cache_from_jlist().await;
+        // Refresh the cache off the request path. See `start_process` for
+        // the rationale — keep `pm2 stop` (and its peers) returning fast
+        // even when the post-action `pm2 jlist` is slow or hung.
+        let me = self.clone();
+        tokio::spawn(async move {
+            me.update_cache_from_jlist().await;
+        });
         Ok(response)
     }
 
@@ -385,11 +404,19 @@ where
 }
 
 async fn run_pm2(args: Vec<String>) -> anyhow::Result<Pm2CommandResponse> {
-    let output = Command::new("pm2")
-        .args(&args)
-        .output()
-        .await
-        .with_context(|| format!("running pm2 {}", args.join(" ")))?;
+    let output = tokio::time::timeout(
+        PM2_COMMAND_TIMEOUT,
+        Command::new("pm2").args(&args).output(),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "pm2 {} timed out after {:?}",
+            args.join(" "),
+            PM2_COMMAND_TIMEOUT
+        )
+    })?
+    .with_context(|| format!("running pm2 {}", args.join(" ")))?;
     ensure_success(&format!("pm2 {}", args.join(" ")), &output)?;
     Ok(Pm2CommandResponse {
         ok: true,

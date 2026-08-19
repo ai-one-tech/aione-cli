@@ -396,6 +396,12 @@ impl ActionRunManager {
         Ok(snapshot(&run, LogInclusion::Full).await)
     }
 
+    /// 返回该 action_id 当前在 `active_by_action` 里持有的 run_id；
+    /// 仅读取，不修改任何状态。给 MCP/LLM 工具在"运行/重启"前判定是否在跑。
+    pub async fn active_run_id(&self, action_id: &str) -> Option<String> {
+        self.active_by_action.read().await.get(action_id).cloned()
+    }
+
     /// Snapshot every known run. `inclusion` controls how many log events are
     /// embedded in each snapshot; the default for the list HTTP endpoint is
     /// `LogInclusion::Tail(list_lines)` to keep payloads bounded.

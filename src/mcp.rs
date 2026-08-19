@@ -148,6 +148,8 @@ async fn call_tool(state: &AppState, name: &str, args: Value) -> anyhow::Result<
         "term_grid_list_links" => tool_term_grid_list_links(state, args).await,
         "term_grid_list_grids" => tool_term_grid_list_grids(state, args).await,
         "term_grid_run_grid" => tool_term_grid_run_grid(state, args).await,
+        "term_grid_get_run" => tool_term_grid_get_run(state, args).await,
+        "term_grid_stop" => tool_term_grid_stop(state, args).await,
         "probe_event_query" => tool_probe_event_query(state, args).await,
         "probe_app_list" => tool_probe_app_list(state, args).await,
         "probe_session_list" => tool_probe_session_list(state, args).await,
@@ -405,6 +407,20 @@ struct TermGridRunArgs {
     env: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct TermGridGetRunArgs {
+    id: String,
+    #[serde(default)]
+    log_lines: Option<usize>,
+    #[serde(default)]
+    include_logs: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TermGridStopArgs {
+    id: String,
+}
+
 async fn tool_term_grid_run_grid(state: &AppState, args: Value) -> anyhow::Result<Value> {
     let args: TermGridRunArgs =
         serde_json::from_value(args).context("invalid term_grid_run_grid arguments")?;
@@ -416,12 +432,93 @@ async fn tool_term_grid_run_grid(state: &AppState, args: Value) -> anyhow::Resul
             .find_action(&config.term_grid_links, &args.id)?
             .ok_or_else(|| anyhow!("term-grid grid `{}` not found", args.id))?
     };
+    let action_id = action.id.clone();
+
+    // restart-first 语义：若已有 run 在跑，先 stop 旧 run 再 spawn 新 run；
+    // 若未在跑，active_run_id 返回 None，走直接 spawn 路径。
+    if let Some(old_run_id) = state.inner.action_runs.active_run_id(&action_id).await {
+        let _ = state.inner.action_runs.stop(&old_run_id).await?;
+        for _ in 0..20 {
+            let cur = state
+                .inner
+                .action_runs
+                .get(&old_run_id, crate::action::LogInclusion::None)
+                .await?;
+            if cur.meta.status != ActionRunStatus::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     let request = ActionRunRequest {
         params: args.params,
         cwd: args.cwd,
         env: args.env,
     };
     let snapshot = state.inner.action_runs.run(action, request).await?;
+    Ok(serde_json::to_value(snapshot)?)
+}
+
+async fn tool_term_grid_get_run(state: &AppState, args: Value) -> anyhow::Result<Value> {
+    let args: TermGridGetRunArgs =
+        serde_json::from_value(args).context("invalid term_grid_get_run arguments")?;
+    let action_id = {
+        let config = state.inner.config.read().await;
+        state
+            .inner
+            .term_grid
+            .find_action(&config.term_grid_links, &args.id)?
+            .ok_or_else(|| anyhow!("term-grid grid `{}` not found", args.id))?
+            .id
+    };
+
+    let default_list_lines = state
+        .inner
+        .config
+        .read()
+        .await
+        .settings
+        .terminal_log_list_lines
+        .max(1);
+    let resolved_lines = args.log_lines.unwrap_or(default_list_lines).max(1);
+    let raw_inclusion = args.include_logs.as_deref();
+    let inclusion = if args.log_lines.is_some() && raw_inclusion.is_none() {
+        crate::action::LogInclusion::Tail(resolved_lines)
+    } else {
+        crate::action::LogInclusion::from_query(raw_inclusion, resolved_lines)
+    };
+
+    let Some(run_id) = state.inner.action_runs.active_run_id(&action_id).await else {
+        return Ok(serde_json::json!({
+            "action_id": action_id,
+            "status": "stopped",
+        }));
+    };
+    let snapshot = state.inner.action_runs.get(&run_id, inclusion).await?;
+    Ok(serde_json::to_value(snapshot)?)
+}
+
+async fn tool_term_grid_stop(state: &AppState, args: Value) -> anyhow::Result<Value> {
+    let args: TermGridStopArgs =
+        serde_json::from_value(args).context("invalid term_grid_stop arguments")?;
+    let action_id = {
+        let config = state.inner.config.read().await;
+        state
+            .inner
+            .term_grid
+            .find_action(&config.term_grid_links, &args.id)?
+            .ok_or_else(|| anyhow!("term-grid grid `{}` not found", args.id))?
+            .id
+    };
+
+    let Some(run_id) = state.inner.action_runs.active_run_id(&action_id).await else {
+        return Ok(serde_json::json!({
+            "action_id": action_id,
+            "status": "stopped",
+        }));
+    };
+    let snapshot = state.inner.action_runs.stop(&run_id).await?;
     Ok(serde_json::to_value(snapshot)?)
 }
 
@@ -646,7 +743,7 @@ fn list_tools() -> Vec<McpTool> {
         ),
         tool(
             "term_grid_run_grid",
-            "启动指定的 term-grid grid（cell）。grid id 格式为 term-grid:{link}:{file}:{cell}，可通过 term_grid_list_grids 获取。停止/重启该 grid 产生的 run 请使用 action_run_stop / action_run_restart，并传入本工具返回的 run id。",
+            "启动指定的 term-grid grid（cell）。如果该 grid 已有 run 在跑（status==Running），本工具会先 stop 旧 run、再 spawn 新 run（restart-first 语义）；如果未在跑则直接启动。grid id 格式为 term-grid:{link}:{file}:{cell}，可通过 term_grid_list_grids 获取。该工具是 term-grid 独立运行入口，不需要再借助 action_run_restart。要仅查看当前 run 的状态与日志而不重启，使用 term_grid_get_run；要仅停止旧 run（不重启），使用 term_grid_stop。",
             json!({
                 "type": "object",
                 "properties": {
@@ -654,6 +751,30 @@ fn list_tools() -> Vec<McpTool> {
                     "params": { "type": "object", "additionalProperties": { "type": "string" }, "description": "可选，命令模板参数" },
                     "cwd": { "type": "string", "description": "可选，覆盖工作目录" },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "可选，覆盖/追加环境变量" }
+                },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "term_grid_get_run",
+            "获取 term-grid grid 的当前运行状态和日志。grid id 格式为 term-grid:{link}:{file}:{cell}，可通过 term_grid_list_grids 获取。若该 grid 当前无 active run，返回 \"action_id\":\"...\",\"status\":\"stopped\"；若在跑，则返回 ActionRunSnapshot（meta + logs）。可选 log_lines（拉取尾部 N 条日志，默认从 config.terminal_log_list_lines 取）与 include_logs（none/tail/full）。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "grid id，格式 term-grid:{link}:{file}:{cell}" },
+                    "log_lines": { "type": "integer", "description": "可选，拉取尾部 N 条日志，不指定 include_logs 时默认 tail 模式" },
+                    "include_logs": { "type": "string", "description": "可选，none/tail/full；默认 tail(log_lines)" }
+                },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "term_grid_stop",
+            "停止 term-grid grid 的当前运行（不重启）。grid id 格式为 term-grid:{link}:{file}:{cell}，可通过 term_grid_list_grids 获取。若该 grid 当前无 active run，返回 \"action_id\":\"...\",\"status\":\"stopped\"；若在跑，则 stop 当前 run 并返回 ActionRunSnapshot（status 为 stopped 或失败/killed）。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "grid id，格式 term-grid:{link}:{file}:{cell}" }
                 },
                 "required": ["id"]
             }),
@@ -754,7 +875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_contains_all_seventeen_tools() {
+    async fn tools_list_contains_all_nineteen_tools() {
         let (_dir, state) = test_state().await;
         let req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
@@ -764,7 +885,7 @@ mod tests {
         };
         let resp = dispatch(&state, req).await;
         let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 19);
         for tool in &tools {
             assert!(tool["inputSchema"].is_object());
         }
@@ -787,6 +908,8 @@ mod tests {
             "term_grid_list_links",
             "term_grid_list_grids",
             "term_grid_run_grid",
+            "term_grid_get_run",
+            "term_grid_stop",
             "probe_event_query",
             "probe_app_list",
             "probe_session_list",
