@@ -18,11 +18,15 @@ cells:
     id: cell-2
     order: 2
     title: run dev:web
-  - cwd: .
+  - command:
+      default: npm run package:linux:x64
+    cwd: .
     delay: 0
+    env: {}
+    envFiles: []
     id: cell-1-0
     order: 3
-    title: Terminal 3
+    title: package:linux
   - cwd: .
     delay: 0
     id: cell-1-1

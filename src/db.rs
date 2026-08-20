@@ -247,6 +247,20 @@ impl Database {
         Ok(())
     }
 
+    /// 把指定 run 的 stdout/stderr 全部清空，并刷新 updated_at。不修改
+    /// `state` / `status` / `parsed` 等其它列，因此正在运行的 run 也能
+    /// 调用：其内存缓冲区由 `ActionRunManager::clear_logs` 同步清空，
+    /// 下次 `update_run_output` / `finish_run` 落库时会覆盖此处的空值，
+    /// 不会影响后续的解析与持久化路径。
+    pub fn clear_run_logs(&self, id: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "update runs set stdout = '', stderr = '', updated_at = ?2 where id = ?1",
+            params![id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
     pub fn finish_run(
         &self,
         run: &RunResponse,

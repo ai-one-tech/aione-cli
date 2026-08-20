@@ -1272,12 +1272,13 @@ export function App() {
   return (
     <main className="flex h-screen flex-col overflow-hidden bg-background text-foreground transition-colors duration-300">
       <ToastStack toasts={toasts} />
-      <section className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 overflow-auto scrollbar-hidden px-4 pb-5">
-        <header className="sticky top-0 z-20 -mx-4 -mt-5 flex flex-wrap items-center justify-between gap-3 border-b bg-background px-4 pb-4 pt-5">
-          <div className="flex-shrink-0">
-            <p className="text-sm font-medium text-primary">Aione CLI</p>
-            <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
-          </div>
+      <section className="flex w-full flex-1 flex-col overflow-auto scrollbar-hidden">
+        <header className="sticky top-0 z-20 border-b bg-background">
+          <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-3 px-4 pb-4 pt-5">
+            <div className="flex-shrink-0">
+              <p className="text-sm font-medium text-primary">Aione CLI</p>
+              <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
+            </div>
           <TabsList className="flex-1 justify-center">
             <TabsTrigger active={currentModule === 'actions'} className="relative pr-6" onClick={() => selectPanel('actions')}>
               {t('app.actions')}
@@ -1353,11 +1354,11 @@ export function App() {
               {theme === 'light' ? <Moon className="h-5 w-5" /> : <Sun className="h-5 w-5" />}
             </Button>
           </div>
+          </div>
         </header>
 
-        <div className="h-2"></div>
-
-        {currentModule === 'actions' && (
+        <div className="mx-auto w-full max-w-7xl flex-1 space-y-4 px-4 pb-5 pt-7">
+          {currentModule === 'actions' && (
           <ActionsModulePage
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
@@ -1518,6 +1519,7 @@ export function App() {
             readOnly
           />
         )}
+        </div>
       </section>
 
       <ActionFormDialog

@@ -45,7 +45,7 @@ unsafe fn create_socket(addr: SocketAddr) -> io::Result<i32> {
     };
     // Note: libc 0.2 does not expose SOCK_CLOEXEC on every platform, so
     // we set the close-on-exec flag separately via fcntl below.
-    let fd = libc::socket(domain, libc::SOCK_STREAM, 0);
+    let fd = libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0);
     if fd >= 0 {
         // Set FD_CLOEXEC so child processes don't inherit this socket.
         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -81,14 +81,27 @@ unsafe fn set_socket_option(
 unsafe fn bind_socket(fd: i32, addr: SocketAddr) -> io::Result<()> {
     match addr {
         SocketAddr::V4(v4) => {
+            // `sin_len` only exists on BSD-derived stacks (macOS, the
+            // BSDs); glibc/musl on Linux omit it, so the field is gated
+            // by cfg to keep the build green across both targets.
             let sin = libc::sockaddr_in {
-                sin_len: 0,
                 sin_family: libc::AF_INET as libc::sa_family_t,
                 sin_port: v4.port().to_be(),
                 sin_addr: libc::in_addr {
                     s_addr: u32::from_ne_bytes(v4.ip().octets()),
                 },
                 sin_zero: [0; 8],
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos",
+                    target_os = "watchos",
+                    target_os = "freebsd",
+                    target_os = "dragonfly",
+                    target_os = "openbsd",
+                    target_os = "netbsd"
+                ))]
+                sin_len: 0,
             };
             let rc = libc::bind(
                 fd,
@@ -103,8 +116,9 @@ unsafe fn bind_socket(fd: i32, addr: SocketAddr) -> io::Result<()> {
             Ok(())
         }
         SocketAddr::V6(v6) => {
+            // `sin6_len` mirrors the BSD-only `sin_len` above; see the
+            // matching comment in the V4 branch for the rationale.
             let sin6 = libc::sockaddr_in6 {
-                sin6_len: 0,
                 sin6_family: libc::AF_INET6 as libc::sa_family_t,
                 sin6_port: v6.port().to_be(),
                 sin6_flowinfo: 0,
@@ -112,6 +126,17 @@ unsafe fn bind_socket(fd: i32, addr: SocketAddr) -> io::Result<()> {
                     s6_addr: v6.ip().octets(),
                 },
                 sin6_scope_id: v6.scope_id(),
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos",
+                    target_os = "watchos",
+                    target_os = "freebsd",
+                    target_os = "dragonfly",
+                    target_os = "openbsd",
+                    target_os = "netbsd"
+                ))]
+                sin6_len: 0,
             };
             let rc = libc::bind(
                 fd,

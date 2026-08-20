@@ -511,17 +511,35 @@ impl ActionRunManager {
     }
 
     pub async fn clear_logs(&self, run_id: &str) -> anyhow::Result<ActionRunSnapshot> {
-        let run = self
-            .runs
-            .read()
-            .await
-            .get(run_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("unknown action run `{run_id}`"))?;
-        run.logs.lock().await.clear();
-        run.stdout.lock().await.clear();
-        run.stderr.lock().await.clear();
-        Ok(snapshot(&run, LogInclusion::Full).await)
+        // 清空动作既覆盖内存中的实时缓冲区，也覆盖 SQLite 持久化记录，
+        // 这样运行中的 run 与已停止但只在磁盘上留有日志的 run 都能被
+        // 清理。运行中分支下次 `update_run_output` / `finish_run` 落库时
+        // 会用内存里（已清空）的字符串覆盖此处写入的空值，不会破坏语义。
+        let in_memory = {
+            let runs = self.runs.read().await;
+            runs.get(run_id).cloned()
+        };
+        let on_disk = self.db.get_run(run_id)?;
+        if in_memory.is_none() && on_disk.is_none() {
+            return Err(anyhow!("unknown action run `{run_id}`"));
+        }
+        if let Some(run) = in_memory.as_ref() {
+            run.logs.lock().await.clear();
+            run.stdout.lock().await.clear();
+            run.stderr.lock().await.clear();
+        }
+        if on_disk.is_some() {
+            self.db.clear_run_logs(run_id)?;
+        }
+        if let Some(run) = in_memory {
+            Ok(snapshot(&run, LogInclusion::Full).await)
+        } else {
+            // 仅磁盘分支：从 `get_run` 已 trim 到 usize::MAX 的记录上构建
+            // snapshot（stdout/stderr 已是空字符串，logs 自然为空）。
+            let mut record = on_disk.expect("checked above");
+            record.trim_logs(usize::MAX);
+            Ok(snapshot_from_record(&record, LogInclusion::Full))
+        }
     }
 
     pub async fn stop_action(&self, action_id: &str) -> anyhow::Result<()> {

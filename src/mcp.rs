@@ -281,17 +281,22 @@ async fn tool_action_run_restart(state: &AppState, args: Value) -> anyhow::Resul
         .get(&run_id, crate::action::LogInclusion::Full)
         .await?;
     let action_id = old.meta.action_id.clone();
-    let _ = state.inner.action_runs.stop(&run_id).await?;
-    for _ in 0..20 {
-        let current = state
-            .inner
-            .action_runs
-            .get(&run_id, crate::action::LogInclusion::Full)
-            .await?;
-        if current.meta.status != ActionRunStatus::Running {
-            break;
+    // 运行中的 run：先 stop 再启动（保持旧行为）。
+    // 已停止/已失败的 run：直接基于同名 action 启动新 run，避免对不在内存的
+    // run 调用 `stop` 报 `unknown action run`。前者负责"重启"，后者负责"再跑一次"。
+    if old.meta.status == ActionRunStatus::Running {
+        let _ = state.inner.action_runs.stop(&run_id).await?;
+        for _ in 0..20 {
+            let current = state
+                .inner
+                .action_runs
+                .get(&run_id, crate::action::LogInclusion::Full)
+                .await?;
+            if current.meta.status != ActionRunStatus::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let action = {
         let config = state.inner.config.read().await;

@@ -1034,8 +1034,11 @@ async fn run_term_grid_action(
 #[derive(Debug, Deserialize, Default)]
 struct ListActionRunsQuery {
     /// Controls how many log events are embedded in each snapshot.
-    /// `"none"` omits `logs` entirely; `"full"` returns every retained event;
-    /// `"summary"` (default) returns at most the trailing `log_lines` events.
+    /// `"none"` (list default) omits `logs` entirely; `"summary"` returns at
+    /// most the trailing `log_lines` events; `"full"` returns every retained
+    /// event. List default changed from `summary` → `none` so a bare
+    /// `/api/action-runs` request stays bounded; detail callers should hit
+    /// `/api/action-runs/:id` for full logs.
     #[serde(default)]
     include_logs: Option<String>,
     /// Override the trailing-line count used by the `"summary"` mode.
@@ -1058,10 +1061,18 @@ async fn list_action_runs(
         .max(1);
     let resolved_lines = query.log_lines.unwrap_or(default_list_lines).max(1);
     let raw_inclusion = query.include_logs.as_deref();
-    let inclusion = if query.log_lines.is_some() && raw_inclusion.is_none() {
-        crate::action::LogInclusion::Tail(resolved_lines)
-    } else {
-        crate::action::LogInclusion::from_query(raw_inclusion, resolved_lines)
+    // 列表接口默认不带 logs：长日志 run 累积下，单次响应几百 MB，客户端要
+    // 走 GET /api/action-runs/:id?include_logs=full 单独拉详情。
+    // ?include_logs=summary / =full / =none 走显式分支。
+    let inclusion = match raw_inclusion {
+        Some(value) => crate::action::LogInclusion::from_query(Some(value), resolved_lines),
+        None => {
+            if let Some(lines) = query.log_lines {
+                crate::action::LogInclusion::Tail(lines.max(1))
+            } else {
+                crate::action::LogInclusion::None
+            }
+        }
     };
     Json(state.inner.action_runs.list(inclusion).await)
 }
@@ -1113,17 +1124,22 @@ async fn restart_action_run(
         .get(&id, crate::action::LogInclusion::Full)
         .await?;
     let action_id = old.meta.action_id.clone();
-    let _ = state.inner.action_runs.stop(&id).await?;
-    for _ in 0..20 {
-        let current = state
-            .inner
-            .action_runs
-            .get(&id, crate::action::LogInclusion::Full)
-            .await?;
-        if current.meta.status != crate::action::ActionRunStatus::Running {
-            break;
+    // 运行中的 run：先 stop 再启动（保持旧行为）。
+    // 已停止/已失败的 run：直接基于同名 action 启动新 run，避免对不在内存的
+    // run 调用 `stop` 报 `unknown action run`。前者负责"重启"，后者负责"再跑一次"。
+    if old.meta.status == crate::action::ActionRunStatus::Running {
+        let _ = state.inner.action_runs.stop(&id).await?;
+        for _ in 0..20 {
+            let current = state
+                .inner
+                .action_runs
+                .get(&id, crate::action::LogInclusion::Full)
+                .await?;
+            if current.meta.status != crate::action::ActionRunStatus::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let action = {
         let config = state.inner.config.read().await;
@@ -1192,17 +1208,28 @@ async fn action_runs_stream(
     // would let an event fire between snapshot emission and subscribe, and that
     // event would be lost because no one was listening yet.
     let mut rx = state.inner.action_runs.subscribe_all();
-    let snapshot = state
-        .inner
-        .action_runs
-        .list(crate::action::LogInclusion::Full)
-        .await;
+    // Snapshot payload 用 Tail(terminal_log_list_lines) 截断，避免长日志
+    // run 在 stream 首帧就向客户端推送几百 MB；前端 cache 里只看到每个
+    // run 的尾部 tail，需要更多日志时再走 GET /api/action-runs/:id。
+    let snapshot_inclusion = {
+        let list_lines = state
+            .inner
+            .config
+            .read()
+            .await
+            .settings
+            .terminal_log_list_lines
+            .max(1);
+        crate::action::LogInclusion::Tail(list_lines)
+    };
+    let snapshot = state.inner.action_runs.list(snapshot_inclusion).await;
     // 周期性 heartbeat 间隔。1 足够分钟级 UI 刷新且开销低；上限定为 30s 以
     // 保证秒级进度（如 `已运行 1 分` -> `已运行 2 分`）不会超过 30s 才更新。
     let heartbeat_interval = Duration::from_secs(5);
     let stream = async_stream::stream! {
-        // Snapshot frame first — payload mirrors GET /api/action-runs so the
-        // frontend can call setQueryData unchanged.
+        // Snapshot frame first — mirrors GET /api/action-runs with
+        // Tail(terminal_log_list_lines) so the frontend can call
+        // setQueryData unchanged but the payload stays bounded.
         match serde_json::to_string(&snapshot) {
             Ok(payload) => {
                 let evt = Event::default()
