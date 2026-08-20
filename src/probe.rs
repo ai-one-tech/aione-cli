@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -109,8 +110,42 @@ impl ProbeEventManager {
         self.db.list_probe_sessions(app_id)
     }
 
+    #[allow(dead_code)]
     pub async fn cleanup_once(&self, retention_days: u32) -> anyhow::Result<usize> {
         self.db.delete_probe_events_older_than(retention_days)
+    }
+
+    /// Spawn a tokio task that periodically runs `cleanup_once` so probe
+    /// events older than `retention_days` are pruned without relying on
+    /// the hourly `cleanup` loop in `main::serve`. Each tick records into
+    /// `heartbeats` so `/api/diagnostics/background` sees the real cost.
+    pub fn spawn_periodic_cleanup(
+        &self,
+        interval_secs: u64,
+        retention_days: u32,
+        heartbeats: Arc<crate::api::diagnostics::Heartbeats>,
+    ) {
+        let db = self.db.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs.max(1)));
+            ticker.tick().await; // skip immediate fire
+            loop {
+                let started = std::time::Instant::now();
+                ticker.tick().await;
+                match db.delete_probe_events_older_than(retention_days) {
+                    Ok(n) => {
+                        if n > 0 {
+                            tracing::debug!(deleted = n, "probe events cleanup");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "probe events cleanup failed");
+                        heartbeats.record_error("probe", err.to_string());
+                    }
+                }
+                heartbeats.record_tick("probe", started);
+            }
+        });
     }
 }
 

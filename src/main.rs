@@ -9,7 +9,9 @@ mod parser;
 mod pm2;
 mod probe;
 mod runs_event;
+mod runtime;
 mod service;
+mod server;
 mod session;
 mod shell;
 mod skills;
@@ -22,6 +24,8 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tower_http::trace::TraceLayer;
+
+use crate::server::{cluster, reuseport};
 
 const GENERATE_AUTH_TOKEN: &str = "__AIONE_GENERATE_AUTH_TOKEN__";
 
@@ -60,6 +64,10 @@ enum Commands {
             default_missing_value = GENERATE_AUTH_TOKEN
         )]
         auth_token: Option<String>,
+        /// Override `server.workers` from the YAML config. When `None`, the
+        /// config value (defaulting to 4) is used.
+        #[arg(long)]
+        workers: Option<u32>,
     },
     /// Install and enable the local service for the current operating system.
     Install {
@@ -123,8 +131,9 @@ async fn main() -> anyhow::Result<()> {
             config,
             database,
             auth_token,
+            workers,
         } => {
-            serve(host, port, config, database, auth_token).await?;
+            serve(host, port, config, database, auth_token, workers).await?;
         }
         Commands::Install {
             host,
@@ -188,6 +197,7 @@ async fn serve(
     config: Option<PathBuf>,
     database: Option<PathBuf>,
     auth_token: Option<String>,
+    workers_override: Option<u32>,
 ) -> anyhow::Result<()> {
     config::ensure_home_layout(config.as_deref()).context("initializing ~/.aione-cli")?;
     if let Some(env_path) = service::load_synced_environment()? {
@@ -195,7 +205,29 @@ async fn serve(
     }
     let auth_token = resolve_auth_token(auth_token);
     let printed_auth_token = auth_token.clone();
+    // Clone the args we are about to hand to AppState::new so we still
+    // own a copy for the run_master fork branch below.
+    let config_for_master = config.clone();
+    let database_for_master = database.clone();
+    let auth_token_for_master = auth_token.clone();
     let state = api::AppState::new(config, database, auth_token).await?;
+    // Apply CLI override for server.workers, then log the resolved value
+    // plus its source so operators can tell where the worker count came
+    // from without re-reading the YAML.
+    let (workers_source, workers_value) = match workers_override {
+        Some(n) => {
+            state.inner.config.write().await.server.workers = n;
+            ("--workers", n)
+        }
+        None => {
+            let n = state.inner.config.read().await.server.workers;
+            ("config", n)
+        }
+    };
+    println!(
+        "aione-cli workers: {} (from {})",
+        workers_value, workers_source
+    );
     // Startup orphan reconciler: a hard service restart (panic / OOM /
     // SIGKILL) can leave `runs` rows in `state='running'` because
     // `finish_run` never had a chance to record a terminal status. Mark
@@ -232,49 +264,243 @@ async fn serve(
     let cleanup_state = state.clone();
     tokio::spawn(async move {
         loop {
-            let (probe_retention, runs_retention) = {
+            // Probe events are now pruned on their own 30s loop in
+            // `ProbeEventManager::spawn_periodic_cleanup`. This loop only
+            // sweeps the `runs` table and records the tick into heartbeats.
+            let started = std::time::Instant::now();
+            let runs_retention = {
                 let cfg = cleanup_state.inner.config.read().await;
-                (
-                    cfg.settings.probe_retention_days,
-                    cfg.settings.runs_retention_days,
-                )
+                cfg.settings.runs_retention_days
             };
-            if let Err(err) = cleanup_state
-                .inner
-                .probe
-                .cleanup_once(probe_retention)
-                .await
-            {
-                tracing::warn!("probe events cleanup failed: {err}");
-            }
             if let Err(err) = cleanup_state
                 .inner
                 .db
                 .delete_runs_older_than(runs_retention)
             {
                 tracing::warn!("runs cleanup failed: {err}");
+                cleanup_state
+                    .inner
+                    .heartbeats
+                    .record_error("cleanup", err.to_string());
             } else {
                 tracing::debug!(
                     retention_days = runs_retention,
                     "runs retention sweep completed"
                 );
             }
+            cleanup_state.inner.heartbeats.record_tick("cleanup", started);
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
+
+    // ---- Multi-worker fork decision -------------------------------------
+    //
+    // When `server.workers > 1` and we are not already a forked child,
+    // this process becomes the master: it forks N-1 worker subprocesses
+    // (each of which re-enters `serve()` with `AIONE_WORKER_CHILD=1`) and
+    // then supervises them. The master itself never serves HTTP requests.
+    let worker_count = workers_value;
+    let is_child = std::env::var_os("AIONE_WORKER_CHILD").is_some();
+    if worker_count > 1 && !is_child {
+        // Clone the path-ish args we have already moved into AppState so
+        // the master can re-spawn workers with the same overrides.
+        return run_master(
+            host,
+            port,
+            config_for_master,
+            database_for_master,
+            auth_token_for_master,
+            worker_count,
+            state.inner.config.read().await.server.worker_stop_grace_secs,
+        )
+        .await;
+    }
+    if is_child {
+        eprintln!(
+            "aione-cli worker child process started (pid {})",
+            std::process::id()
+        );
+    }
+
     let app = api::router(state).layer(TraceLayer::new_for_http());
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let local_addr = listener.local_addr()?;
+    // SO_REUSEPORT lets every worker bind the same address simultaneously;
+    // the kernel load-balances new connections across them.
+    let std_listener = match reuseport::build_reuseport_listener(addr) {
+        Ok(l) => l,
+        Err(err) if worker_count > 1 => {
+            tracing::warn!(
+                error = %err,
+                "SO_REUSEPORT bind failed; first worker wins, others will hit EADDRINUSE"
+            );
+            std::net::TcpListener::bind(addr)?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let local_addr = std_listener.local_addr()?;
     println!("aione-cli listening on http://{local_addr}");
     if let Some(token) = printed_auth_token {
         println!("auth token: {token}");
         println!("web ui: http://{local_addr}/?token={}", url_encode(&token));
         println!("api auth: Authorization: Bearer {token}");
     }
+    let listener = tokio::net::TcpListener::from_std(std_listener)?;
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown_state))
         .await?;
+    Ok(())
+}
+
+/// Run the master process: fork N-1 worker subprocesses, supervise them,
+/// restart on crash, and clean up on SIGTERM / SIGINT. The master itself
+/// never serves HTTP requests.
+#[allow(clippy::too_many_arguments)]
+async fn run_master(
+    host: String,
+    port: u16,
+    config: Option<PathBuf>,
+    database: Option<PathBuf>,
+    auth_token: Option<String>,
+    worker_count: u32,
+    grace_secs: u64,
+) -> anyhow::Result<()> {
+    use std::ffi::OsString;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let child_count = worker_count.saturating_sub(1);
+    eprintln!(
+        "aione-cli master (pid {}) spawning {} worker(s)",
+        std::process::id(),
+        child_count
+    );
+
+    let program = std::env::current_exe().context("resolving current_exe for fork")?;
+    let mut args: Vec<OsString> = vec![OsString::from("serve")];
+    args.push(OsString::from("--host"));
+    args.push(OsString::from(&host));
+    args.push(OsString::from("--port"));
+    args.push(OsString::from(port.to_string()));
+    if let Some(c) = &config {
+        args.push(OsString::from("--config"));
+        args.push(c.as_os_str().to_os_string());
+    }
+    if let Some(d) = &database {
+        args.push(OsString::from("--database"));
+        args.push(d.as_os_str().to_os_string());
+    }
+    if let Some(a) = &auth_token {
+        args.push(OsString::from("--auth-token"));
+        args.push(OsString::from(a));
+    }
+    args.push(OsString::from("--workers"));
+    args.push(OsString::from("1"));
+
+    // Tag every child so it can detect it was forked by the master and
+    // skip the fork-decision branch in its own `serve()` invocation.
+    let extra_env: Vec<(String, String)> = vec![(
+        "AIONE_WORKER_CHILD".to_string(),
+        "1".to_string(),
+    )];
+
+    let mut handles = cluster::spawn_workers(child_count, &program, args.clone(), &extra_env)
+        .context("spawning worker subprocesses")?;
+    cluster::isolate_workers(&mut handles);
+
+    let program_arc = Arc::new(program);
+    let args_arc = Arc::new(args);
+    let extra_env_arc = Arc::new(extra_env);
+    let handles_arc = Arc::new(Mutex::new(handles));
+
+    // Forward the master SIGINT/SIGTERM to workers as SIGTERM, in the
+    // background so it does not block the supervise loop below.
+    let initial_pids: Vec<u32> = handles_arc
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|h| h.child.id())
+        .collect();
+    tokio::spawn(cluster::forward_signals_to_workers(initial_pids));
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing SIGTERM handler for master")?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("installing SIGINT handler for master")?;
+
+    let mut shutdown_requested = false;
+    while !shutdown_requested {
+        tokio::select! {
+            _ = sigterm.recv() => {
+                eprintln!("master: received SIGTERM, shutting down");
+                shutdown_requested = true;
+            }
+            _ = sigint.recv() => {
+                eprintln!("master: received SIGINT, shutting down");
+                shutdown_requested = true;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                let mut restart_pending: Vec<usize> = Vec::new();
+                {
+                    let mut handles = handles_arc.lock().unwrap();
+                    for (idx, h) in handles.iter_mut().enumerate() {
+                        match h.child.try_wait() {
+                            Ok(Some(status)) => {
+                                eprintln!(
+                                    "master: worker #{} exited ({})",
+                                    idx, status
+                                );
+                                if cluster::can_restart(h) {
+                                    restart_pending.push(idx);
+                                } else {
+                                    eprintln!(
+                                        "master: worker #{} restart limit reached, slot left empty",
+                                        idx
+                                    );
+                                }
+                            }
+                            Ok(None) => continue,
+                            Err(err) => {
+                                eprintln!(
+                                    "master: worker #{} try_wait error: {err}",
+                                    idx
+                                );
+                            }
+                        }
+                    }
+                }
+                for idx in restart_pending {
+                    let mut handles = handles_arc.lock().unwrap();
+                    let h = &mut handles[idx];
+                    cluster::record_restart(h);
+                    let args_clone = (*args_arc).clone();
+                    match cluster::replace_worker(
+                        &program_arc,
+                        args_clone,
+                        extra_env_arc.as_slice(),
+                    ) {
+                        Ok(new_h) => {
+                            let pid = new_h.child.id();
+                            h.child = new_h.child;
+                            h.started_at = new_h.started_at;
+                            eprintln!(
+                                "master: worker #{} restarted (pid {pid})",
+                                idx
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "master: failed to restart worker #{}: {err}",
+                                idx
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut handles = handles_arc.lock().unwrap();
+    cluster::wait_with_termination(&mut handles, grace_secs)?;
     Ok(())
 }
 

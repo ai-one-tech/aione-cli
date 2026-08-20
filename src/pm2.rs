@@ -47,21 +47,30 @@ impl Default for Pm2Manager {
 }
 
 impl Pm2Manager {
+    /// Construct a `Pm2Manager` with a fresh `Heartbeats` registry.
+    /// Production callers go through `with_poll_interval` to share an
+    /// existing registry; tests can just use `Default::default()`.
     pub fn new() -> Self {
-        Self::with_poll_interval(30)
+        Self::with_poll_interval(30, crate::api::diagnostics::Heartbeats::new())
     }
 
     /// Construct a `Pm2Manager` and spawn its 30s/10s jlist polling task that
     /// reconciles the in-memory cache with `pm2 jlist` (covers processes
-    /// killed externally, OOM, or restarted by pm2 itself).
-    pub fn with_poll_interval(interval_secs: u64) -> Self {
+    /// killed externally, OOM, or restarted by pm2 itself). The
+    /// `heartbeats` registry receives a `record_tick("pm2", started)` call
+    /// after every poll so `/api/diagnostics/background` can surface the
+    /// real cost.
+    pub fn with_poll_interval(
+        interval_secs: u64,
+        heartbeats: Arc<crate::api::diagnostics::Heartbeats>,
+    ) -> Self {
         let (sender, _) = broadcast::channel(1024);
         let cache: Arc<RwLock<HashMap<i64, Pm2Process>>> = Arc::new(RwLock::new(HashMap::new()));
         let manager = Self {
             cache: Arc::clone(&cache),
             sender,
         };
-        manager.spawn_reconcile(interval_secs);
+        manager.spawn_reconcile(interval_secs, heartbeats);
         manager
     }
 
@@ -138,13 +147,18 @@ impl Pm2Manager {
         parse_jlist(&String::from_utf8_lossy(&output.stdout))
     }
 
-    fn spawn_reconcile(&self, interval_secs: u64) {
+    fn spawn_reconcile(
+        &self,
+        interval_secs: u64,
+        heartbeats: Arc<crate::api::diagnostics::Heartbeats>,
+    ) {
         let cache = Arc::clone(&self.cache);
         let sender = self.sender.clone();
         let interval_secs = interval_secs.max(1);
         tokio::spawn(async move {
             // Initial sync — load current cache so the first SSE snapshot
             // emitted by `subscribe().recv` reconcilers has data.
+            let initial_started = std::time::Instant::now();
             match Self::run_jlist_static().await {
                 Ok(processes) => {
                     let mut cache_write = cache.write().await;
@@ -155,12 +169,15 @@ impl Pm2Manager {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "pm2 initial jlist failed");
+                    heartbeats.record_error("pm2", err.to_string());
                 }
             }
+            heartbeats.record_tick("pm2", initial_started);
 
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.tick().await; // skip the immediate fire (already synced above)
             loop {
+                let tick_started = std::time::Instant::now();
                 ticker.tick().await;
                 match Self::run_jlist_static().await {
                     Ok(processes) => {
@@ -196,8 +213,10 @@ impl Pm2Manager {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "pm2 jlist reconcile failed");
+                        heartbeats.record_error("pm2", err.to_string());
                     }
                 }
+                heartbeats.record_tick("pm2", tick_started);
             }
         });
     }

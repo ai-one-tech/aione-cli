@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod diagnostics;
+
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
@@ -51,6 +53,12 @@ pub struct AppStateInner {
     pub term_grid: crate::term_grid::TermGridManager,
     pub runs: crate::runs_event::RunsManager,
     pub auth: AuthSettings,
+    /// Centralized per-task heartbeat registry used by
+    /// `GET /api/diagnostics/background`. See `diagnostics::Heartbeats`.
+    pub heartbeats: Arc<diagnostics::Heartbeats>,
+    /// Bounded ring buffer of recent diagnostic samples fed by the
+    /// background sampler. Read by `GET /api/diagnostics/history`.
+    pub sampler: Arc<std::sync::RwLock<crate::runtime::sampler::RingBuffer>>,
 }
 
 #[derive(Debug, Clone)]
@@ -252,11 +260,20 @@ impl AppState {
         }
         let auth = AuthSettings::from_config(&config, auth_token)?;
         let db = Database::open(&paths.database)?;
+        let heartbeats = diagnostics::Heartbeats::new();
         let sessions = SessionManager::new(db.clone());
         let probe = ProbeEventManager::new(db.clone());
         let pm2_interval = config.settings.pm2_poll_interval_secs.max(1);
         let term_grid_interval = config.settings.term_grid_poll_interval_secs.max(1);
-        let pm2 = crate::pm2::Pm2Manager::with_poll_interval(pm2_interval);
+        // Probe cleanup runs on its own 30s loop (was previously inside
+        // the hourly `cleanup` loop in main::serve). Hardcoded for now;
+        // configurable later via AppSettings if needed.
+        let probe_interval: u64 = 30;
+        let probe_retention = config.settings.probe_retention_days;
+        let pm2 = crate::pm2::Pm2Manager::with_poll_interval(
+            pm2_interval,
+            Arc::clone(&heartbeats),
+        );
         let runs = crate::runs_event::RunsManager::new();
         let action_runs = ActionRunManager::with_runs_sender(
             db.clone(),
@@ -268,10 +285,27 @@ impl AppState {
             },
             runs.sender_clone(),
         );
+        // Capture the sampler knobs BEFORE `config` is moved into
+        // `config_lock`. They are u64 / usize and cheap to copy.
+        let history_capacity = config.settings.history_capacity;
+        let sample_interval_secs = config.settings.sample_interval_secs;
         let config_lock = Arc::new(RwLock::new(config));
         let term_grid = crate::term_grid::TermGridManager::with_poll_interval(
             Arc::clone(&config_lock),
             term_grid_interval,
+            Arc::clone(&heartbeats),
+        );
+        // Probe events cleanup is now its own 30s loop (previously it lived
+        // inside the hourly `cleanup` loop in main::serve).
+        // 30s tick; probe.spawn_periodic_cleanup takes an interval_secs
+        // argument so it stays overridable later via config.
+        probe.spawn_periodic_cleanup(probe_interval, probe_retention, Arc::clone(&heartbeats));
+        // Sampler for /api/diagnostics/history. Spawned once at AppState
+        // construction; the returned Arc is what the handler reads from.
+        let sampler = crate::runtime::sampler::spawn_raw(
+            history_capacity,
+            sample_interval_secs,
+            Arc::clone(&heartbeats),
         );
         Ok(Self {
             inner: Arc::new(AppStateInner {
@@ -285,6 +319,8 @@ impl AppState {
                 term_grid,
                 runs,
                 auth,
+                heartbeats,
+                sampler,
             }),
         })
     }
@@ -408,6 +444,20 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/*path", get(asset))
         .route("/mcp", post(mcp_handler))
         .route("/api/mcp/info", get(mcp_info))
+        // Public runtime diagnostics endpoints. No auth required so
+        // curl/浏览器 can hit them directly during incident response.
+        .route(
+            "/api/diagnostics",
+            get(diagnostics::snapshot_handler),
+        )
+        .route(
+            "/api/diagnostics/history",
+            get(diagnostics::history_handler),
+        )
+        .route(
+            "/api/diagnostics/background",
+            get(diagnostics::background_handler),
+        )
         .layer(cors)
         .with_state(state.clone())
 }
