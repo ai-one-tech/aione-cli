@@ -27,11 +27,15 @@ cells:
     id: cell-1-0
     order: 3
     title: package:linux
-  - cwd: .
+  - command:
+      default: cargo update
+    cwd: .
     delay: 0
+    env: {}
+    envFiles: []
     id: cell-1-1
     order: 4
-    title: Terminal 4
+    title: update lock
 initialDelay: 2000
 language: zh
 layout:
