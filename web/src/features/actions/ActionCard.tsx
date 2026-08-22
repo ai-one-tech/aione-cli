@@ -17,7 +17,8 @@ import { Card } from '../../components/ui/card'
 import { statusTone } from '../../lib/actions'
 import { formatDuration } from '../../lib/duration'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
-import type { ActionDefinition, ActionRun } from '../../types'
+import { useLogPagination } from '../../lib/useLogPagination'
+import type { ActionDefinition, ActionRun, ActionRunEvent } from '../../types'
 import { statusLabel, useI18n } from '../../i18n'
 
 export function ActionCard({
@@ -39,6 +40,7 @@ export function ActionCard({
   onExpandLogs,
   onOpenHistory,
   readOnly = false,
+  autoStart = false,
 }: {
   action: ActionDefinition
   run?: ActionRun
@@ -58,11 +60,32 @@ export function ActionCard({
   onExpandLogs: (runId: string) => void
   onOpenHistory: (action: ActionDefinition) => void
   readOnly?: boolean
+  /** 是否已开启自启动。开启时在卡片左上角显示「自启动」徽章。 */
+  autoStart?: boolean
 }) {
   const { language, t } = useI18n()
   const status = run?.status ?? 'not_run'
   const isRunning = status === 'running'
-  const logs = run?.logs?.slice(-logLineLimit) ?? []
+  const liveLogs = run?.logs ?? []
+  // Page size for "load older history" requests: use the same cap as the
+  // live tail so each older chunk matches what the user can already see.
+  const pageSize = Math.max(1, logLineLimit)
+  // Bump every time a new live-tail row is appended so the pagination
+  // hook can distinguish "prepended older rows" (shift scrollTop) from
+  // "appended live rows" (preserve scrollTop so the sticky-bottom UX
+  // keeps the user pinned to the latest output).
+  const tailGrew = liveLogs.length
+  const { olderLogs, loadingMore, hasMore, attach: attachLogPagination } = useLogPagination({
+    runId: run?.id ?? null,
+    pageSize,
+    tailGrew,
+  })
+  // Compose the visible list: older prepended rows (chronologically
+  // earlier) + the live tail (chronologically later). Live tail is
+  // capped at logLineLimit so we slice it after splicing.
+  const logs: ActionRunEvent[] = olderLogs.length > 0
+    ? [...olderLogs, ...liveLogs.slice(-pageSize)]
+    : liveLogs.slice(-pageSize)
   // 服务端在 snapshot / 每 5s heartbeat 帧里实时计算 uptime_secs，前端直接
   // 读取展示，避免本地 setInterval 驱动重渲染。
   const runningForLabel = isRunning && typeof run?.uptime_secs === 'number'
@@ -77,7 +100,16 @@ export function ActionCard({
     : null
 
   return (
-    <Card className="flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>
+    <Card className="relative flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>
+      {autoStart && (
+        <span
+          className="absolute -left-1 -top-1 inline-flex h-5 items-center gap-1 rounded-full border border-background bg-amber-500 px-1.5 text-[10px] font-semibold leading-none text-white shadow-sm"
+          title={t('autoStart.badgeTooltip')}
+          aria-label={t('autoStart.badgeTooltip')}
+        >
+          {t('autoStart.badge')}
+        </span>
+      )}
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <h2 className="truncate text-base font-semibold">{action.name}</h2>
@@ -242,6 +274,7 @@ export function ActionCard({
           if (element && stickyLogRefs.current[action.id]) {
             scrollElementToBottom(element)
           }
+          attachLogPagination(element)
         }}
         onScroll={(event) => {
           stickyLogRefs.current[action.id] = isScrolledToBottom(event.currentTarget)
@@ -250,8 +283,17 @@ export function ActionCard({
       >
         <div className="mb-2 flex items-center gap-2 text-slate-500">
           <Terminal className="h-3.5 w-3.5 text-primary" />
-          <span className="text-slate-400">{t('action.lastLogLines', { count: logLineLimit })}</span>
+          <span className="text-slate-400">{t('action.logOutput')}</span>
         </div>
+        {olderLogs.length > 0 || loadingMore ? (
+          <div className="mb-2 text-slate-500">
+            {loadingMore
+              ? t('action.loadingOlderLogs')
+              : hasMore
+                ? t('action.scrollUpForMore')
+                : t('action.noMoreHistory')}
+          </div>
+        ) : null}
         {logs.length ? (
           logs.map((event, index) => (
             <div

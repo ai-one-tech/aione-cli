@@ -257,6 +257,7 @@ cargo run -- paths
    - `Environment File`：环境变量文件路径，例如 `.env.local`。
    - `Operation Type`：当前固定为 `shell`。
    - `Shell Command`：实际执行的 Shell 命令。
+   - `Run as user`（POSIX only，可选）：从设置页维护的凭据中挑一个。设置后子进程在 spawn 前会切换到该 OS 用户身份，要求 aione 服务以 root 启动，详见 `docs/agents/user-credentials.md`。Windows 下不显示。
 4. 点击 `Save` 保存。
 
 ### 运行与停止

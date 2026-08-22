@@ -1,8 +1,9 @@
-import type { FormEvent } from 'react'
+import { forwardRef, useImperativeHandle, useRef, useState, type FormEvent } from 'react'
 import { Button } from '../../components/ui/button'
 import { Dialog } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
 import { useI18n, type Language } from '../../i18n'
+import { UserCredentialsPanel, type UserCredentialsHandle } from './UserCredentialsPanel'
 
 export function SettingsDialog({
   open,
@@ -27,7 +28,12 @@ export function SettingsDialog({
   onRunsRetentionDaysChange,
   onPm2PollIntervalSecsChange,
   onTermGridPollIntervalSecsChange,
+  autoStartDelaySecs,
+  onAutoStartDelaySecsChange,
   onLanguageChange,
+  credentialsRef,
+  onBeforeSubmit,
+  credentialsBusy = false,
 }: {
   open: boolean
   terminalLogLines: string
@@ -51,11 +57,17 @@ export function SettingsDialog({
   onRunsRetentionDaysChange: (value: string) => void
   onPm2PollIntervalSecsChange: (value: string) => void
   onTermGridPollIntervalSecsChange: (value: string) => void
+  autoStartDelaySecs: string
+  onAutoStartDelaySecsChange: (value: string) => void
   onLanguageChange: (value: Language) => void
+  credentialsRef?: (handle: UserCredentialsHandle | null) => void
+  onBeforeSubmit?: () => Promise<boolean>
+  credentialsBusy?: boolean
 }) {
   const { t } = useI18n()
   const canSubmit =
     !isSaving &&
+    !credentialsBusy &&
     !!terminalLogLines &&
     !!terminalLogBytesPerLine &&
     !!terminalLogBytesPerRun &&
@@ -63,7 +75,9 @@ export function SettingsDialog({
     !!probeRetentionDays &&
     !!runsRetentionDays &&
     !!pm2PollIntervalSecs &&
-    !!termGridPollIntervalSecs
+    !!termGridPollIntervalSecs &&
+    autoStartDelaySecs !== '' &&
+    Number(autoStartDelaySecs) >= 0
 
   return (
     <Dialog
@@ -80,12 +94,21 @@ export function SettingsDialog({
             form="settings-dialog-form"
             disabled={!canSubmit}
           >
-            {isSaving ? t('common.saving') : t('common.save')}
+            {isSaving || credentialsBusy ? t('common.saving') : t('common.save')}
           </Button>
         </>
       }
     >
-      <form id="settings-dialog-form" className="space-y-5" onSubmit={onSubmit}>
+      <form id="settings-dialog-form" className="space-y-5" onSubmit={async (event) => {
+          if (onBeforeSubmit) {
+            const ok = await onBeforeSubmit()
+            if (!ok) {
+              event.preventDefault()
+              return
+            }
+          }
+          onSubmit(event)
+        }}>
         <div className="space-y-2">
           <label htmlFor="display-language" className="block text-sm font-medium">
             {t('settings.language')}
@@ -220,6 +243,28 @@ export function SettingsDialog({
             required
           />
           <p className="text-xs text-muted-foreground">{t('settings.termGridPollIntervalSecsHint')}</p>
+        </div>
+        <div className="space-y-2">
+          <label htmlFor="auto-start-delay-secs" className="block text-sm font-medium">
+            {t('settings.autoStartDelaySecs')}
+          </label>
+          <Input
+            id="auto-start-delay-secs"
+            type="number"
+            min={0}
+            step={1}
+            value={autoStartDelaySecs}
+            onChange={(event) => onAutoStartDelaySecsChange(event.target.value)}
+            required
+          />
+          <p className="text-xs text-muted-foreground">{t('settings.autoStartDelaySecsHint')}</p>
+        </div>
+        <div className="space-y-2 border-t border-border/60 pt-4">
+          <div>
+            <h3 className="text-sm font-semibold">{t('users.title')}</h3>
+            <p className="text-xs text-muted-foreground">{t('users.description')}</p>
+          </div>
+          <UserCredentialsPanel ref={credentialsRef} />
         </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
       </form>

@@ -18,6 +18,7 @@ export function formFromAction(action?: ActionDefinition): ActionFormState {
       .join('\n'),
     envFile: action.env_file ?? '',
     command: action.command,
+    userCredentialId: action.user_credential_id ?? '',
   }
 }
 
@@ -36,6 +37,7 @@ export function envFromText(text: string) {
 }
 
 export function actionPayload(form: ActionFormState) {
+  const userCredentialId = form.userCredentialId.trim()
   return {
     name: form.name.trim(),
     group: groupName(form.group),
@@ -44,6 +46,7 @@ export function actionPayload(form: ActionFormState) {
     env_file: form.envFile.trim() || undefined,
     type: 'shell',
     command: form.command,
+    user_credential_id: userCredentialId || undefined,
   }
 }
 

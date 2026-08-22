@@ -60,3 +60,41 @@ export function logout() {
 export function mcpInfo(signal?: AbortSignal) {
   return api<McpInfo>('/api/mcp/info', { signal })
 }
+
+// --- User credential management (POSIX only) ---
+
+import type {
+  Credential,
+  CredentialInput,
+  CredentialListResponse,
+  PlatformInfo,
+  VerifyResult,
+} from '../types'
+
+export function listCredentials(signal?: AbortSignal) {
+  return api<CredentialListResponse>('/api/settings/users', { signal })
+}
+
+export function putCredentials(credentials: CredentialInput[]) {
+  return api<CredentialListResponse>('/api/settings/users', {
+    method: 'PUT',
+    body: JSON.stringify({ credentials }),
+  })
+}
+
+export function deleteCredential(id: string) {
+  return api<{ ok: boolean; id: string }>(`/api/settings/users/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+}
+
+export function verifyCredential(body: { id?: string; username?: string; password: string }) {
+  return api<VerifyResult>('/api/settings/users/verify', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function getPlatformInfo(signal?: AbortSignal) {
+  return api<PlatformInfo>('/api/settings/platform', { signal })
+}

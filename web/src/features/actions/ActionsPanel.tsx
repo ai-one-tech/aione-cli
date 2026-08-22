@@ -38,6 +38,7 @@ export function ActionsPanel({
   onExpandLogs,
   onOpenHistory,
   readOnly = false,
+  autoStartSet,
   title,
   description,
   headerAction,
@@ -75,6 +76,8 @@ export function ActionsPanel({
   onExpandLogs: (runId: string) => void
   onOpenHistory: (action: ActionDefinition) => void
   readOnly?: boolean
+  /** Set of `${target_kind}:${target_id}` for items currently configured to auto-start. */
+  autoStartSet?: Set<string>
   title?: string
   description?: string
   headerAction?: ReactNode
@@ -96,13 +99,15 @@ export function ActionsPanel({
             <h2 className="text-lg font-semibold">{title ?? t('app.actions')}</h2>
             <p className="text-xs text-muted-foreground">{description ?? t('action.description')}</p>
           </div>
-          {headerAction}
-          {!readOnly && !headerAction && (
-            <Button onClick={onOpenCreate}>
-              <Plus className="h-4 w-4" />
-              {t('action.add')}
-            </Button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {headerAction}
+            {!readOnly && (
+              <Button onClick={onOpenCreate}>
+                <Plus className="h-4 w-4" />
+                {t('action.add')}
+              </Button>
+            )}
+          </div>
         </div>
       )}
 
@@ -195,6 +200,15 @@ export function ActionsPanel({
             onExpandLogs={onExpandLogs}
             onOpenHistory={onOpenHistory}
             readOnly={readOnly}
+            autoStart={
+              autoStartSet
+                ? autoStartSet.has(
+                    action.id.startsWith('term-grid:')
+                      ? `term_grid:${action.id}`
+                      : `action:${action.id}`,
+                  )
+                : false
+            }
           />
         ))}
         {!visibleActions.length && (

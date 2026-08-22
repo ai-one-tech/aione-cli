@@ -1,0 +1,143 @@
+import type { QueryClient } from '@tanstack/react-query'
+import type { ActionDefinition, ActionRun, ActionRunEvent } from '../types'
+
+/**
+ * React Query cache key for the live `action-runs` list. Every place that
+ * builds / mutates the list routes through here so the SSE bridge and the
+ * optimistic UI updates stay aligned on the same shape.
+ */
+export const ACTION_RUNS_QUERY_KEY = ['action-runs'] as const
+
+/**
+ * Marker prefix used by `insertOptimisticRunningRun` so the SSE `created`
+ * handler can recognise and evict the temporary entry once the server
+ * pushes the authoritative run.
+ *
+ * Note: backend run ids are UUID v4, so this string can never collide with
+ * an authoritative id.
+ */
+export const PLACEHOLDER_RUN_ID_PREFIX = 'placeholder-action-run-'
+
+/**
+ * Build the live optimistic `ActionRun` record inserted into the cache the
+ * instant the user clicks "立即启动" inside the auto-start dialog. The
+ * real server push (a `kind: 'created'` SSE delta) will overwrite this
+ * entry — see `clearPlaceholderRunsForAction` — so we set
+ * `started_at` to the epoch so `latestRun` always prefers the real run
+ * if both end up in the cache simultaneously.
+ */
+function buildOptimisticRunningRun(action: ActionDefinition): ActionRun {
+  return {
+    id: `${PLACEHOLDER_RUN_ID_PREFIX}${action.id}-${Date.now()}`,
+    action_id: action.id,
+    action_name: action.name,
+    group: action.group,
+    rendered_command: action.command,
+    cwd: action.cwd,
+    status: 'running',
+    started_at: new Date(0).toISOString(),
+    logs: [],
+  }
+}
+
+/**
+ * Insert an optimistic `running` record for `action` so the matching
+ * `ActionCard` switches its badge to "运行中" before the server has had a
+ * chance to broadcast the `created` SSE delta. Pair every call with
+ * `clearPlaceholderRunsForAction` once the real run lands.
+ */
+export function insertOptimisticRunningRun(
+  queryClient: QueryClient,
+  action: ActionDefinition,
+): void {
+  const placeholder = buildOptimisticRunningRun(action)
+  queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) => {
+    const list = prev ?? []
+    // Avoid piling up duplicate placeholders when the user re-clicks
+    // "立即启动" before the server has settled.
+    const filtered = list.filter(
+      (run) => !(run.id.startsWith(PLACEHOLDER_RUN_ID_PREFIX) && run.action_id === action.id),
+    )
+    return [...filtered, placeholder]
+  })
+}
+
+/**
+ * Drop every placeholder entry for `actionId`. Called from the SSE
+ * `created` handler so the temporary optimistic record is replaced (not
+ * duplicated) by the authoritative one.
+ */
+export function clearPlaceholderRunsForAction(
+  queryClient: QueryClient,
+  actionId: string,
+): void {
+  queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) => {
+    const list = prev ?? []
+    return list.filter(
+      (run) => !(run.id.startsWith(PLACEHOLDER_RUN_ID_PREFIX) && run.action_id === actionId),
+    )
+  })
+}
+
+/**
+ * Append a real `created` payload (as it arrives over SSE) into the cache.
+ * Idempotent on `run_id` so race conditions with the periodic snapshot
+ * frame can never duplicate the row.
+ *
+ * Mirrors the inline `case 'created':` branch in `App.tsx`; keeping the
+ * same body in one place ensures the auto-start optimistic insert and the
+ * server-driven path share identical merge semantics.
+ */
+export function appendCreatedRunToCache(
+  queryClient: QueryClient,
+  raw: unknown,
+): void {
+  if (typeof raw !== 'object' || raw === null) return
+  const created = raw as {
+    run_id?: unknown
+    action_id?: unknown
+    status?: unknown
+    started_at?: unknown
+    finished_at?: unknown
+    uptime_secs?: unknown
+    user_username?: unknown
+    rendered_command?: unknown
+    cwd?: unknown
+    action_name?: unknown
+    group?: unknown
+    exit_code?: unknown
+  }
+  const runId = typeof created.run_id === 'string' ? created.run_id : null
+  const actionId = typeof created.action_id === 'string' ? created.action_id : null
+  if (!runId || !actionId) return
+  const newRun: ActionRun = {
+    id: runId,
+    action_id: actionId,
+    action_name: typeof created.action_name === 'string' ? created.action_name : '',
+    group: typeof created.group === 'string' ? created.group : '',
+    rendered_command: typeof created.rendered_command === 'string'
+      ? created.rendered_command
+      : '',
+    cwd: typeof created.cwd === 'string' ? created.cwd : undefined,
+    status: (created.status as ActionRun['status']) ?? 'running',
+    exit_code: typeof created.exit_code === 'number' ? created.exit_code : undefined,
+    started_at: typeof created.started_at === 'string'
+      ? created.started_at
+      : new Date().toISOString(),
+    finished_at: typeof created.finished_at === 'string'
+      ? created.finished_at
+      : undefined,
+    uptime_secs: typeof created.uptime_secs === 'number'
+      ? created.uptime_secs
+      : undefined,
+    logs: [],
+  }
+  queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) => {
+    const list = prev ?? []
+    if (list.some((run) => run.id === runId)) return list
+    const withoutPlaceholders = list.filter(
+      (run) => !(run.id.startsWith(PLACEHOLDER_RUN_ID_PREFIX) && run.action_id === actionId),
+    )
+    return [...withoutPlaceholders, newRun]
+  })
+}

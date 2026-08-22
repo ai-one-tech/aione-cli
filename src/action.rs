@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::task::JoinHandle;
 
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
@@ -73,6 +74,34 @@ pub struct ActionRunManager {
     /// Optional sender for the runs-history SSE stream. Tests that don't need
     /// this bus pass `None` (or use the existing 2-arg constructor).
     runs_sender: Option<broadcast::Sender<crate::runs_event::RunsEvent>>,
+    credentials: Arc<RwLock<Option<crate::credentials::CredentialsFile>>>,
+    /// Coalescing window for the per-run flush loop. Each running run gets
+    /// a background task that, every `FLUSH_INTERVAL`, drains its dirty
+    /// stdout/stderr buffers into SQLite. Tunable at compile time via the
+    /// `AIONE_FLUSH_INTERVAL_MS` env var; clamped to ≤1s per design.
+    flush_interval: Duration,
+    /// Tracks all per-run flush tasks we've spawned. We don't join on
+    /// these — the whole manager is dropped when the process exits — but
+    /// keeping them reachable lets us `abort()` on shutdown if we ever
+    /// need to. Uses `std::sync::Mutex` so the manager can stay `Clone`
+    /// without forcing every reader through an async lock.
+    flush_handles: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
+}
+
+/// Maximum flush interval we will accept. Set to 1s per the
+/// `/api/auto-start` latency investigation: longer intervals leave more
+/// time for stdout writes to build up inside the in-memory buffer before
+/// they hit SQLite, and during that window a read can still see stale
+/// data after the run has already terminated.
+const MAX_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+
+fn resolve_flush_interval() -> Duration {
+    let ms = std::env::var("AIONE_FLUSH_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(500);
+    let clamped = ms.clamp(50, MAX_FLUSH_INTERVAL.as_millis() as u64);
+    Duration::from_millis(clamped)
 }
 
 struct ManagedActionRun {
@@ -84,6 +113,19 @@ struct ManagedActionRun {
     stdout: Mutex<String>,
     stderr: Mutex<String>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    /// Dirty flag set by readers whenever stdout/stderr gain new bytes.
+    /// A per-run flush task wakes every `FLUSH_INTERVAL` (≤1s) and only
+    /// touches SQLite when this flag is set, collapsing the per-line
+    /// write storm that previously blocked every other DB reader behind
+    /// the global `Database::conn` mutex. See `ActionRunManager::ensure_flush_loop`.
+    dirty: AtomicBool,
+    /// One-shot guard so the per-run flush task is spawned at most once
+    /// even when the stdout and stderr readers race.
+    flush_started: AtomicBool,
+    /// Signals the per-run flush loop to exit. Set by `finish_persist_run`
+    /// after the final write so the background task can drop its `Arc<Self>`
+    /// reference and free the run cleanly.
+    flush_cancel: tokio::sync::Notify,
     /// Per-run subscriber channel (used by `/api/action-runs/:id/events`).
     sender: broadcast::Sender<ActionRunEvent>,
     /// Back-reference to `ActionRunManager::all_sender` so `push_event` can
@@ -134,6 +176,12 @@ pub struct ActionRunMeta {
     /// 计算填充。前端直接读取展示，避免依赖本地 setInterval 计算。
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub uptime_secs: Option<i64>,
+    /// OS username the child was switched to, if any. `None` means the
+    /// Action ran as the service process user. Surfaced in the Web UI
+    /// and in the runs-history list so operators can audit which actions
+    /// ran with elevated identity.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub user_username: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,6 +253,9 @@ impl ActionRunManager {
             db,
             all_sender,
             runs_sender: None,
+            credentials: Arc::new(RwLock::new(None)),
+            flush_interval: resolve_flush_interval(),
+            flush_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -234,6 +285,17 @@ impl ActionRunManager {
         let mut manager = Self::new(db, retention);
         manager.runs_sender = Some(runs_sender);
         manager
+    }
+
+    /// Inject the shared credentials handle from `AppStateInner`. Set
+    /// once during `AppState::new`; the run path reads it under the
+    /// credentials lock to resolve a `user_credential_id`.
+    pub fn with_credentials(
+        mut self,
+        credentials: Arc<RwLock<Option<crate::credentials::CredentialsFile>>>,
+    ) -> Self {
+        self.credentials = credentials;
+        self
     }
 
     /// Subscribe to status/log events from **every** action run managed by this
@@ -309,6 +371,18 @@ impl ActionRunManager {
             cmd.current_dir(cwd);
         }
         cmd.envs(&env);
+        // Resolve the user_credential_id (if any) BEFORE we start
+        // building the Command so a missing credential surfaces as a
+        // clean run failure rather than a half-spawned child.
+        let resolved_user = self.resolve_user_for_action(&action)?;
+        if let Some(user) = &resolved_user {
+            tracing::info!(
+                action_id = %action.id,
+                username = %user.username,
+                uid = user.uid,
+                "action will run as OS user from credentials"
+            );
+        }
 
         let mut child = cmd.spawn().context("starting action")?;
         let stdout = child
@@ -336,6 +410,7 @@ impl ActionRunManager {
                 started_at: Utc::now(),
                 finished_at: None,
                 uptime_secs: None,
+                user_username: resolved_user.as_ref().map(|u| u.username.clone()),
             }),
             logs: Mutex::new(VecDeque::new()),
             terminal_log_lines: Arc::clone(&self.terminal_log_lines),
@@ -344,9 +419,12 @@ impl ActionRunManager {
             stdout: Mutex::new(String::new()),
             stderr: Mutex::new(String::new()),
             stop_tx: Mutex::new(Some(stop_tx)),
+            flush_cancel: tokio::sync::Notify::new(),
             sender,
             all_sender: self.all_sender.clone(),
             runs_sender: self.runs_sender.clone(),
+            dirty: AtomicBool::new(false),
+            flush_started: AtomicBool::new(false),
         });
 
         let started_response = {
@@ -363,10 +441,29 @@ impl ActionRunManager {
             }
         };
         let started_at = run.meta.read().await.started_at;
-        if let Err(err) =
-            self.db
-                .insert_started_run(&started_response, &action.name, &action.group, started_at)
-        {
+        // `Database::insert_started_run_for_user` runs synchronous SQL
+        // against the r2d2 pool. Without `spawn_blocking` it would stall
+        // the tokio worker for the duration of the INSERT — under load
+        // (e.g. several concurrent action starts + the dev tooling that
+        // hits `/api/auto-start`) those stalls queue and the global db
+        // mutex surfaces as the 21s tail latency we saw on the original
+        // symptom. Moving the call onto tokio's blocking pool lets the
+        // worker keep servicing other handlers while SQLite is busy.
+        // `started_response` is moved into the closure because nothing
+        // else in this scope needs it after the INSERT succeeds.
+        let db = self.db.clone();
+        let user_username = resolved_user.as_ref().map(|u| u.username.clone());
+        let insert_result = tokio::task::spawn_blocking(move || {
+            db.insert_started_run_for_user(
+                &started_response,
+                &action.name,
+                &action.group,
+                started_at,
+                user_username.as_deref(),
+            )
+        })
+        .await?;
+        if let Err(err) = insert_result {
             let _ = child.kill().await;
             return Err(err).context("persisting started action run");
         }
@@ -375,13 +472,30 @@ impl ActionRunManager {
             .write()
             .await
             .insert(run_id.clone(), Arc::clone(&run));
+        let action_id_for_active = action.id.clone();
         self.active_by_action
             .write()
             .await
-            .insert(action.id.clone(), run_id.clone());
+            .insert(action_id_for_active, run_id.clone());
 
-        let stdout_task = spawn_reader(Arc::clone(&run), self.db.clone(), "stdout", stdout);
-        let stderr_task = spawn_reader(Arc::clone(&run), self.db.clone(), "stderr", stderr);
+        // Let every open `/api/action-runs/stream` SSE see the new run
+        // immediately instead of waiting up to 5s for the next heartbeat.
+        push_created_event(&run).await;
+
+        let manager = self.clone();
+        manager.ensure_flush_loop(&run);
+        let stdout_task = spawn_reader(
+            Arc::clone(&run),
+            manager.clone(),
+            "stdout",
+            stdout,
+        );
+        let stderr_task = spawn_reader(
+            Arc::clone(&run),
+            manager.clone(),
+            "stderr",
+            stderr,
+        );
         spawn_waiter(
             Arc::clone(&run),
             child,
@@ -398,8 +512,62 @@ impl ActionRunManager {
 
     /// 返回该 action_id 当前在 `active_by_action` 里持有的 run_id；
     /// 仅读取，不修改任何状态。给 MCP/LLM 工具在"运行/重启"前判定是否在跑。
+    /// Resolve the OS user described by `action.user_credential_id`.
+    ///
+    /// Returns:
+    /// * `Ok(None)` when the action does not request a credential switch.
+    /// * `Ok(Some(user))` when a credential was found AND it resolved on
+    ///   the local system.
+    /// * `Err(...)` when the credential id is missing, the OS user is
+    ///   unknown, or the switch-to-root rule fires. The error message is
+    ///   suitable for surfacing directly to the operator.
+    fn resolve_user_for_action(
+        &self,
+        action: &CommandDefinition,
+    ) -> anyhow::Result<Option<crate::switch_user::ResolvedUser>> {
+        let Some(cred_id) = action.user_credential_id.as_deref() else {
+            return Ok(None);
+        };
+        // On non-unix platforms resolve_user is a stub that returns an
+        // error. We translate that into a clear warning + Ok(None) so
+        // Windows deployments don't break — the warning surfaces in the
+        // log; the run proceeds as the service user.
+        if !cfg!(unix) {
+            tracing::warn!(
+                action_id = %action.id,
+                credential_id = %cred_id,
+                "user switching is not supported on Windows; running as service user"
+            );
+            return Ok(None);
+        }
+        let cred = {
+            let guard = self.credentials.blocking_read();
+            guard
+                .as_ref()
+                .and_then(|file| file.find(cred_id).cloned())
+        };
+        let Some(cred) = cred else {
+            return Err(anyhow!(
+                "user credential not found: {cred_id}"
+            ));
+        };
+        crate::switch_user::resolve_user(&cred.username).map(Some)
+    }
+
     pub async fn active_run_id(&self, action_id: &str) -> Option<String> {
         self.active_by_action.read().await.get(action_id).cloned()
+    }
+
+    /// 判定某 action_id 当前是否正在运行（含 term_grid cell，因为它们也走同一份
+    /// `active_by_action` 表）。给自启动钩子和 MCP 工具做幂等保护。
+    pub async fn is_action_running(&self, action_id: &str) -> bool {
+        if let Some(run_id) = self.active_run_id(action_id).await {
+            let runs = self.runs.read().await;
+            if let Some(run) = runs.get(&run_id) {
+                return run.meta.read().await.status == ActionRunStatus::Running;
+            }
+        }
+        false
     }
 
     /// Snapshot every known run. `inclusion` controls how many log events are
@@ -482,8 +650,29 @@ impl ActionRunManager {
         run_id: &str,
         inclusion: LogInclusion,
     ) -> anyhow::Result<ActionRunSnapshot> {
+        self.get_with_cursor(run_id, inclusion, None, 0).await
+    }
+
+    /// Variant of `get` that supports pagination cursors for "load older
+    /// history" requests from the frontend. See
+    /// `snapshot_with_cursor` / `snapshot_from_record_with_cursor` for the
+    /// cursor semantics; both `before_created_at` and `before_lines` are
+    /// only meaningful when `inclusion` is `Tail(_)`.
+    pub async fn get_with_cursor(
+        &self,
+        run_id: &str,
+        inclusion: LogInclusion,
+        before_created_at: Option<chrono::DateTime<chrono::Utc>>,
+        before_lines: usize,
+    ) -> anyhow::Result<ActionRunSnapshot> {
         if let Some(run) = self.runs.read().await.get(run_id).cloned() {
-            return Ok(snapshot(&run, inclusion).await);
+            return Ok(snapshot_with_cursor(
+                &run,
+                inclusion,
+                before_created_at,
+                before_lines,
+            )
+            .await);
         }
         // Completed runs only live on disk; fall back to the SQLite record.
         let mut record = self
@@ -491,7 +680,11 @@ impl ActionRunManager {
             .get_run(run_id)?
             .ok_or_else(|| anyhow!("unknown action run `{run_id}`"))?;
         record.trim_logs(usize::MAX);
-        Ok(snapshot_from_record(&record, inclusion))
+        Ok(snapshot_from_record_with_cursor(
+            &record,
+            inclusion,
+            before_lines,
+        ))
     }
 
     pub async fn stop(&self, run_id: &str) -> anyhow::Result<ActionRunSnapshot> {
@@ -519,7 +712,16 @@ impl ActionRunManager {
             let runs = self.runs.read().await;
             runs.get(run_id).cloned()
         };
-        let on_disk = self.db.get_run(run_id)?;
+        // `get_run` is a synchronous SELECT; run it on the blocking pool
+        // so it doesn't pin the worker while SQLite walks the runs table.
+        // `run_id` is `&str`, so clone for the 'static closure.
+        let run_id_owned = run_id.to_string();
+        let on_disk = {
+            let db = self.db.clone();
+            let run_id_for_get = run_id_owned.clone();
+            tokio::task::spawn_blocking(move || db.get_run(&run_id_for_get))
+                .await??
+        };
         if in_memory.is_none() && on_disk.is_none() {
             return Err(anyhow!("unknown action run `{run_id}`"));
         }
@@ -529,7 +731,10 @@ impl ActionRunManager {
             run.stderr.lock().await.clear();
         }
         if on_disk.is_some() {
-            self.db.clear_run_logs(run_id)?;
+            let db = self.db.clone();
+            let run_id_for_clear = run_id_owned.clone();
+            tokio::task::spawn_blocking(move || db.clear_run_logs(&run_id_for_clear))
+                .await??;
         }
         if let Some(run) = in_memory {
             Ok(snapshot(&run, LogInclusion::Full).await)
@@ -605,11 +810,62 @@ impl ActionRunManager {
             .ok_or_else(|| anyhow!("unknown action run `{run_id}`"))?;
         Ok(run.sender.subscribe())
     }
+
+    /// Spawn (idempotently) the per-run flush loop for `run`. Readers set
+    /// `run.dirty` whenever stdout/stderr grows; this loop wakes every
+    /// `flush_interval` (≤1s, configurable via `AIONE_FLUSH_INTERVAL_MS`)
+    /// and only touches SQLite when `dirty` is set. The loop exits when
+    /// `finish_persist_run` calls `flush_cancel.notify_one()` after the
+    /// terminal write has landed. Without this coalescing, every line of
+    /// output was a `Database::conn.lock()` round-trip and any other DB
+    /// reader (e.g. `/api/auto-start`) would queue behind them.
+    fn ensure_flush_loop(&self, run: &Arc<ManagedActionRun>) {
+        // Idempotent: only spawn once per run, even if stdout + stderr
+        // readers race to call us on the very first line.
+        if run.flush_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let manager = self.clone();
+        let manager_for_task = manager.clone();
+        let run = Arc::clone(run);
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(manager_for_task.flush_interval);
+            // The first tick fires immediately; skip it so we never do a
+            // pointless empty write right after spawn.
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if flush_run(&run, &manager_for_task.db).await {
+                            // `flush_run` returned true ⇒ the run has
+                            // already terminated AND its buffers are
+                            // empty, so there is nothing more to do.
+                            // Break to drop our Arc and free the task.
+                            break;
+                        }
+                    }
+                    _ = run.flush_cancel.notified() => {
+                        // Drain one last time so anything that arrived
+                        // between the last tick and the cancel signal is
+                        // persisted before we exit.
+                        let _ = flush_run(&run, &manager_for_task.db).await;
+                        break;
+                    }
+                }
+            }
+        });
+        manager
+            .flush_handles
+            .lock()
+            .expect("flush_handles mutex poisoned")
+            .push(handle);
+    }
 }
 
 fn spawn_reader<R>(
     run: Arc<ManagedActionRun>,
-    db: Database,
+    manager: ActionRunManager,
     stream: &'static str,
     reader: R,
 ) -> tokio::task::JoinHandle<()>
@@ -642,7 +898,8 @@ where
                         stderr.push_str(&line);
                         stderr.push('\n');
                     }
-                    persist_output(&run, &db).await;
+                    run.dirty.store(true, Ordering::Relaxed);
+                    manager.ensure_flush_loop(&run);
                     push_event(&run, stream, line, None).await;
                 }
                 Ok(None) => break,
@@ -652,7 +909,8 @@ where
                         stderr.push_str(&err.to_string());
                         stderr.push('\n');
                     }
-                    persist_output(&run, &db).await;
+                    run.dirty.store(true, Ordering::Relaxed);
+                    manager.ensure_flush_loop(&run);
                     push_event(&run, "error", err.to_string(), None).await;
                     break;
                 }
@@ -714,6 +972,13 @@ fn spawn_waiter(
         // 会 fallback 到 `runs` SQLite 表读取完整 stdout/stderr/logs。
         // 这是方案 C 的核心修复点：之前这两个 String 缓冲区会在每次 run 完
         // 成后永久驻留内存，长时间运行后导致 OOM。
+        //
+        // Note: the `removed` lifecycle event is fired BEFORE we drop the
+        // in-memory entry so subscribers that receive it can immediately
+        // fall back to SQLite for full stdout/stderr without racing with
+        // map cleanup. The `Arc` keeps the run alive for any in-flight
+        // broadcast send regardless.
+        push_removed_event(&run).await;
         release_run_buffers(&run).await;
         runs.write().await.remove(&meta.id);
     });
@@ -814,6 +1079,12 @@ async fn finish_run(run: &Arc<ManagedActionRun>, exit_code: i32, stopped: bool) 
 
 async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
     let meta = run.meta.read().await.clone();
+    // Drain anything the coalescing flush loop might still owe SQLite:
+    // `finish_persist_run` is the only path that writes the terminal
+    // record, so we want the final `stdout`/`stderr` snapshot we hand to
+    // `finish_run` to include every byte the readers ever produced. This
+    // is a no-op when the loop already flushed in the last ≤1s.
+    let _ = flush_run(run, &db).await;
     // Take the in-memory buffers by value instead of cloning — `stdout` /
     // `stderr` can be tens of MB for verbose actions and cloning just to
     // hand them off to SQLite wastes both time and RSS. The caller is
@@ -843,7 +1114,17 @@ async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
         status,
         parsed: parsed.clone(),
     };
-    let _ = db.finish_run(&response, state, meta.finished_at.unwrap_or_else(Utc::now));
+    // `Database::finish_run` writes the terminal row (with possibly
+    // large stdout/stderr blobs) on the blocking pool so the worker
+    // keeps handling in-flight `/api/auto-start` polls while SQLite is
+    // mid-transaction. The `state` slice is cloned once for the
+    // 'static closure.
+    let state_owned: String = state.to_string();
+    let finished_at = meta.finished_at.unwrap_or_else(Utc::now);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = db.finish_run(&response, &state_owned, finished_at);
+    })
+    .await;
     // Phase 4: emit a runs-history event so `/api/runs/stream` subscribers see
     // the new row. Lagged/NoReceivers is intentionally swallowed per the
     // three-defence principle — next reconnect's snapshot will reconcile.
@@ -863,19 +1144,105 @@ async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
             started_at: meta.started_at,
             finished_at: meta.finished_at,
             updated_at: Utc::now(),
+            user_username: meta.user_username.clone(),
         };
         record.trim_logs(run.terminal_log_lines.load(Ordering::Relaxed));
         let _ = sender.send(crate::runs_event::RunsEvent::Added(record));
     }
+    // Tell the per-run flush loop to exit. It will perform one last
+    // best-effort flush before returning; if it has already exited (e.g.
+    // because the run was never observed as dirty), `notify_one` is a
+    // harmless no-op.
+    run.flush_cancel.notify_one();
 }
 
-async fn persist_output(run: &Arc<ManagedActionRun>, db: &Database) {
+/// Coalesced flush for a single run. Called by the per-run flush loop on
+/// every tick (or by `finish_persist_run` once, at terminal state).
+///
+/// Behaviour:
+/// - If `run.dirty` is clear, returns immediately — no SQLite round-trip.
+/// - Otherwise swaps `dirty` to false, clones the current buffers, and
+///   writes them under the global db lock. The clone happens *after* the
+///   swap so a reader racing with us sees a consistent "this line is the
+///   boundary" snapshot (anything written after our swap will set `dirty`
+///   again and be picked up on the next tick).
+///
+/// Returns `true` when the run has reached a terminal status *and* the
+/// buffers are empty after our write, so the background flush loop can
+/// exit cleanly without a separate cancel signal.
+async fn flush_run(run: &Arc<ManagedActionRun>, db: &Database) -> bool {
+    if !run.dirty.swap(false, Ordering::AcqRel) {
+        return false;
+    }
     let id = run.meta.read().await.id.clone();
     let stdout = run.stdout.lock().await.clone();
     let stderr = run.stderr.lock().await.clone();
     let parsed = parser::parse_output(&crate::config::ParserDefinition::Raw, &stdout)
         .unwrap_or_else(|_| serde_json::json!({ "type": "raw", "text": stdout }));
-    let _ = db.update_run_output(&id, &stdout, &stderr, &parsed);
+    // Hand the SQL write to the blocking pool. The pool's connection
+    // acquisition is the slow path here (multiple readers race for
+    // pool slots under load), so keeping it off the worker is what
+    // actually prevents `/api/auto-start` from queueing behind a
+    // burst of flush ticks. `Database` is `Clone` (Arc internally);
+    // we move owned strings into the closure.
+    let db = db.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = db.update_run_output(&id, &stdout, &stderr, &parsed);
+    })
+    .await;
+    let terminal = run
+        .meta
+        .read()
+        .await
+        .status
+        .is_terminal();
+    let empty = run.stdout.lock().await.is_empty() && run.stderr.lock().await.is_empty();
+    terminal && empty
+}
+
+/// Lifecycle control events broadcast on the global `all_sender` so that
+/// any SSE subscriber (`/api/action-runs/stream`) sees the run appear or
+/// disappear in real time, not only after the next 5s heartbeat. We piggy-
+/// back on the existing `ActionRunEvent` envelope so the frontend can use
+/// the same `switch (kind)` dispatch it already has for `status` / `log` /
+/// `running_tick` — the per-event payload fields below carry just enough
+/// info for the client to add/remove the run from its cache without
+/// re-querying the list endpoint.
+async fn push_created_event(run: &Arc<ManagedActionRun>) {
+    let meta = run.meta.read().await;
+    let event = ActionRunEvent {
+        run_id: meta.id.clone(),
+        action_id: meta.action_id.clone(),
+        kind: "created".to_string(),
+        stream: String::new(),
+        data: String::new(),
+        status: Some(meta.status.clone()),
+        created_at: Utc::now(),
+    };
+    drop(meta);
+    // Mirror the lifecycle event on the global bus. No per-run subscribers
+    // exist yet at this point (we just inserted the run), so we skip the
+    // per-run `sender` and only publish to `all_sender`.
+    let _ = run.all_sender.send(event);
+}
+
+async fn push_removed_event(run: &Arc<ManagedActionRun>) {
+    let meta = run.meta.read().await;
+    let event = ActionRunEvent {
+        run_id: meta.id.clone(),
+        action_id: meta.action_id.clone(),
+        kind: "removed".to_string(),
+        stream: String::new(),
+        data: String::new(),
+        status: Some(meta.status.clone()),
+        created_at: Utc::now(),
+    };
+    drop(meta);
+    // Publish to BOTH buses: per-run subscribers (e.g. an open
+    // ActionLogsDialog) get a terminal `removed` signal so they can stop
+    // listening, and global subscribers (the action list) drop the run.
+    let _ = run.sender.send(event.clone());
+    let _ = run.all_sender.send(event);
 }
 
 async fn push_event(
@@ -969,6 +1336,20 @@ fn event_byte_size(event: &ActionRunEvent) -> usize {
 const COMPLETED_HISTORY_LIMIT: i64 = 100;
 
 async fn snapshot(run: &Arc<ManagedActionRun>, inclusion: LogInclusion) -> ActionRunSnapshot {
+    snapshot_with_cursor(run, inclusion, None, 0).await
+}
+
+/// Same as [`snapshot`] but lets the caller slice the ring buffer with an
+/// extra `before_created_at` cursor. When the cursor is `Some(ts)`, only
+/// events whose `created_at < ts` are eligible; combined with `Tail(n)` we
+/// return the trailing `n` events among those. `Full` / `None` ignore the
+/// cursor (Full is bounded by the ring buffer anyway).
+async fn snapshot_with_cursor(
+    run: &Arc<ManagedActionRun>,
+    inclusion: LogInclusion,
+    before_created_at: Option<chrono::DateTime<chrono::Utc>>,
+    before_lines: usize,
+) -> ActionRunSnapshot {
     let mut meta = run.meta.read().await.clone();
     // 仅 running 状态的 snapshot 计算 uptime；终态 finished_at 已经把总时长
     // 暴露给前端 / 历史记录，这里再带 uptime_secs 会冗余。
@@ -981,8 +1362,25 @@ async fn snapshot(run: &Arc<ManagedActionRun>, inclusion: LogInclusion) -> Actio
         LogInclusion::Full => Some(run.logs.lock().await.iter().cloned().collect()),
         LogInclusion::Tail(n) => {
             let guard = run.logs.lock().await;
-            let start = guard.len().saturating_sub(n.max(1));
-            Some(guard.iter().skip(start).cloned().collect())
+            // The two cursors are independent slices of the same buffer.
+            // When both are supplied (or the ring buffer has been trimmed),
+            // `before_created_at` is the authoritative cursor; `before_lines`
+            // is the fallback for on-disk runs whose rows share
+            // `started_at` and thus have no per-event timestamp to slice on.
+            let filtered: Vec<ActionRunEvent> = match before_created_at {
+                Some(ts) => guard
+                    .iter()
+                    .filter(|event| event.created_at < ts)
+                    .cloned()
+                    .collect(),
+                None => {
+                    let total = guard.len();
+                    let after_cursor = total.saturating_sub(before_lines);
+                    guard.iter().skip(after_cursor).cloned().collect()
+                }
+            };
+            let start = filtered.len().saturating_sub(n.max(1));
+            Some(filtered.into_iter().skip(start).collect())
         }
     };
     ActionRunSnapshot { meta, logs }
@@ -1000,59 +1398,39 @@ fn snapshot_from_record(
     record: &crate::db::RunRecord,
     inclusion: LogInclusion,
 ) -> ActionRunSnapshot {
-    let status = match record.state.as_str() {
-        "running" => ActionRunStatus::Running,
-        "stopped" => ActionRunStatus::Stopped,
-        "failed" => ActionRunStatus::Failed,
-        "abandoned" => ActionRunStatus::Abandoned,
-        // Treat any unknown terminal state as `exited` — the persistence
-        // layer only ever writes one of
-        // {running, exited, failed, stopped, abandoned}.
-        _ => ActionRunStatus::Exited,
-    };
+    snapshot_from_record_with_cursor(record, inclusion, 0)
+}
+
+/// Same as [`snapshot_from_record`] but supports `before_lines`, a "skip the
+/// trailing N lines of stdout+stderr before slicing the tail" cursor. Useful
+/// for paginating history on disk: each successive call drops more recent
+/// lines until everything has been read.
+fn snapshot_from_record_with_cursor(
+    record: &crate::db::RunRecord,
+    inclusion: LogInclusion,
+    before_lines: usize,
+) -> ActionRunSnapshot {
+    let stdout_lines: Vec<&str> = record.stdout.lines().collect();
+    let stderr_lines: Vec<&str> = record.stderr.lines().collect();
+    let total = stdout_lines.len() + stderr_lines.len();
+    let status = parse_status(&record.state);
     let logs = match inclusion {
         LogInclusion::None => None,
-        LogInclusion::Full | LogInclusion::Tail(_) => {
-            let stdout_lines: Vec<&str> = record.stdout.lines().collect();
-            let stderr_lines: Vec<&str> = record.stderr.lines().collect();
-            let total = stdout_lines.len() + stderr_lines.len();
-            let take = match inclusion {
-                LogInclusion::Full => total,
-                LogInclusion::Tail(n) => total.min(n.max(1)),
-                LogInclusion::None => 0,
-            };
-            let skip = total.saturating_sub(take);
-            let mut events: Vec<ActionRunEvent> = Vec::with_capacity(take);
-            let mut cursor = 0usize;
-            for line in stdout_lines.iter() {
-                if cursor >= skip {
-                    events.push(ActionRunEvent {
-                        run_id: record.id.clone(),
-                        action_id: record.command_id.clone(),
-                        kind: "log".to_string(),
-                        stream: "stdout".to_string(),
-                        data: (*line).to_string(),
-                        status: None,
-                        created_at: record.started_at,
-                    });
-                }
-                cursor += 1;
-            }
-            for line in stderr_lines.iter() {
-                if cursor >= skip {
-                    events.push(ActionRunEvent {
-                        run_id: record.id.clone(),
-                        action_id: record.command_id.clone(),
-                        kind: "log".to_string(),
-                        stream: "stderr".to_string(),
-                        data: (*line).to_string(),
-                        status: None,
-                        created_at: record.started_at,
-                    });
-                }
-                cursor += 1;
-            }
-            Some(events)
+        LogInclusion::Full => Some(build_events_from_record(record, &stdout_lines, &stderr_lines)),
+        LogInclusion::Tail(n) => {
+            // Drop the trailing `before_lines` from the slice first so the
+            // "load older history" cursor moves further back into the log,
+            // then take the trailing `n` from the remainder.
+            let after_cursor = total.saturating_sub(before_lines);
+            let take = after_cursor.min(n.max(1));
+            let skip = after_cursor.saturating_sub(take);
+            Some(build_events_from_record_skipping(
+                record,
+                &stdout_lines,
+                &stderr_lines,
+                skip,
+                take,
+            ))
         }
     };
     ActionRunSnapshot {
@@ -1068,8 +1446,100 @@ fn snapshot_from_record(
             started_at: record.started_at,
             finished_at: record.finished_at,
             uptime_secs: None,
+            user_username: None,
         },
         logs,
+    }
+}
+
+fn build_events_from_record(
+    record: &crate::db::RunRecord,
+    stdout_lines: &[&str],
+    stderr_lines: &[&str],
+) -> Vec<ActionRunEvent> {
+    let mut events: Vec<ActionRunEvent> = Vec::with_capacity(stdout_lines.len() + stderr_lines.len());
+    for line in stdout_lines.iter() {
+        events.push(ActionRunEvent {
+            run_id: record.id.clone(),
+            action_id: record.command_id.clone(),
+            kind: "log".to_string(),
+            stream: "stdout".to_string(),
+            data: (*line).to_string(),
+            status: None,
+            created_at: record.started_at,
+        });
+    }
+    for line in stderr_lines.iter() {
+        events.push(ActionRunEvent {
+            run_id: record.id.clone(),
+            action_id: record.command_id.clone(),
+            kind: "log".to_string(),
+            stream: "stderr".to_string(),
+            data: (*line).to_string(),
+            status: None,
+            created_at: record.started_at,
+        });
+    }
+    events
+}
+
+fn build_events_from_record_skipping(
+    record: &crate::db::RunRecord,
+    stdout_lines: &[&str],
+    stderr_lines: &[&str],
+    skip: usize,
+    take: usize,
+) -> Vec<ActionRunEvent> {
+    let mut events: Vec<ActionRunEvent> = Vec::with_capacity(take);
+    let mut cursor = 0usize;
+    let end = skip.saturating_add(take);
+    for line in stdout_lines.iter() {
+        if cursor >= end {
+            break;
+        }
+        if cursor >= skip {
+            events.push(ActionRunEvent {
+                run_id: record.id.clone(),
+                action_id: record.command_id.clone(),
+                kind: "log".to_string(),
+                stream: "stdout".to_string(),
+                data: (*line).to_string(),
+                status: None,
+                created_at: record.started_at,
+            });
+        }
+        cursor += 1;
+    }
+    for line in stderr_lines.iter() {
+        if cursor >= end {
+            break;
+        }
+        if cursor >= skip {
+            events.push(ActionRunEvent {
+                run_id: record.id.clone(),
+                action_id: record.command_id.clone(),
+                kind: "log".to_string(),
+                stream: "stderr".to_string(),
+                data: (*line).to_string(),
+                status: None,
+                created_at: record.started_at,
+            });
+        }
+        cursor += 1;
+    }
+    events
+}
+
+fn parse_status(state: &str) -> ActionRunStatus {
+    match state {
+        "running" => ActionRunStatus::Running,
+        "stopped" => ActionRunStatus::Stopped,
+        "failed" => ActionRunStatus::Failed,
+        "abandoned" => ActionRunStatus::Abandoned,
+        // Treat any unknown terminal state as `exited` — the persistence
+        // layer only ever writes one of
+        // {running, exited, failed, stopped, abandoned}.
+        _ => ActionRunStatus::Exited,
     }
 }
 

@@ -7,7 +7,9 @@ import { ModuleSearchInput } from '../../components/ModuleSearchInput'
 import { TabsList, TabsTrigger } from '../../components/ui/tabs'
 import { useI18n } from '../../i18n'
 import type { TermGridLink } from '../../types'
+import type { ActionDefinition, ActionRun } from '../../types'
 import { ActionsPanel } from '../actions/ActionsPanel'
+import { AutoStartTrigger } from '../auto-start/AutoStartTrigger'
 
 export function TermGridModulePage({
   links,
@@ -18,6 +20,7 @@ export function TermGridModulePage({
   runningCountForLink,
   searchQuery,
   onSearchChange,
+  runs,
   ...actionsPanelProps
 }: {
   links: TermGridLink[]
@@ -28,6 +31,8 @@ export function TermGridModulePage({
   runningCountForLink: (linkId: string) => number
   searchQuery: string
   onSearchChange: (value: string) => void
+  /** Full run list, used by the auto-start dialog to skip already-running cells. */
+  runs?: ActionRun[]
 } & Omit<ComponentProps<typeof ActionsPanel>, 'title' | 'description' | 'headerAction'>) {
   const { t } = useI18n()
   const activeLink = links.find((link) => link.id === activeLinkId) ?? null
@@ -106,10 +111,20 @@ export function TermGridModulePage({
                   {activeLink.path}
                 </p>
               </div>
-              <Button variant="destructive" onClick={() => onUnlinkLink(activeLink)}>
-                <Unlink className="h-4 w-4" />
-                {t('app.unlink')}
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <AutoStartTrigger
+                  scope={{ kind: 'term-grid', linkId: activeLink.id }}
+                  actions={actionsPanelProps.actions as ActionDefinition[]}
+                  termGridActions={actionsPanelProps.actions as ActionDefinition[]}
+                  activeLink={activeLink}
+                  termGridLinks={links}
+                  runs={runs ?? []}
+                />
+                <Button variant="destructive" onClick={() => onUnlinkLink(activeLink)}>
+                  <Unlink className="h-4 w-4" />
+                  {t('app.unlink')}
+                </Button>
+              </div>
             </div>
           ) : null
         }

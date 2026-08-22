@@ -1,18 +1,33 @@
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
+use r2d2::Pool;
+use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::command::RunResponse;
 
+/// Connection pool for SQLite. With WAL + `busy_timeout` set on every
+/// connection via `SqliteConnectionManager::with_init`, multiple readers
+/// can hold separate connections at the same time and SQLite handles
+/// their concurrency internally — the previous global `Mutex<Connection>`
+/// forced every DB call to queue behind a single thread, which is what
+/// made `/api/auto-start` spend 21s waiting on a chatty action's
+/// per-line `update_run_output` writes.
+///
+/// Pool size 8 is a deliberate compromise: SQLite's write throughput
+/// flattens well before 8 concurrent writers (single-writer file), but
+/// 8 concurrent readers is plenty for our polling + SSE fan-out and keeps
+/// the resident set bounded.
+pub type DbPool = Pool<SqliteConnectionManager>;
+
 #[derive(Clone)]
 pub struct Database {
-    conn: Arc<Mutex<Connection>>,
+    pool: DbPool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +66,95 @@ pub struct ProbeSessionSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AutoStartEntry {
+    pub target_kind: String,
+    pub target_id: String,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Single source of truth for the database schema. Both the initial
+/// pool-bootstrap connection and `Database::migrate` run this exact
+/// DDL, so the schema is consistent regardless of which connection
+/// happens to apply it first. Keep this list ordered: tables first,
+/// then indexes, since SQLite allows indexes to be created before the
+/// table they reference (but only in the same `execute_batch` call).
+const MIGRATION_SQL: &str = r#"
+create table if not exists runs (
+    id text primary key,
+    command_id text not null,
+    action_name text,
+    group_name text,
+    rendered_command text not null,
+    cwd text,
+    stdout text not null,
+    stderr text not null,
+    status integer not null,
+    state text not null default 'exited',
+    parsed text not null,
+    created_at text not null,
+    started_at text not null default '',
+    finished_at text,
+    updated_at text not null default ''
+);
+create table if not exists sessions (
+    id text primary key,
+    name text not null,
+    cwd text,
+    env text not null,
+    created_at text not null,
+    updated_at text not null default ''
+);
+create table if not exists probe_events (
+    id text primary key,
+    app_id text not null,
+    session_id text not null,
+    type text not null,
+    source text,
+    level text,
+    message text,
+    location text,
+    payload text not null default '{}',
+    created_at text not null
+);
+create index if not exists idx_probe_events_app on probe_events(app_id);
+create index if not exists idx_probe_events_session on probe_events(session_id);
+create index if not exists idx_probe_events_created on probe_events(created_at);
+create index if not exists idx_probe_events_type on probe_events(type);
+create index if not exists idx_runs_finished_at on runs(finished_at);
+create index if not exists idx_runs_started_at on runs(started_at);
+create table if not exists auto_start_entries (
+    target_kind text not null,
+    target_id text not null,
+    enabled integer not null default 0,
+    created_at text not null,
+    updated_at text not null,
+    primary key (target_kind, target_id)
+);
+create index if not exists idx_auto_start_enabled on auto_start_entries(enabled);
+"#;
+
+/// Build the SQLite connection pool. WAL is enabled per-connection
+/// because rusqlite's `OpenFlags` does not include it; without WAL the
+/// pool only buys us bounded-connection reuse, not real read/write
+/// concurrency. `busy_timeout` makes callers wait briefly for the
+/// write lock instead of erroring immediately when a writer is mid-
+/// transaction — that is what kept the previous single-mutex design
+/// from deadlocking under bursts.
+fn build_pool(path: &Path) -> anyhow::Result<DbPool> {
+    let manager = SqliteConnectionManager::file(path).with_init(|c| {
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL;             PRAGMA synchronous=NORMAL;             PRAGMA busy_timeout=5000;             PRAGMA foreign_keys=ON;",
+        )
+    });
+    Pool::builder()
+        .max_size(8)
+        .build(manager)
+        .context("building sqlite connection pool")
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RunRecord {
     pub id: String,
     pub command_id: String,
@@ -66,6 +170,11 @@ pub struct RunRecord {
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
+    /// OS username this run was switched to, if any. `None` means the
+    /// Action ran as the service user. Stored as plaintext because the
+    /// value already exists in `/etc/passwd` — adding another layer of
+    /// indirection would just push the secret around.
+    pub user_username: Option<String>,
 }
 
 impl Database {
@@ -73,70 +182,31 @@ impl Database {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("opening database {}", path.display()))?;
         let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
+            pool: build_pool(path)?,
         };
         db.migrate()?;
         Ok(db)
     }
 
+    /// Acquire a pooled connection. Callers should `?` the error and not
+    /// hold the connection across `.await` points — rusqlite's
+    /// `Connection` is blocking and would stall the tokio worker.
+    #[inline]
+    pub fn conn(&self) -> anyhow::Result<r2d2::PooledConnection<SqliteConnectionManager>> {
+        Ok(self.pool.get()?)
+    }
+
     fn migrate(&self) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(
-            r#"
-            create table if not exists runs (
-                id text primary key,
-                command_id text not null,
-                action_name text,
-                group_name text,
-                rendered_command text not null,
-                cwd text,
-                stdout text not null,
-                stderr text not null,
-                status integer not null,
-                state text not null default 'exited',
-                parsed text not null,
-                created_at text not null,
-                started_at text not null default '',
-                finished_at text,
-                updated_at text not null default ''
-            );
-            create table if not exists sessions (
-                id text primary key,
-                name text not null,
-                cwd text,
-                env text not null,
-                created_at text not null,
-                updated_at text not null
-            );
-            create table if not exists probe_events (
-                id text primary key,
-                app_id text not null,
-                session_id text not null,
-                type text not null,
-                source text,
-                level text,
-                message text,
-                location text,
-                payload text not null default '{}',
-                created_at text not null
-            );
-            create index if not exists idx_probe_events_app on probe_events(app_id);
-            create index if not exists idx_probe_events_session on probe_events(session_id);
-            create index if not exists idx_probe_events_created on probe_events(created_at);
-            create index if not exists idx_probe_events_type on probe_events(type);
-            create index if not exists idx_runs_finished_at on runs(finished_at);
-            create index if not exists idx_runs_started_at on runs(started_at);
-            "#,
-        )?;
+        let conn = self.conn()?;
+        conn.execute_batch(MIGRATION_SQL)?;
         self.ensure_runs_column(&conn, "state", "text not null default 'exited'")?;
         self.ensure_runs_column(&conn, "action_name", "text")?;
         self.ensure_runs_column(&conn, "group_name", "text")?;
         self.ensure_runs_column(&conn, "started_at", "text not null default ''")?;
         self.ensure_runs_column(&conn, "finished_at", "text")?;
         self.ensure_runs_column(&conn, "updated_at", "text not null default ''")?;
+        self.ensure_runs_column(&conn, "user_username", "text")?;
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "update runs set started_at = created_at where started_at = ''",
@@ -179,7 +249,7 @@ impl Database {
 
     pub fn insert_run(&self, run: &RunResponse) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         conn.execute(
             "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, parsed, created_at, started_at, finished_at, updated_at) values (?1, ?2, null, null, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10, ?10)",
             params![
@@ -198,17 +268,21 @@ impl Database {
         Ok(())
     }
 
-    pub fn insert_started_run(
+    /// Variant of `insert_started_run` that records the OS user the
+    /// child was switched to, if any. Used by the action runner so
+    /// audits can reconstruct which credentials were exercised.
+    pub fn insert_started_run_for_user(
         &self,
         run: &RunResponse,
         action_name: &str,
         group: &str,
         started_at: DateTime<Utc>,
+        user_username: Option<&str>,
     ) -> anyhow::Result<()> {
         let timestamp = started_at.to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         conn.execute(
-            "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, parsed, created_at, started_at, finished_at, updated_at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running', ?10, ?11, ?11, null, ?11)",
+            "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, parsed, created_at, started_at, finished_at, updated_at, user_username) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running', ?10, ?11, ?11, null, ?11, ?12)",
             params![
                 run.id,
                 run.command_id,
@@ -221,6 +295,7 @@ impl Database {
                 run.status,
                 serde_json::to_string(&run.parsed)?,
                 timestamp,
+                user_username,
             ],
         )?;
         Ok(())
@@ -233,7 +308,7 @@ impl Database {
         stderr: &str,
         parsed: &Value,
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         conn.execute(
             "update runs set stdout = ?2, stderr = ?3, parsed = ?4, updated_at = ?5 where id = ?1",
             params![
@@ -253,7 +328,7 @@ impl Database {
     /// 下次 `update_run_output` / `finish_run` 落库时会覆盖此处的空值，
     /// 不会影响后续的解析与持久化路径。
     pub fn clear_run_logs(&self, id: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         conn.execute(
             "update runs set stdout = '', stderr = '', updated_at = ?2 where id = ?1",
             params![id, Utc::now().to_rfc3339()],
@@ -268,7 +343,7 @@ impl Database {
         finished_at: DateTime<Utc>,
     ) -> anyhow::Result<()> {
         let timestamp = finished_at.to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         conn.execute(
             "update runs set stdout = ?2, stderr = ?3, status = ?4, state = ?5, parsed = ?6, finished_at = ?7, updated_at = ?7 where id = ?1",
             params![
@@ -290,10 +365,10 @@ impl Database {
         limit: i64,
         log_lines: usize,
     ) -> anyhow::Result<Vec<RunRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         let mut records = Vec::new();
         if let Some(command_id) = command_id {
-            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at from runs where command_id = ?1 order by started_at desc limit ?2")?;
+            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at, user_username from runs where command_id = ?1 order by started_at desc limit ?2")?;
             let rows = stmt.query_map(params![command_id, limit], map_run)?;
             for row in rows {
                 let mut record = row?;
@@ -301,7 +376,7 @@ impl Database {
                 records.push(record);
             }
         } else {
-            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at from runs order by started_at desc limit ?1")?;
+            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at, user_username from runs order by started_at desc limit ?1")?;
             let rows = stmt.query_map(params![limit], map_run)?;
             for row in rows {
                 let mut record = row?;
@@ -317,8 +392,8 @@ impl Database {
     /// memory. Returns `Ok(None)` when the row no longer exists (e.g. the
     /// retention sweep pruned it).
     pub fn get_run(&self, id: &str) -> anyhow::Result<Option<RunRecord>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at from runs where id = ?1")?;
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at, user_username from runs where id = ?1")?;
         let mut rows = stmt.query_map(params![id], map_run)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
@@ -334,7 +409,7 @@ impl Database {
         env_json: &str,
     ) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         conn.execute(
             "insert into sessions (id, name, cwd, env, created_at, updated_at) values (?1, ?2, ?3, ?4, ?5, ?5)
              on conflict(id) do update set name=excluded.name, cwd=excluded.cwd, env=excluded.env, updated_at=excluded.updated_at",
@@ -344,13 +419,13 @@ impl Database {
     }
 
     pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         conn.execute("delete from sessions where id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn insert_probe_event(&self, event: &ProbeEvent) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         conn.execute(
             "insert into probe_events (id, app_id, session_id, type, source, level, message, location, payload, created_at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
@@ -375,7 +450,7 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> anyhow::Result<Vec<ProbeEvent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         let mut sql = String::from(
             "select id, app_id, session_id, type, source, level, message, location, payload, created_at from probe_events where 1 = 1",
         );
@@ -424,7 +499,7 @@ impl Database {
     }
 
     pub fn get_probe_event(&self, id: &str) -> anyhow::Result<Option<ProbeEvent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         let mut stmt = conn.prepare("select id, app_id, session_id, type, source, level, message, location, payload, created_at from probe_events where id = ?1")?;
         let mut rows = stmt.query_map(params![id], map_probe_event)?;
         match rows.next() {
@@ -434,7 +509,7 @@ impl Database {
     }
 
     pub fn list_probe_apps(&self) -> anyhow::Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         let mut stmt =
             conn.prepare("select distinct app_id from probe_events order by app_id")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -449,7 +524,7 @@ impl Database {
         &self,
         app_id: Option<&str>,
     ) -> anyhow::Result<Vec<ProbeSessionSummary>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         let mut records = Vec::new();
         if let Some(app_id) = app_id {
             let mut stmt = conn.prepare(
@@ -473,7 +548,7 @@ impl Database {
 
     pub fn delete_probe_events_older_than(&self, days: u32) -> anyhow::Result<usize> {
         let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         let deleted = conn.execute(
             "delete from probe_events where created_at < ?1",
             params![cutoff],
@@ -488,7 +563,7 @@ impl Database {
     /// `/api/action-runs` endpoints.
     pub fn delete_runs_older_than(&self, days: u32) -> anyhow::Result<usize> {
         let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         let deleted = conn.execute(
             "delete from runs where coalesce(finished_at, started_at, created_at) < ?1",
             params![cutoff],
@@ -522,7 +597,7 @@ impl Database {
     ) -> anyhow::Result<Vec<String>> {
         let now = Utc::now();
         let cutoff = (now - chrono::Duration::seconds(grace_secs as i64)).to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "select id from runs where state = 'running' and coalesce(started_at, created_at) < ?1",
         )?;
@@ -555,6 +630,79 @@ impl Database {
         conn.execute(&sql, params.as_slice())?;
         Ok(ids)
     }
+
+    /// 列出所有自启动条目。用于启动钩子扫描以及前端徽章渲染。
+    pub fn list_auto_start_entries(&self) -> anyhow::Result<Vec<AutoStartEntry>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select target_kind, target_id, enabled, created_at, updated_at \
+             from auto_start_entries order by target_kind, target_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AutoStartEntry {
+                target_kind: row.get(0)?,
+                target_id: row.get(1)?,
+                enabled: row.get::<_, i64>(2)? != 0,
+                created_at: parse_datetime(&row.get::<_, String>(3)?),
+                updated_at: parse_datetime(&row.get::<_, String>(4)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 写入或更新一条自启动配置。`enabled = false` 也保留记录，便于审计
+    /// "曾经被设置过" 的历史；前端如想彻底删除可调 DELETE。
+    pub fn upsert_auto_start_entry(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "insert into auto_start_entries (target_kind, target_id, enabled, created_at, updated_at) \
+             values (?1, ?2, ?3, ?4, ?4) \
+             on conflict(target_kind, target_id) do update set \
+                enabled = excluded.enabled, \
+                updated_at = excluded.updated_at",
+            params![target_kind, target_id, enabled as i64, now],
+        )?;
+        Ok(())
+    }
+
+    /// 删除指定 target 的自启动配置（取消勾选时使用）。
+    #[allow(dead_code)]
+    pub fn delete_auto_start_entry(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "delete from auto_start_entries where target_kind = ?1 and target_id = ?2",
+            params![target_kind, target_id],
+        )?;
+        Ok(())
+    }
+
+    /// 联动清理：当 action / term_grid cell 被删除时调用，移除对应的自启动记录。
+    /// `target_id` 可以是 action.id，也可以是 term-grid:{link}:{cell}。
+    pub fn delete_auto_start_entries_for_target(
+        &self,
+        target_id: &str,
+    ) -> anyhow::Result<usize> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "delete from auto_start_entries where target_id = ?1",
+            params![target_id],
+        )?;
+        Ok(deleted)
+    }
 }
 
 fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
@@ -562,6 +710,7 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     let started_at_str: String = row.get(11)?;
     let finished_at_str: Option<String> = row.get(12)?;
     let updated_at_str: String = row.get(13)?;
+    let user_username: Option<String> = row.get(14)?;
     Ok(RunRecord {
         id: row.get(0)?,
         command_id: row.get(1)?,
@@ -577,6 +726,7 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         started_at: parse_datetime(&started_at_str),
         finished_at: finished_at_str.map(|value| parse_datetime(&value)),
         updated_at: parse_datetime(&updated_at_str),
+        user_username,
     })
 }
 
@@ -748,14 +898,14 @@ mod tests {
         let old_started = now - chrono::Duration::days(30);
         let mut old = sample_run_response();
         old.id = "old-run".into();
-        db.insert_started_run(&old, "demo", "tools", old_started)
+        db.insert_started_run_for_user(&old, "demo", "tools", old_started, None)
             .unwrap();
         db.finish_run(&old, "exited", old_started).unwrap();
 
         let recent_started = now - chrono::Duration::days(2);
         let mut recent = sample_run_response();
         recent.id = "recent-run".into();
-        db.insert_started_run(&recent, "demo", "tools", recent_started)
+        db.insert_started_run_for_user(&recent, "demo", "tools", recent_started, None)
             .unwrap();
         db.finish_run(&recent, "exited", recent_started).unwrap();
 
@@ -777,7 +927,7 @@ mod tests {
         let orphan_started = now - chrono::Duration::seconds(600);
         let mut orphan = sample_run_response();
         orphan.id = "orphan-run".into();
-        db.insert_started_run(&orphan, "demo", "tools", orphan_started)
+        db.insert_started_run_for_user(&orphan, "demo", "tools", orphan_started, None)
             .unwrap();
 
         // Grace=0 reclaims every leftover `running` row.
@@ -791,7 +941,7 @@ mod tests {
         let fresh_started = now - chrono::Duration::seconds(1);
         let mut fresh = sample_run_response();
         fresh.id = "fresh-run".into();
-        db.insert_started_run(&fresh, "demo", "tools", fresh_started)
+        db.insert_started_run_for_user(&fresh, "demo", "tools", fresh_started, None)
             .unwrap();
 
         let kept = db.reconcile_running_runs(60).unwrap();

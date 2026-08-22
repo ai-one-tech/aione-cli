@@ -59,6 +59,16 @@ pub struct AppStateInner {
     /// Bounded ring buffer of recent diagnostic samples fed by the
     /// background sampler. Read by `GET /api/diagnostics/history`.
     pub sampler: Arc<std::sync::RwLock<crate::runtime::sampler::RingBuffer>>,
+    /// In-memory view of the credentials file. Loaded once at startup so
+    /// handlers can list / mutate entries without re-reading from disk on
+    /// every request. `None` when the file is absent (POSIX) or on
+    /// Windows. Always `Some` when the file existed at startup.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub credentials: Arc<tokio::sync::RwLock<Option<crate::credentials::CredentialsFile>>>,
+    /// Path to the credentials file. Kept alongside the in-memory copy so
+    /// handlers can persist updates without re-deriving it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub credentials_path: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -285,6 +295,11 @@ impl AppState {
             },
             runs.sender_clone(),
         );
+        // Share a single credentials handle between the action runtime
+        // and the API layer. The handle is populated by
+        // `main::load_credentials_into_state` at startup.
+        let credentials = Arc::new(tokio::sync::RwLock::new(None));
+        let action_runs = action_runs.with_credentials(Arc::clone(&credentials));
         // Capture the sampler knobs BEFORE `config` is moved into
         // `config_lock`. They are u64 / usize and cheap to copy.
         let history_capacity = config.settings.history_capacity;
@@ -307,6 +322,12 @@ impl AppState {
             sample_interval_secs,
             Arc::clone(&heartbeats),
         );
+        // Credentials are loaded outside of `AppState::new` so that the
+        // root-check in `main::serve` can decide whether to panic first.
+        // Here we just install an empty in-memory slot. The `credentials`
+        // variable is already constructed above and shared with the
+        // `ActionRunManager` so a single file load reaches both readers.
+        let credentials_path = paths.credentials.clone();
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 paths,
@@ -321,6 +342,8 @@ impl AppState {
                 auth,
                 heartbeats,
                 sampler,
+                credentials,
+                credentials_path,
             }),
         })
     }
@@ -377,6 +400,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/term-grid/actions", get(list_term_grid_actions))
         .route("/api/term-grid/actions/stream", get(term_grid_actions_stream))
         .route("/api/term-grid/actions/:id/run", post(run_term_grid_action))
+        .route("/api/auto-start", get(list_auto_start))
+        .route(
+            "/api/auto-start/:target_kind/:target_id",
+            axum::routing::put(set_auto_start),
+        )
         .route("/api/action-runs", get(list_action_runs))
         .route("/api/action-runs/:id", get(get_action_run))
         .route("/api/action-runs/:id/stop", post(stop_action_run))
@@ -416,6 +444,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/probe/events/:id", get(get_probe_event))
         .route("/api/probe/apps", get(list_probe_apps))
         .route("/api/probe/sessions", get(list_probe_sessions))
+        .route("/api/settings/users", get(get_users).put(put_users))
+        .route("/api/settings/users/verify", post(verify_user))
+        .route("/api/settings/users/:id", delete(delete_user))
+        .route("/api/settings/platform", get(get_platform))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let cors = CorsLayer::new()
@@ -816,8 +848,28 @@ async fn run_command(
 ) -> Result<Json<crate::command::RunResponse>, ApiError> {
     let config = state.inner.config.read().await.clone();
     let run = run_defined_command(&config, &id, req).await?;
-    state.inner.db.insert_run(&run)?;
-    Ok(Json(run))
+    // `Database::insert_run` does a synchronous `INSERT INTO runs`,
+    // which under load can hold the connection while SQLite flushes
+    // the WAL. Push it to the blocking pool so the handler worker
+    // stays responsive to other `/api/*` calls. We move `run` into
+    // the closure and capture the response body fields by clone
+    // *before* the move — cloning here only adds an Arc-free clone
+    // of `run.id` / `command_id` / status (the heavy stdout/stderr
+    // blobs are not returned to the caller; they live in `runs`
+    // and are fetched lazily via `/api/runs/:id`).
+    let response = crate::command::RunResponse {
+        id: run.id.clone(),
+        command_id: run.command_id.clone(),
+        rendered_command: run.rendered_command.clone(),
+        cwd: run.cwd.clone(),
+        stdout: String::new(),
+        stderr: String::new(),
+        status: run.status,
+        parsed: run.parsed.clone(),
+    };
+    let db = state.inner.db.clone();
+    tokio::task::spawn_blocking(move || db.insert_run(&run)).await??;
+    Ok(Json(response))
 }
 
 async fn list_actions(
@@ -883,6 +935,8 @@ async fn delete_action(
         return Err(ApiError::not_found("action not found"));
     }
     config::save_config(&state.inner.paths.config, &config)?;
+    drop(config);
+    let _ = state.inner.db.delete_auto_start_entries_for_target(&id)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -966,6 +1020,9 @@ async fn delete_term_grid_link(
     }
     config::save_config(&state.inner.paths.config, &config)?;
     drop(config);
+    for action_id in &action_ids {
+        let _ = state.inner.db.delete_auto_start_entries_for_target(action_id)?;
+    }
     state.inner.term_grid.notify_link_removed(&id);
     Ok(Json(json!({ "ok": true })))
 }
@@ -1015,6 +1072,40 @@ async fn term_grid_actions_stream(
     )
 }
 
+async fn list_auto_start(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::db::AutoStartEntry>>, ApiError> {
+    let entries = state.inner.db.list_auto_start_entries()?;
+    Ok(Json(entries))
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoStartToggleRequest {
+    pub enabled: bool,
+}
+
+async fn set_auto_start(
+    State(state): State<AppState>,
+    Path((target_kind, target_id)): Path<(String, String)>,
+    Json(req): Json<AutoStartToggleRequest>,
+) -> Result<Json<crate::db::AutoStartEntry>, ApiError> {
+    if target_kind != "action" && target_kind != "term_grid" {
+        return Err(ApiError::bad_request(
+            "target_kind must be 'action' or 'term_grid'",
+        ));
+    }
+    state
+        .inner
+        .db
+        .upsert_auto_start_entry(&target_kind, &target_id, req.enabled)?;
+    let entries = state.inner.db.list_auto_start_entries()?;
+    let updated = entries
+        .into_iter()
+        .find(|entry| entry.target_kind == target_kind && entry.target_id == target_id)
+        .ok_or_else(|| ApiError::not_found("auto-start entry missing"))?;
+    Ok(Json(updated))
+}
+
 async fn run_term_grid_action(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1045,6 +1136,35 @@ struct ListActionRunsQuery {
     /// Falls back to `settings.terminal_log_list_lines` when absent.
     #[serde(default)]
     log_lines: Option<usize>,
+    /// Pagination cursor for in-memory runs: only return events whose
+    /// `created_at` is strictly older than this RFC3339 timestamp.
+    /// Combined with `log_lines`, returns the trailing `log_lines` events
+    /// whose timestamps fall in `[newer, before_created_at)`. Ignored when
+    /// `include_logs=full`/`none` overrides it.
+    #[serde(default)]
+    before_created_at: Option<String>,
+    /// Pagination cursor for on-disk runs: skip this many total stdout+stderr
+    /// lines from the end before slicing the trailing `log_lines` events.
+    /// Used by the frontend to load progressively older history in chunks.
+    #[serde(default)]
+    before_lines: Option<usize>,
+}
+
+/// Parse an RFC3339 `before_created_at` cursor into a `DateTime<Utc>`.
+/// Invalid values fall back to `None` so a bad cursor simply returns the
+/// trailing slice instead of an error.
+fn parse_before_created_at(raw: Option<&str>) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(trimmed)
+        .map_err(|err| anyhow::anyhow!("parsing before_created_at `{trimmed}`: {err}"))?
+        .with_timezone(&chrono::Utc);
+    Ok(Some(parsed))
 }
 
 async fn list_action_runs(
@@ -1097,7 +1217,15 @@ async fn get_action_run(
     } else {
         crate::action::LogInclusion::from_query(raw_inclusion, resolved_lines)
     };
-    Ok(Json(state.inner.action_runs.get(&id, inclusion).await?))
+    let before_created_at = parse_before_created_at(query.before_created_at.as_deref())
+        .map_err(ApiError::from)?;
+    let before_lines = query.before_lines.unwrap_or(0);
+    let snapshot = state
+        .inner
+        .action_runs
+        .get_with_cursor(&id, inclusion, before_created_at, before_lines)
+        .await?;
+    Ok(Json(snapshot))
 }
 
 async fn stop_action_run(
@@ -1699,6 +1827,9 @@ pub(crate) fn action_from_request(
         }
     }
     let existing = existing.cloned();
+    let existing_user_credential_id = existing
+        .as_ref()
+        .and_then(|action| action.user_credential_id.clone());
     Ok(CommandDefinition {
         id,
         name: req.name.trim().to_string(),
@@ -1720,6 +1851,7 @@ pub(crate) fn action_from_request(
         parser: existing
             .map(|action| action.parser)
             .unwrap_or(ParserDefinition::Raw),
+        user_credential_id: existing_user_credential_id.clone(),
     })
 }
 
@@ -1783,9 +1915,287 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+impl From<tokio::task::JoinError> for ApiError {
+    fn from(value: tokio::task::JoinError) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("background task failed: {value}"),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(json!({ "error": self.message }))).into_response()
     }
 }
 
+// =============================================================================
+// User credential management endpoints (POSIX only).
+//
+// These are intentionally platform-gated: on Windows the handlers below
+// are compiled as 404 stubs so the router stays symmetric and the frontend
+// can use the platform field to decide whether to render the UI at all.
+// =============================================================================
+
+#[derive(Debug, Serialize)]
+struct CredentialView {
+    id: String,
+    username: String,
+    display_name: Option<String>,
+    last_verified_at: Option<u64>,
+    /// True iff the underlying credential has a non-empty `password`.
+    /// Always surfaced so the UI can render the eye toggle correctly.
+    password_set: bool,
+}
+
+impl CredentialView {
+    fn from_credential(c: &crate::credentials::Credential) -> Self {
+        Self {
+            id: c.id.clone(),
+            username: c.username.clone(),
+            display_name: c.display_name.clone(),
+            last_verified_at: c.last_verified_at,
+            password_set: !c.password.is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct UsersListResponse {
+    credentials: Vec<CredentialView>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CredentialInput {
+    id: String,
+    username: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+impl CredentialInput {
+    fn into_credential(self, existing_password: Option<String>) -> crate::credentials::Credential {
+        let password = self.password.unwrap_or_else(|| {
+            existing_password.unwrap_or_default()
+        });
+        crate::credentials::Credential {
+            id: self.id,
+            username: self.username,
+            password,
+            display_name: self.display_name,
+            last_verified_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UsersPutRequest {
+    credentials: Vec<CredentialInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserVerifyRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    password: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PlatformInfo {
+    platform: &'static str,
+    runtime_uid: u32,
+}
+
+#[cfg(unix)]
+async fn get_users(State(state): State<AppState>) -> Result<Json<UsersListResponse>, ApiError> {
+    let guard = state.inner.credentials.read().await;
+    let file = guard.as_ref();
+    let credentials = match file {
+        Some(f) => f.credentials.iter().map(CredentialView::from_credential).collect(),
+        None => Vec::new(),
+    };
+    Ok(Json(UsersListResponse { credentials }))
+}
+
+#[cfg(not(unix))]
+async fn get_users() -> Result<Json<UsersListResponse>, ApiError> {
+    Err(ApiError::not_found("credentials are not supported on this platform"))
+}
+
+#[cfg(unix)]
+async fn put_users(
+    State(state): State<AppState>,
+    Json(req): Json<UsersPutRequest>,
+) -> Result<Json<UsersListResponse>, ApiError> {
+    // Snapshot the on-file credentials once so the validator can tell
+    // "edit existing entry, keep its password" from "brand new entry,
+    // must supply a password".
+    let (existing_ids, existing_pw) = {
+        let guard = state.inner.credentials.read().await;
+        let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut pws: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if let Some(file) = guard.as_ref() {
+            for c in &file.credentials {
+                ids.insert(c.id.clone());
+                pws.insert(c.id.clone(), c.password.clone());
+            }
+        }
+        (ids, pws)
+    };
+
+    crate::credentials::validate_credentials(
+        &req.credentials
+            .iter()
+            .map(|c| crate::credentials::Credential {
+                id: c.id.clone(),
+                username: c.username.clone(),
+                password: c.password.clone().unwrap_or_default(),
+                display_name: c.display_name.clone(),
+                last_verified_at: None,
+            })
+            .collect::<Vec<_>>(),
+        &existing_ids,
+    )
+    .map_err(|err| ApiError::bad_request(&err.to_string()))?;
+
+    // `existing_pw` carries the previously stored passwords for any ids
+    // that omitted one in this PUT body — see `CredentialInput::into_credential`.
+
+    let mut new_file = crate::credentials::CredentialsFile {
+        version: crate::credentials::CREDENTIALS_FILE_VERSION,
+        credentials: req
+            .credentials
+            .into_iter()
+            .map(|c| {
+                let existing = existing_pw.get(&c.id).cloned();
+                c.into_credential(existing)
+            })
+            .collect(),
+    };
+    new_file.sanitise_for_update();
+    new_file.save(&state.inner.credentials_path).map_err(|err| {
+        tracing::warn!(error = %err, "failed to persist credentials file");
+        ApiError::bad_request(&err.to_string())
+    })?;
+
+    let view: Vec<CredentialView> = new_file
+        .credentials
+        .iter()
+        .map(CredentialView::from_credential)
+        .collect();
+    let mut guard = state.inner.credentials.write().await;
+    *guard = Some(new_file);
+    Ok(Json(UsersListResponse { credentials: view }))
+}
+
+#[cfg(not(unix))]
+async fn put_users() -> Result<Json<UsersListResponse>, ApiError> {
+    Err(ApiError::not_found("credentials are not supported on this platform"))
+}
+
+#[cfg(unix)]
+async fn delete_user(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut guard = state.inner.credentials.write().await;
+    let file = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::not_found("credentials file not loaded"))?;
+    if !file.remove(&id) {
+        return Err(ApiError::not_found("credential not found"));
+    }
+    file.save(&state.inner.credentials_path).map_err(|err| {
+        tracing::warn!(error = %err, "failed to persist credentials file");
+        ApiError::bad_request(&err.to_string())
+    })?;
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+#[cfg(not(unix))]
+async fn delete_user(
+    _state: State<AppState>,
+    _id: Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Err(ApiError::not_found("credentials are not supported on this platform"))
+}
+
+#[cfg(unix)]
+async fn verify_user(
+    State(state): State<AppState>,
+    Json(req): Json<UserVerifyRequest>,
+) -> Result<Json<crate::credentials::VerifyResult>, ApiError> {
+    let (id_for_mark, username) = match (req.id.as_deref(), req.username.as_deref()) {
+        (Some(id), _) => {
+            // Resolve id -> username from the in-memory copy so the client
+            // doesn't need to send both fields.
+            let guard = state.inner.credentials.read().await;
+            let file = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::not_found("credentials file not loaded"))?;
+            let cred = file
+                .find(id)
+                .ok_or_else(|| ApiError::not_found("credential not found"))?;
+            (Some(id.to_string()), cred.username.clone())
+        }
+        (None, Some(user)) => (None, user.to_string()),
+        (None, None) => {
+            return Err(ApiError::bad_request(
+                "verify request requires either `id` or `username`",
+            ))
+        }
+    };
+
+    let result = crate::credentials::verify_credential(&username, &req.password).await;
+
+    if result.ok {
+        if let Some(id) = id_for_mark.as_deref() {
+            let mut guard = state.inner.credentials.write().await;
+            if let Some(file) = guard.as_mut() {
+                file.mark_verified(id, result.verified_at.unwrap_or_else(crate::credentials::unix_now_secs));
+                let _ = file.save(&state.inner.credentials_path);
+            }
+        }
+    }
+    Ok(Json(result))
+}
+
+#[cfg(not(unix))]
+async fn verify_user(
+    _state: State<AppState>,
+    _req: Json<UserVerifyRequest>,
+) -> Result<Json<crate::credentials::VerifyResult>, ApiError> {
+    Err(ApiError::not_found("credentials are not supported on this platform"))
+}
+
+async fn get_platform(State(state): State<AppState>) -> Json<PlatformInfo> {
+    let (platform, uid) = platform_info(&state);
+    Json(PlatformInfo {
+        platform,
+        runtime_uid: uid,
+    })
+}
+
+#[cfg(unix)]
+fn platform_info(_state: &AppState) -> (&'static str, u32) {
+    let platform = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "unix"
+    };
+    let uid = unsafe { libc::geteuid() } as u32;
+    (platform, uid)
+}
+
+#[cfg(not(unix))]
+fn platform_info(_state: &AppState) -> (&'static str, u32) {
+    ("windows", 0)
+}

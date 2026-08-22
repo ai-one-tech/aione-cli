@@ -2,6 +2,7 @@ mod action;
 mod api;
 mod command;
 mod config;
+mod credentials;
 mod db;
 mod env_file;
 mod mcp;
@@ -15,6 +16,7 @@ mod server;
 mod session;
 mod shell;
 mod skills;
+mod switch_user;
 mod templates;
 mod term_grid;
 
@@ -211,6 +213,14 @@ async fn serve(
     let database_for_master = database.clone();
     let auth_token_for_master = auth_token.clone();
     let state = api::AppState::new(config, database, auth_token).await?;
+    // Startup check: if the credentials file is present, the service MUST be
+    // running as root. Spawning an Action child as a different uid is only
+    // possible for a privileged parent. We deliberately panic (not warn)
+    // here — silently downgrading to "no user switching" would leave an
+    // Action's `user_credential_id` field ineffective, which is exactly
+    // the kind of surprise operators should see immediately.
+    enforce_credentials_root_requirement(&state);
+    load_credentials_into_state(&state).await;
     // Apply CLI override for server.workers, then log the resolved value
     // plus its source so operators can tell where the worker count came
     // from without re-reading the YAML.
@@ -262,6 +272,69 @@ async fn serve(
     }
     let shutdown_state = state.clone();
     let cleanup_state = state.clone();
+
+    // Auto-start hook: 延时执行所有开启自启动的 action / term_grid cell。
+    // 延时可在 settings.auto_start_delay_secs 调整，给 Web UI / SSE 一个连接窗口。
+    let auto_start_state = state.clone();
+    tokio::spawn(async move {
+        let (delay_secs, enabled_entries) = {
+            let cfg = auto_start_state.inner.config.read().await;
+            let delay = cfg.settings.auto_start_delay_secs;
+            match auto_start_state.inner.db.list_auto_start_entries() {
+                Ok(entries) => (delay, entries.into_iter().filter(|e| e.enabled).collect::<Vec<_>>()),
+                Err(err) => {
+                    tracing::warn!(error = %err, "auto-start: list entries failed");
+                    return;
+                }
+            }
+        };
+        if enabled_entries.is_empty() {
+            tracing::debug!(delay_secs, "auto-start: no enabled entries, skipping");
+            return;
+        }
+        tracing::info!(
+            count = enabled_entries.len(),
+            delay_secs,
+            "auto-start: scheduled tasks, waiting before kick-off"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+        for entry in enabled_entries {
+            if auto_start_state.inner.action_runs.is_action_running(&entry.target_id).await {
+                tracing::debug!(
+                    target_id = %entry.target_id,
+                    "auto-start: target already running, skipping"
+                );
+                continue;
+            }
+            let (target_kind, target_id) = (entry.target_kind.clone(), entry.target_id.clone());
+            let state = auto_start_state.clone();
+            tokio::spawn(async move {
+                let cfg = state.inner.config.read().await;
+                let cmd = match target_kind.as_str() {
+                    "action" => cfg.commands.iter().find(|c| c.id == target_id).cloned(),
+                    "term_grid" => state.inner.term_grid.find_action(&cfg.term_grid_links, &target_id).ok().flatten(),
+                    _ => None,
+                };
+                drop(cfg);
+                let Some(cmd) = cmd else {
+                    tracing::warn!(
+                        target_kind = %target_kind,
+                        target_id = %target_id,
+                        "auto-start: target action not found, possibly deleted"
+                    );
+                    return;
+                };
+                if let Err(err) = state.inner.action_runs.run(cmd, crate::action::ActionRunRequest::default()).await {
+                    tracing::warn!(
+                        target_id = %target_id,
+                        error = %err,
+                        "auto-start: failed to launch"
+                    );
+                }
+            });
+        }
+    });
+
     tokio::spawn(async move {
         loop {
             // Probe events are now pruned on their own 30s loop in
@@ -550,4 +623,88 @@ fn url_encode(value: &str) -> String {
         }
     }
     encoded
+}
+
+/// Verify that the credentials feature has a sensible runtime context.
+///
+/// Rules (POSIX only):
+///   * credentials.json exists AND service is not uid 0  -> panic with a
+///     clear remediation hint.
+///   * credentials.json does not exist                   -> warn and
+///     continue (the feature is simply not enabled).
+///   * Windows                                          -> no-op; the
+///     credentials module is a stub on that platform.
+#[cfg(unix)]
+fn enforce_credentials_root_requirement(state: &api::AppState) {
+    let path = &state.inner.paths.credentials;
+    if !path.exists() {
+        tracing::warn!(
+            path = %path.display(),
+            "user credential feature disabled (no credentials file)"
+        );
+        return;
+    }
+    let euid = unsafe { libc::geteuid() };
+    if euid != 0 {
+        panic!(
+            "aione serve must run as root when credentials file exists at {};              remove the file or run as root (current euid = {euid})",
+            path.display()
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn enforce_credentials_root_requirement(_state: &api::AppState) {}
+/// Populate `AppStateInner.credentials` from disk. Runs after the
+/// root-check so we never read the file unless the runtime context is
+/// valid. On any parse error we log a warning and leave the slot at
+/// `None` rather than aborting startup — the credentials feature
+/// effectively becomes disabled but the rest of the service keeps
+/// running.
+async fn load_credentials_into_state(state: &api::AppState) {
+    let path = state.inner.credentials_path.clone();
+    let loaded = match crate::credentials::CredentialsFile::load(&path) {
+        Ok(Some(file)) => {
+            tracing::info!(
+                count = file.credentials.len(),
+                path = %path.display(),
+                "loaded credentials file"
+            );
+            Some(file)
+        }
+        Ok(None) => {
+            // First run (or feature never enabled): proactively seed an
+            // empty credentials file so downstream handlers see a
+            // well-formed `Some(default)` slot instead of `None`. This
+            // lets verify requests return a precise "credential not
+            // found" instead of the misleading "credentials file not
+            // loaded" we would surface otherwise.
+            let default_file = crate::credentials::CredentialsFile::default();
+            if let Err(err) = default_file.save(&path) {
+                tracing::warn!(
+                    error = %err,
+                    path = %path.display(),
+                    "failed to seed empty credentials file; in-memory slot stays None"
+                );
+                None
+            } else {
+                tracing::info!(
+                    path = %path.display(),
+                    "seeded empty credentials file"
+                );
+                Some(default_file)
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                path = %path.display(),
+                "failed to load credentials file; feature disabled"
+            );
+            None
+        }
+    };
+    let value = loaded;
+    let mut guard = state.inner.credentials.write().await;
+    *guard = value;
 }

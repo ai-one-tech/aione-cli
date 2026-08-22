@@ -7,7 +7,8 @@ import Square from 'lucide-react/dist/esm/icons/square'
 import { Dialog } from '../../components/ui/dialog'
 import { Button } from '../../components/ui/button'
 import { scrollElementToBottom, stripAnsi } from '../../lib/logs'
-import type { ActionDefinition, ActionRun } from '../../types'
+import { useLogPagination } from '../../lib/useLogPagination'
+import type { ActionDefinition, ActionRun, ActionRunEvent } from '../../types'
 import { useI18n } from '../../i18n'
 
 export function ActionLogsDialog({
@@ -43,15 +44,39 @@ export function ActionLogsDialog({
 }) {
   const { language, t } = useI18n()
   const logRef = useRef<HTMLDivElement | null>(null)
-  const logs = run?.logs?.slice(-logLineLimit) ?? []
+  const liveLogs = run?.logs ?? []
+  const pageSize = Math.max(1, logLineLimit)
+  // Bump every time a new live-tail row is appended so the pagination
+  // hook can distinguish "prepended older rows" (shift scrollTop) from
+  // "appended live rows" (preserve scrollTop so the sticky-bottom UX
+  // keeps the user pinned to the latest output).
+  const tailGrew = liveLogs.length
+  const { olderLogs, loadingMore, hasMore, attach: attachLogPagination } = useLogPagination({
+    runId: run?.id ?? null,
+    pageSize,
+    tailGrew,
+  })
+  const logs: ActionRunEvent[] = olderLogs.length > 0
+    ? [...olderLogs, ...liveLogs.slice(-pageSize)]
+    : liveLogs.slice(-pageSize)
   const hasLogs = Boolean(logs.length)
   const status = run?.status ?? 'not_run'
   const isRunning = status === 'running'
 
   useLayoutEffect(() => {
     if (!open) return
-    const frame = requestAnimationFrame(() => scrollElementToBottom(logRef.current))
+    const frame = requestAnimationFrame(() => {
+      scrollElementToBottom(logRef.current)
+      attachLogPagination(logRef.current)
+    })
     return () => cancelAnimationFrame(frame)
+    // We intentionally omit `attachLogPagination` from the deps: it gets a
+    // fresh reference on every render (its useCallback depends on the
+    // pagination cursor), which would re-run this effect on every SSE
+    // delta and churn the scroll listener. The hook itself detaches the
+    // previous listener before adding a new one, so re-attaching to the
+    // same DOM node is safe if it ever does happen.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, run?.id, run?.logs?.length])
 
   return (
@@ -125,6 +150,15 @@ export function ActionLogsDialog({
           </Button>
         </div>
         <div ref={logRef} className="h-[65vh] overflow-auto rounded-md border border-border bg-slate-950 p-4 font-mono text-xs">
+          {olderLogs.length > 0 || loadingMore ? (
+            <div className="mb-2 text-muted-foreground/80">
+              {loadingMore
+                ? t('action.loadingOlderLogs')
+                : hasMore
+                  ? t('action.scrollUpForMore')
+                  : t('action.noMoreHistory')}
+            </div>
+          ) : null}
           {logs.length ? (
             logs.map((event, index) => (
               <div

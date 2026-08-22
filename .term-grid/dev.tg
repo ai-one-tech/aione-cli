@@ -39,6 +39,9 @@ cells:
 initialDelay: 2000
 language: zh
 layout:
+  colWidths:
+    - 50
+    - 50
   cols: 2
   rowHeights:
     - 52.69294444059935

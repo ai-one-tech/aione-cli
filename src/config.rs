@@ -12,6 +12,11 @@ pub struct Paths {
     pub home: PathBuf,
     pub config: PathBuf,
     pub database: PathBuf,
+    /// Path to the credentials file (e.g. `<home>/credentials.json`).
+    /// Holds OS-user credentials used to switch the active user when running
+    /// an Action. Stored separately from `config.yaml` so the file can be
+    /// locked down to mode 0600 without affecting the rest of the config.
+    pub credentials: PathBuf,
 }
 
 impl Paths {
@@ -22,6 +27,7 @@ impl Paths {
         Ok(Self {
             config: config.unwrap_or_else(|| home.join("config.yaml")),
             database: database.unwrap_or_else(|| home.join("aione.sqlite")),
+            credentials: home.join("credentials.json"),
             home,
         })
     }
@@ -129,6 +135,10 @@ pub struct AppSettings {
     /// once the buffer is full.
     #[serde(default = "default_history_capacity")]
     pub history_capacity: usize,
+    /// 服务启动后延时多久开始执行自启动任务（秒）。给 Web UI / SSE 一个
+    /// 连接窗口，避免 CLI 刚起来就把一堆 action 一起跑掉。
+    #[serde(default = "default_auto_start_delay_secs")]
+    pub auto_start_delay_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -145,6 +155,7 @@ impl Default for AppSettings {
             term_grid_poll_interval_secs: default_term_grid_poll_interval_secs(),
             sample_interval_secs: default_sample_interval_secs(),
             history_capacity: default_history_capacity(),
+            auto_start_delay_secs: default_auto_start_delay_secs(),
         }
     }
 }
@@ -183,6 +194,10 @@ pub fn default_term_grid_poll_interval_secs() -> u64 {
 
 pub fn default_runs_reconcile_grace_secs() -> u64 {
     0
+}
+
+pub fn default_auto_start_delay_secs() -> u64 {
+    3
 }
 
 /// Default worker count for the multi-process server. 4 replaces the ad-hoc
@@ -239,6 +254,13 @@ pub struct CommandDefinition {
     pub params: BTreeMap<String, ParamDefinition>,
     #[serde(default)]
     pub parser: ParserDefinition,
+    /// Optional UUID v4 referencing an entry in the credentials file.
+    /// When set, the spawned Action shell child is switched to that OS user
+    /// identity before exec (POSIX only; ignored on Windows). The
+    /// credential lookup happens at spawn time — see `action::run` and
+    /// `credentials::CredentialsFile`.
+    #[serde(default)]
+    pub user_credential_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

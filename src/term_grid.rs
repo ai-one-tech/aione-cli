@@ -216,6 +216,7 @@ impl TermGridManager {
                     command,
                     params: BTreeMap::new(),
                     parser: ParserDefinition::Raw,
+                    user_credential_id: None,
                 });
             }
         }
@@ -336,6 +337,7 @@ impl TermGridManager {
                     command,
                     params: BTreeMap::new(),
                     parser: ParserDefinition::Raw,
+                    user_credential_id: None,
                 });
             }
         }

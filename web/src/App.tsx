@@ -25,10 +25,12 @@ import { ProbeEventDetailDialog } from './features/probe/ProbeEventDetailDialog'
 import { ProbeIntegrationDialog } from './features/probe/ProbeIntegrationDialog'
 import { ProbeModulePage } from './features/probe/ProbeModulePage'
 import { SettingsDialog } from './features/settings/SettingsDialog'
+import type { UserCredentialsHandle } from './features/settings/UserCredentialsPanel'
 import { SkillsDialog } from './features/skills/SkillsDialog'
 import { DeleteTermGridLinkDialog } from './features/term-grid/DeleteTermGridLinkDialog'
 import { TermGridLinkDialog } from './features/term-grid/TermGridLinkDialog'
 import { TermGridModulePage } from './features/term-grid/TermGridModulePage'
+import { AutoStartTrigger } from './features/auto-start/AutoStartTrigger'
 import { actionMatchesSearch, actionPayload, formFromAction, groupName } from './lib/actions'
 import { translate, useI18n, type Language } from './i18n'
 import { api, apiUrl, authStatus, login, logout } from './lib/api'
@@ -37,6 +39,7 @@ import { moduleForActivePanel, resolveTermGridPanel, termGridLinkId } from './li
 import { pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
 import { probeEventMatchesSearch } from './lib/probe'
 import { useTypedEventSource, type SseConnectionState } from './lib/useTypedEventSource'
+import { appendCreatedRunToCache, insertOptimisticRunningRun } from './lib/actionRunsCache'
 import type {
   ActionDefinition,
   ActionFormState,
@@ -47,6 +50,7 @@ import type {
   ActivePanel,
   AppSettings,
   Pm2FormState,
+  AutoStartEntry,
   Pm2LogEvent,
   Pm2Process,
   ProbeEvent,
@@ -119,6 +123,14 @@ export function App() {
 
   const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))
 
+  const credentialsHandleRef = useRef<UserCredentialsHandle | null>(null)
+  const setCredentialsHandle = useCallback(
+    (handle: UserCredentialsHandle | null) => {
+      credentialsHandleRef.current = handle
+    },
+    [],
+  )
+  const [credentialsBusy, setCredentialsBusy] = useState(false)
   const logRefs = useRef<Record<string, HTMLDivElement | null>>({})
   const pm2LogRefs = useRef<Record<number, HTMLDivElement | null>>({})
   const stickyLogRefs = useRef<Record<string, boolean>>({})
@@ -181,6 +193,28 @@ export function App() {
                   ? { ...run, logs: next.slice(next.length - cap) }
                   : { ...run, logs: next }
               }),
+            )
+            break
+          }
+          case 'created': {
+            // A new run was just started (e.g. via the MCP `action_run` tool
+            // while this tab was already open). The shared helper does the
+            // cache merge, clearing any optimistic placeholder entry the
+            // auto-start "立刻启动" button may have inserted milliseconds
+            // earlier.
+            appendCreatedRunToCache(queryClient, raw)
+            break
+          }
+          case 'removed': {
+            // The run's in-memory record was released (terminal status +
+            // cleanup). Drop it from the cache so the UI no longer treats
+            // it as a live, in-progress run. The history dialog still has
+            // the persisted SQLite record if the user wants to inspect it.
+            const removed = raw as { run_id?: unknown }
+            const runId = typeof removed.run_id === 'string' ? removed.run_id : null
+            if (!runId) return
+            queryClient.setQueryData<ActionRun[]>(['action-runs'], (prev) =>
+              (prev ?? []).filter((run) => run.id !== runId),
             )
             break
           }
@@ -278,6 +312,20 @@ export function App() {
   // connect/reconnect; delta events are filtered to ActionsSnapshot payloads
   // (which we currently treat as a full re-merge, since external `.tg` edits
   // can change ids / order).
+  const autoStartQuery = useQuery({
+    queryKey: ['auto-start'],
+    queryFn: ({ signal }) =>
+      api<AutoStartEntry[]>('/api/auto-start', { signal }),
+    enabled: isAuthenticated,
+  })
+  const autoStartEntries = autoStartQuery.data ?? []
+  const autoStartSet = useMemo(() => {
+    const s = new Set<string>()
+    for (const entry of autoStartEntries) {
+      if (entry.enabled) s.add(`${entry.target_kind}:${entry.target_id}`)
+    }
+    return s
+  }, [autoStartEntries])
   const termGridActionsSse = useTypedEventSource<ActionDefinition[]>(
     isAuthenticated ? apiUrl('/api/term-grid/actions/stream') : null,
     {
@@ -372,6 +420,34 @@ export function App() {
   const pm2Processes = pm2Query.data ?? emptyPm2Processes
   const termGridLinks = termGridLinksQuery.data ?? emptyTermGridLinks
   const termGridActions = termGridActionsQuery.data ?? emptyTermGridActions
+  const handleAutoStartSaved = useCallback(
+    (next: {
+      entries: { target_kind: 'action' | 'term_grid'; target_id: string; enabled: boolean }[]
+      runNowIds: string[]
+    }) => {
+      // 仅刷新 autoStartQuery 即可；autoStartSet 会随 query 重新计算。
+      void queryClient.invalidateQueries({ queryKey: ['auto-start'] })
+      void queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      // 「立刻启动」返回的 runNowIds 包含实际触发本次 run 的 action / cell。
+      // 服务端通过 SSE 推送 `created` 帧会自然补一条权威记录，但推送要等一
+      // 个网络往返 + 反序列化，ActionCard 在这段空窗里仍会显示旧状态（已停
+      // 止 / 未运行）。这里用乐观插入把对应 ActionDefinition 在 cache 里
+      // 提前置成 running 占位，等真实帧到达时由 appendCreatedRunToCache 自
+      // 动覆盖。
+      const actionsById = new Map<string, ActionDefinition>()
+      for (const a of actions) actionsById.set(a.id, a)
+      for (const a of termGridActions) actionsById.set(a.id, a)
+      for (const id of next.runNowIds ?? []) {
+        const target = actionsById.get(id)
+        if (!target) continue
+        insertOptimisticRunningRun(queryClient, target)
+      }
+      showToast('success', t('autoStart.saved'))
+      void next
+    },
+    [queryClient, t, actions, termGridActions],
+  )
+
   // Merge first page + accumulated extra pages, dedupe by id so re-fetches
   // and SSE pushes never produce duplicates in the rendered list.
   const probeEvents = useMemo(() => {
@@ -487,6 +563,7 @@ export function App() {
   const [runsRetentionDaysInput, setRunsRetentionDaysInput] = useState('7')
   const [pm2PollIntervalSecsInput, setPm2PollIntervalSecsInput] = useState('30')
   const [termGridPollIntervalSecsInput, setTermGridPollIntervalSecsInput] = useState('10')
+  const [autoStartDelaySecsInput, setAutoStartDelaySecsInput] = useState('3')
   const [languageInput, setLanguageInput] = useState<Language>(language)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [form, setForm] = useState<ActionFormState>(emptyForm)
@@ -819,6 +896,7 @@ export function App() {
       runsRetentionDays,
       pm2PollIntervalSecs,
       termGridPollIntervalSecs,
+      autoStartDelaySecs,
     }: {
       terminalLogLines: number
       terminalLogBytesPerLine: number
@@ -828,6 +906,7 @@ export function App() {
       runsRetentionDays: number
       pm2PollIntervalSecs: number
       termGridPollIntervalSecs: number
+      autoStartDelaySecs: number
       language: Language
     }) =>
       api<AppSettings>('/api/settings', {
@@ -841,6 +920,7 @@ export function App() {
           runs_retention_days: runsRetentionDays,
           pm2_poll_interval_secs: pm2PollIntervalSecs,
           term_grid_poll_interval_secs: termGridPollIntervalSecs,
+          auto_start_delay_secs: autoStartDelaySecs,
         }),
       }),
     onSuccess: (settings, values) => {
@@ -1096,6 +1176,7 @@ export function App() {
     )
     setPm2PollIntervalSecsInput(String(settingsQuery.data?.pm2_poll_interval_secs ?? 30))
     setTermGridPollIntervalSecsInput(String(settingsQuery.data?.term_grid_poll_interval_secs ?? 10))
+    setAutoStartDelaySecsInput(String(settingsQuery.data?.auto_start_delay_secs ?? 3))
     setLanguageInput(language)
     setSettingsOpen(true)
   }
@@ -1156,6 +1237,11 @@ export function App() {
       setSettingsError(t('settings.invalidTermGridPollInterval'))
       return
     }
+    const autoStartDelay = Number(autoStartDelaySecsInput)
+    if (!Number.isSafeInteger(autoStartDelay) || autoStartDelay < 0) {
+      setSettingsError(t('settings.invalidAutoStartDelaySecs'))
+      return
+    }
     const bytesPerLine = Number(terminalLogBytesPerLineInput)
     if (!Number.isSafeInteger(bytesPerLine) || bytesPerLine < 1) {
       setSettingsError(t('settings.invalidLogBytesPerLine'))
@@ -1181,6 +1267,7 @@ export function App() {
       runsRetentionDays,
       pm2PollIntervalSecs: pm2Interval,
       termGridPollIntervalSecs: termGridInterval,
+      autoStartDelaySecs: autoStartDelay,
       language: languageInput,
     })
   }
@@ -1368,11 +1455,23 @@ export function App() {
             selectedGroups={selectedGroups}
             selectedStatuses={selectedStatuses}
             actionsLoadFailed={actionsQuery.isError}
+            autoStartSet={autoStartSet}
             logRefs={logRefs}
             stickyLogRefs={stickyLogRefs}
             clearLogsPending={clearLogsMutation.isPending}
             logLineLimit={terminalLogLines}
             latestRun={latestRun}
+            headerAction={
+              <AutoStartTrigger
+                scope={{ kind: 'actions' }}
+                actions={actions}
+                termGridActions={emptyTermGridActions}
+                activeLink={null}
+                termGridLinks={emptyTermGridLinks}
+                runs={runs}
+                onSaved={handleAutoStartSaved}
+              />
+            }
             onOpenCreate={openCreate}
             onToggleGroup={toggleGroup}
             onClearGroups={() => setSelectedGroups([])}
@@ -1482,11 +1581,13 @@ export function App() {
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             actions={activeTermGridActions}
+            runs={runs}
             visibleActions={visibleTermGridActions}
             groups={termGridGroups}
             selectedGroups={selectedGroups}
             selectedStatuses={selectedStatuses}
             actionsLoadFailed={termGridActionsQuery.isError}
+            autoStartSet={autoStartSet}
             logRefs={logRefs}
             stickyLogRefs={stickyLogRefs}
             clearLogsPending={clearLogsMutation.isPending}
@@ -1630,10 +1731,27 @@ export function App() {
         runsRetentionDays={runsRetentionDaysInput}
         pm2PollIntervalSecs={pm2PollIntervalSecsInput}
         termGridPollIntervalSecs={termGridPollIntervalSecsInput}
+        autoStartDelaySecs={autoStartDelaySecsInput}
+        onAutoStartDelaySecsChange={setAutoStartDelaySecsInput}
         language={languageInput}
         error={settingsError}
         isSaving={updateSettingsMutation.isPending}
         onClose={() => setSettingsOpen(false)}
+        onBeforeSubmit={async () => {
+          if (credentialsHandleRef.current) {
+            setCredentialsBusy(true)
+            try {
+              await credentialsHandleRef.current.saveAll()
+              return true
+            } catch (err) {
+              setSettingsError((err as Error).message)
+              return false
+            } finally {
+              setCredentialsBusy(false)
+            }
+          }
+          return true
+        }}
         onSubmit={submitSettings}
         onTerminalLogLinesChange={setTerminalLogLinesInput}
         onTerminalLogBytesPerLineChange={setTerminalLogBytesPerLineInput}
@@ -1644,6 +1762,8 @@ export function App() {
         onPm2PollIntervalSecsChange={setPm2PollIntervalSecsInput}
         onTermGridPollIntervalSecsChange={setTermGridPollIntervalSecsInput}
         onLanguageChange={setLanguageInput}
+        credentialsRef={setCredentialsHandle}
+        credentialsBusy={credentialsBusy}
       />
     </main>
   )

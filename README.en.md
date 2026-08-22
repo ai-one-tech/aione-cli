@@ -257,6 +257,7 @@ cargo run -- paths
    - `Environment File`: environment file path, such as `.env.local`.
    - `Operation Type`: currently fixed to `shell`.
    - `Shell Command`: the actual shell command to execute.
+   - `Run as user` (POSIX only, optional): pick one of the credentials maintained in the Settings page. When set, the spawned child switches to that OS user before exec; requires `aione serve` to run as root. See `docs/agents/user-credentials.md` for details. Hidden on Windows.
 4. Click `Save`.
 
 ### Run and Stop
