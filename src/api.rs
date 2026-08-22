@@ -1369,12 +1369,12 @@ async fn list_runs(
     let limit = query.limit.clamp(1, 500);
     let configured_log_lines = state.inner.config.read().await.settings.terminal_log_lines;
     let log_lines = effective_log_lines(configured_log_lines, query.log_lines);
-    Ok(Json(
-        state
-            .inner
-            .db
-            .list_runs(query.command_id.as_deref(), limit, log_lines)?,
-    ))
+    let db = state.inner.db.clone();
+    let command_id = query.command_id.clone();
+    let records =
+        tokio::task::spawn_blocking(move || db.list_runs(command_id.as_deref(), limit, log_lines))
+            .await??;
+    Ok(Json(records))
 }
 
 

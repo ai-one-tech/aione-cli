@@ -53,10 +53,11 @@ async fn action_runs_snapshot_value(state: &AppState, inclusion: LogInclusion) -
 async fn runs_snapshot_value(state: &AppState) -> Value {
     let configured = state.inner.config.read().await.settings.terminal_log_lines;
     let log_lines = crate::api::effective_log_lines(configured, None);
-    state
-        .inner
-        .db
-        .list_runs(None, 200, log_lines)
+    let db = state.inner.db.clone();
+    tokio::task::spawn_blocking(move || db.list_runs(None, 200, log_lines))
+        .await
+        .ok()
+        .and_then(Result::ok)
         .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
         .unwrap_or(Value::Null)
 }

@@ -300,6 +300,11 @@ async fn serve(
             "auto-start: scheduled tasks, waiting before kick-off"
         );
         tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+        tracing::info!(
+            count = enabled_entries.len(),
+            "auto-start: delay elapsed, executing auto-start entries"
+        );
+        let mut handles = Vec::with_capacity(enabled_entries.len());
         for entry in enabled_entries {
             if auto_start_state.inner.action_runs.is_action_running(&entry.target_id).await {
                 tracing::debug!(
@@ -310,7 +315,7 @@ async fn serve(
             }
             let (target_kind, target_id) = (entry.target_kind.clone(), entry.target_id.clone());
             let state = auto_start_state.clone();
-            tokio::spawn(async move {
+            handles.push(tokio::spawn(async move {
                 let cfg = state.inner.config.read().await;
                 let cmd = match target_kind.as_str() {
                     "action" => cfg.commands.iter().find(|c| c.id == target_id).cloned(),
@@ -324,7 +329,7 @@ async fn serve(
                         target_id = %target_id,
                         "auto-start: target action not found, possibly deleted"
                     );
-                    return;
+                    return false;
                 };
                 if let Err(err) = state.inner.action_runs.run(cmd, crate::action::ActionRunRequest::default()).await {
                     tracing::warn!(
@@ -332,9 +337,25 @@ async fn serve(
                         error = %err,
                         "auto-start: failed to launch"
                     );
+                    return false;
                 }
-            });
+                tracing::info!(
+                    target_kind = %target_kind,
+                    target_id = %target_id,
+                    "auto-start: launched"
+                );
+                true
+            }));
         }
+        let total = handles.len();
+        let results = futures_util::future::join_all(handles).await;
+        let succeeded = results.iter().filter(|r| matches!(r, Ok(true))).count();
+        tracing::info!(
+            total,
+            succeeded,
+            failed = total - succeeded,
+            "auto-start: finished executing auto-start entries"
+        );
     });
 
     tokio::spawn(async move {

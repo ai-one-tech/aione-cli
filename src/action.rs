@@ -602,23 +602,36 @@ impl ActionRunManager {
         }
 
         // Pull recent history from SQLite. `command_id` is `None` so we span
-        // every action, matching the in-memory list semantics.
-        if let Ok(records) = self
-            .db
-            .list_runs(None, COMPLETED_HISTORY_LIMIT, usize::MAX)
-        {
-            for mut record in records {
-                // Drop records that are still live in memory — the in-memory
-                // copy is authoritative and has the most up-to-date logs.
-                if live_ids.contains(&record.id) {
-                    continue;
-                }
-                // Trim again here for completeness; `list_runs` already
-                // applies the configured cap when called from the HTTP layer,
-                // but the manager's internal callers may want to override.
-                record.trim_logs(usize::MAX);
-                snapshots.push(snapshot_from_record(&record, inclusion));
+        // every action, matching the in-memory list semantics. Every
+        // production caller of `list()` passes `Tail(n)` (n derived from the
+        // configured terminal display line count); ask the DB layer to trim
+        // to that cap up front instead of always pulling the full
+        // stdout/stderr text — those columns are unbounded on write and a
+        // long-lived action can accumulate tens of MB. The query itself is
+        // handed to `spawn_blocking` because it's synchronous SQLite I/O plus
+        // per-row string trimming; running it inline would stall the tokio
+        // worker for however long that takes.
+        let log_lines_cap = match inclusion {
+            LogInclusion::None => 0,
+            LogInclusion::Tail(n) => n,
+            LogInclusion::Full => usize::MAX,
+        };
+        let db = self.db.clone();
+        let records = tokio::task::spawn_blocking(move || {
+            db.list_runs(None, COMPLETED_HISTORY_LIMIT, log_lines_cap)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
+        for record in records {
+            // Drop records that are still live in memory — the in-memory
+            // copy is authoritative and has the most up-to-date logs.
+            if live_ids.contains(&record.id) {
+                continue;
             }
+            snapshots.push(snapshot_from_record(&record, inclusion));
         }
 
         snapshots.sort_by(|a, b| b.meta.started_at.cmp(&a.meta.started_at));
