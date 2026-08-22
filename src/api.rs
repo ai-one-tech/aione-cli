@@ -117,7 +117,7 @@ fn default_limit() -> i64 {
     50
 }
 
-fn effective_log_lines(configured: usize, requested: Option<usize>) -> usize {
+pub fn effective_log_lines(configured: usize, requested: Option<usize>) -> usize {
     requested
         .unwrap_or(configured)
         .max(1)
@@ -178,30 +178,6 @@ impl ListProbeEventsQuery {
 #[derive(Debug, Deserialize)]
 pub struct ListProbeSessionsQuery {
     app_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ProbeEventsStreamQuery {
-    app_id: Option<String>,
-    session_id: Option<String>,
-    #[serde(rename = "type")]
-    event_type: Option<String>,
-    level: Option<String>,
-}
-
-impl ProbeEventsStreamQuery {
-    fn matches(&self, event: &ProbeEvent) -> bool {
-        self.app_id.as_deref().is_none_or(|v| v == event.app_id)
-            && self
-                .session_id
-                .as_deref()
-                .is_none_or(|v| v == event.session_id)
-            && self
-                .event_type
-                .as_deref()
-                .is_none_or(|v| v == event.event_type)
-            && self.level.as_deref().is_none_or(|v| Some(v) == event.level.as_deref())
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -398,7 +374,6 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/term-grid/links/:id", delete(delete_term_grid_link))
         .route("/api/term-grid/actions", get(list_term_grid_actions))
-        .route("/api/term-grid/actions/stream", get(term_grid_actions_stream))
         .route("/api/term-grid/actions/:id/run", post(run_term_grid_action))
         .route("/api/auto-start", get(list_auto_start))
         .route(
@@ -414,12 +389,10 @@ pub fn router(state: AppState) -> Router {
             post(clear_action_run_logs),
         )
         .route("/api/action-runs/:id/events", get(action_run_events))
-        .route("/api/action-runs/stream", get(action_runs_stream))
         .route(
             "/api/pm2/processes",
             get(list_pm2_processes).post(create_pm2_process),
         )
-        .route("/api/pm2/processes/stream", get(pm2_processes_stream))
         .route("/api/pm2/processes/:id/start", post(start_pm2_process))
         .route("/api/pm2/processes/:id/stop", post(stop_pm2_process))
         .route("/api/pm2/processes/:id/restart", post(restart_pm2_process))
@@ -433,14 +406,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pm2/logs/flush", post(flush_pm2_logs))
         .route("/api/pm2/save", post(save_pm2))
         .route("/api/runs", get(list_runs))
-        .route("/api/runs/stream", get(runs_stream))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id/send", post(send_session_command))
         .route("/api/sessions/:id/env", post(set_session_env))
         .route("/api/sessions/:id/events", get(session_events))
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/probe/events", get(list_probe_events))
-        .route("/api/probe/events/stream", get(probe_events_stream))
         .route("/api/probe/events/:id", get(get_probe_event))
         .route("/api/probe/apps", get(list_probe_apps))
         .route("/api/probe/sessions", get(list_probe_sessions))
@@ -448,6 +419,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/settings/users/verify", post(verify_user))
         .route("/api/settings/users/:id", delete(delete_user))
         .route("/api/settings/platform", get(get_platform))
+        .route("/api/tools", get(list_tools))
+        .route("/api/tools/local-ports/listening", get(list_listening_ports_handler))
+        .route(
+            "/api/tools/local-ports/processes/:pid/stop",
+            post(stop_listening_process_handler),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let cors = CorsLayer::new()
@@ -490,6 +467,8 @@ pub fn router(state: AppState) -> Router {
             "/api/diagnostics/background",
             get(diagnostics::background_handler),
         )
+        // 单一 WebSocket 端点替换旧的 5 条 SSE stream（见 src/realtime.rs）。
+        .route("/api/realtime", get(crate::realtime::realtime_handler))
         .layer(cors)
         .with_state(state.clone())
 }
@@ -1032,45 +1011,7 @@ async fn list_term_grid_actions(State(state): State<AppState>) -> Json<Vec<Comma
     Json(state.inner.term_grid.actions_for_links(&config.term_grid_links))
 }
 
-async fn term_grid_actions_stream(
-    State(state): State<AppState>,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    // Same subscribe-then-snapshot ordering as action_runs_stream / pm2_stream.
-    let mut rx = state.inner.term_grid.subscribe();
-    let snapshot = state.inner.term_grid.snapshot_actions().await;
-    let stream = async_stream::stream! {
-        match serde_json::to_string(&snapshot) {
-            Ok(payload) => {
-                let evt = Event::default().event("snapshot").data(payload);
-                yield Ok::<_, axum::Error>(evt);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "term-grid actions stream snapshot serialize failed");
-            }
-        }
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let sse_event = Event::default()
-                        .event("delta")
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "term-grid actions stream broadcast lagged");
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
-}
+
 
 async fn list_auto_start(
     State(state): State<AppState>,
@@ -1328,117 +1269,7 @@ async fn action_run_events(
     ))
 }
 
-async fn action_runs_stream(
-    State(state): State<AppState>,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    // Per spec-delta (Requirement: 服务端 push snapshot — Scenario: subscribe 与 snapshot 的顺序):
-    // we MUST grab the receiver first, *then* emit the snapshot. The reverse order
-    // would let an event fire between snapshot emission and subscribe, and that
-    // event would be lost because no one was listening yet.
-    let mut rx = state.inner.action_runs.subscribe_all();
-    // Snapshot payload 用 Tail(terminal_log_list_lines) 截断，避免长日志
-    // run 在 stream 首帧就向客户端推送几百 MB；前端 cache 里只看到每个
-    // run 的尾部 tail，需要更多日志时再走 GET /api/action-runs/:id。
-    let snapshot_inclusion = {
-        let list_lines = state
-            .inner
-            .config
-            .read()
-            .await
-            .settings
-            .terminal_log_list_lines
-            .max(1);
-        crate::action::LogInclusion::Tail(list_lines)
-    };
-    let snapshot = state.inner.action_runs.list(snapshot_inclusion).await;
-    // 周期性 heartbeat 间隔。1 足够分钟级 UI 刷新且开销低；上限定为 30s 以
-    // 保证秒级进度（如 `已运行 1 分` -> `已运行 2 分`）不会超过 30s 才更新。
-    let heartbeat_interval = Duration::from_secs(5);
-    let stream = async_stream::stream! {
-        // Snapshot frame first — mirrors GET /api/action-runs with
-        // Tail(terminal_log_list_lines) so the frontend can call
-        // setQueryData unchanged but the payload stays bounded.
-        match serde_json::to_string(&snapshot) {
-            Ok(payload) => {
-                let evt = Event::default()
-                    .event("snapshot")
-                    .data(payload);
-                yield Ok::<_, axum::Error>(evt);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "action-runs stream snapshot serialize failed");
-            }
-        }
 
-        // 优先从广播通道接收 delta 事件；每隔 `heartbeat_interval` 拉一次运行
-        // 中 run 的最新 uptime，让前端 "已运行 X" 标签可以实时刷新而不依赖
-        // 本地 setInterval。`tokio::select!` 同时监听两个分支，第一个完成
-        // 即 yield，保持 SSE 顺序。
-        let mut ticker = tokio::time::interval(heartbeat_interval);
-        // `interval` 默认立即触发一次；这里我们不需要这次触发，交给后续
-        // delta 分支收尾。
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-
-        loop {
-            tokio::select! {
-                biased;
-                recv = rx.recv() => {
-                    match recv {
-                        Ok(event) => {
-                            let sse_event = Event::default()
-                                .event("delta")
-                                .json_data(event)
-                                .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
-                            yield Ok::<_, axum::Error>(sse_event);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            // Three-defence layer 1: lagged send — main business is not
-                            // affected, the next snapshot via reconnect will reconcile.
-                            tracing::warn!(skipped, "action-runs stream broadcast lagged");
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                _ = ticker.tick() => {
-                    // 拉取所有 running run 的最新 uptime 并 push 为 delta 帧
-                    // `{ kind: 'running_tick', ... }`。前端通过 kind 判别，
-                    // 直接 merge 到现有 cache（保留 logs 不变）。
-                    let heartbeats = state.inner.action_runs.running_heartbeat().await;
-                    if heartbeats.is_empty() {
-                        continue;
-                    }
-                    for heartbeat in heartbeats {
-                        let payload = serde_json::json!({
-                            "kind": "running_tick",
-                            "run_id": heartbeat.run_id,
-                            "action_id": heartbeat.action_id,
-                            "status": heartbeat.status,
-                            "started_at": heartbeat.started_at,
-                            "finished_at": heartbeat.finished_at,
-                            "uptime_secs": heartbeat.uptime_secs,
-                        });
-                        match serde_json::to_string(&payload) {
-                            Ok(text) => {
-                                let evt = Event::default().event("delta").data(text);
-                                yield Ok::<_, axum::Error>(evt);
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "action-runs heartbeat serialize failed");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
-}
 
 async fn list_pm2_processes(
     State(state): State<AppState>,
@@ -1517,47 +1348,7 @@ async fn save_pm2(
     Ok(Json(state.inner.pm2.save().await?))
 }
 
-async fn pm2_processes_stream(
-    State(state): State<AppState>,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    // Mirror of action_runs_stream: subscribe FIRST, then emit snapshot, per
-    // spec-delta scenario 'subscribe 与 snapshot 的顺序' to avoid the lost
-    // event between snapshot emit and subscribe.
-    let mut rx = state.inner.pm2.subscribe();
-    let snapshot = state.inner.pm2.list_processes().await.unwrap_or_default();
-    let stream = async_stream::stream! {
-        match serde_json::to_string(&snapshot) {
-            Ok(payload) => {
-                let evt = Event::default().event("snapshot").data(payload);
-                yield Ok::<_, axum::Error>(evt);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "pm2 stream snapshot serialize failed");
-            }
-        }
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let sse_event = Event::default()
-                        .event("delta")
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "pm2 stream broadcast lagged");
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
-}
+
 
 async fn pm2_log_events(
     State(state): State<AppState>,
@@ -1586,54 +1377,7 @@ async fn list_runs(
     ))
 }
 
-async fn runs_stream(
-    State(state): State<AppState>,
-    Query(query): Query<ListRunsQuery>,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    // Same subscribe-then-snapshot ordering as the other streams. The snapshot
-    // payload mirrors GET /api/runs (limit 200) and honors the same log-line
-    // cap as the regular history query.
-    let mut rx = state.inner.runs.subscribe();
-    let configured_log_lines = state.inner.config.read().await.settings.terminal_log_lines;
-    let log_lines = effective_log_lines(configured_log_lines, query.log_lines);
-    let snapshot = state
-        .inner
-        .db
-        .list_runs(query.command_id.as_deref(), 200, log_lines)
-        .unwrap_or_default();
-    let stream = async_stream::stream! {
-        match serde_json::to_string(&snapshot) {
-            Ok(payload) => {
-                let evt = Event::default().event("snapshot").data(payload);
-                yield Ok::<_, axum::Error>(evt);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "runs stream snapshot serialize failed");
-            }
-        }
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let sse_event = Event::default()
-                        .event("delta")
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "runs stream broadcast lagged");
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
-}
+
 
 async fn ingest_probe_event(
     State(state): State<AppState>,
@@ -1682,34 +1426,7 @@ async fn list_probe_sessions(
     ))
 }
 
-async fn probe_events_stream(
-    State(state): State<AppState>,
-    Query(query): Query<ProbeEventsStreamQuery>,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    let mut rx = state.inner.probe.subscribe();
-    let stream = async_stream::stream! {
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    if !query.matches(&event) {
-                        continue;
-                    }
-                    let sse_event = Event::default()
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
-}
+
 
 async fn create_session(
     State(state): State<AppState>,
@@ -2198,4 +1915,36 @@ fn platform_info(_state: &AppState) -> (&'static str, u32) {
 #[cfg(not(unix))]
 fn platform_info(_state: &AppState) -> (&'static str, u32) {
     ("windows", 0)
+}
+
+// ---------------- Coding Tools: 本地工具 ----------------
+
+async fn list_tools(State(_state): State<AppState>) -> Json<Vec<crate::tools::ToolDescriptor>> {
+    Json(crate::tools::list_tools())
+}
+
+async fn list_listening_ports_handler(
+    State(_state): State<AppState>,
+) -> Result<Json<Vec<crate::tools::ListeningPort>>, ApiError> {
+    match crate::tools::list_listening_ports().await {
+        Ok(entries) => Ok(Json(entries)),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to list listening ports");
+            Err(err.into())
+        }
+    }
+}
+
+async fn stop_listening_process_handler(
+    State(_state): State<AppState>,
+    Path(pid): Path<u32>,
+    Json(req): Json<crate::tools::StopProcessRequest>,
+) -> Result<Json<crate::tools::StopProcessResult>, ApiError> {
+    match crate::tools::stop_process(pid, req).await {
+        Ok(result) => Ok(Json(result)),
+        Err(err) => {
+            tracing::warn!(pid, error = %err, "failed to stop process");
+            Err(err.into())
+        }
+    }
 }

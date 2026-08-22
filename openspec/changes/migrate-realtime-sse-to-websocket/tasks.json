@@ -1,0 +1,54 @@
+{
+  "tasks": [
+    {
+      "id": "1",
+      "status": "done",
+      "title": "Cargo.toml 启用 axum ws 特性"
+    },
+    {
+      "id": "2",
+      "status": "done",
+      "title": "新增 src/realtime.rs：单 WS 端点 + 5 topic fan-out"
+    },
+    {
+      "id": "3",
+      "status": "done",
+      "title": "在 src/api.rs 注册 /api/realtime 路由"
+    },
+    {
+      "id": "4",
+      "status": "done",
+      "title": "删除旧 SSE handler、路由、ProbeEventsStreamQuery 等 dead code"
+    },
+    {
+      "id": "5",
+      "status": "done",
+      "title": "新增 web/src/lib/useRealtime.ts：单例 + 订阅注册表 + useRealtimeTopic hook"
+    },
+    {
+      "id": "6",
+      "status": "done",
+      "title": "改造 App.tsx：5 处订阅切换至 useRealtimeTopic；合并 connectionState"
+    },
+    {
+      "id": "7",
+      "status": "done",
+      "title": "删除 useTypedEventSource.ts，更新 SseStatusIndicator.tsx 类型引用"
+    },
+    {
+      "id": "8",
+      "status": "done",
+      "title": "cargo build + vite build 验证全栈编译"
+    },
+    {
+      "id": "9",
+      "status": "done",
+      "title": "写入 openspec spec-delta"
+    },
+    {
+      "id": "10",
+      "status": "done",
+      "title": "修复 snapshot_with_cursor 的 before_lines 偏移：before_lines=0 时 saturating_sub 返回 total，导致 list / detail / WS snapshot 的 logs 全部被截断为空。改为 before_lines.min(total)。"
+    }
+  ]
+}

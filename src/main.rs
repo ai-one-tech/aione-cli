@@ -1,5 +1,6 @@
 mod action;
 mod api;
+mod realtime;
 mod command;
 mod config;
 mod credentials;
@@ -19,6 +20,7 @@ mod skills;
 mod switch_user;
 mod templates;
 mod term_grid;
+mod tools;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

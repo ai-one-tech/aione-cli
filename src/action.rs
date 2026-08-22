@@ -195,9 +195,10 @@ pub struct ActionRunSnapshot {
     pub logs: Option<Vec<ActionRunEvent>>,
 }
 
-/// 轻量级 heartbeat 帧：仅携带运行中 run 的元数据，**不**携带 logs。服务端在
-/// SSE 流中周期性地 yield 此帧，让前端"已运行 X"标签的秒级显示不需要依赖本地
-/// setInterval。
+/// 轻量级 heartbeat 帧：仅携带运行中 run 的元数据，**不**携带 logs。WS
+/// delta 流可周期性 yield 此帧，让前端"已运行 X"标签的秒级显示不需要依赖
+/// 本地 setInterval。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize)]
 pub struct ActionRunHeartbeat {
     pub run_id: String,
@@ -242,7 +243,13 @@ impl Default for ActionRunRequest {
 impl ActionRunManager {
     /// Construct with explicit `LogRetention` knobs. Tests use this directly.
     pub fn new(db: Database, retention: LogRetention) -> Self {
-        let (all_sender, _) = broadcast::channel(1024);
+        // Global bus shared by every run (see `push_event`). Sized larger
+        // than the per-run channel because it fans in log lines from every
+        // concurrently running action at once — a burst from one noisy
+        // action must not evict a quieter action's events before the single
+        // realtime WS consumer can drain them (see `src/realtime.rs`'s
+        // `RecvError::Lagged` resync for the correctness backstop).
+        let (all_sender, _) = broadcast::channel(4096);
         Self {
             runs: Arc::new(RwLock::new(HashMap::new())),
             active_by_action: Arc::new(RwLock::new(HashMap::new())),
@@ -589,7 +596,8 @@ impl ActionRunManager {
             for run in runs.values() {
                 let meta = run.meta.read().await;
                 live_ids.insert(meta.id.clone());
-                snapshots.push(snapshot(run, inclusion).await);
+                let snap = snapshot(run, inclusion).await;
+                snapshots.push(snap);
             }
         }
 
@@ -618,11 +626,12 @@ impl ActionRunManager {
     }
 
     /// Collect a lightweight heartbeat frame for every currently running run.
-    /// Used by `/api/action-runs/stream` to push a `running_tick` delta event
-    /// on a fixed cadence, so the frontend's "已运行 X" label can refresh
-    /// without spinning a client-side interval. `None` returned when there
-    /// are no running runs so callers can skip serializing/paying for an
-    /// empty payload.
+    /// Used by `/api/realtime` to optionally push a `running_tick` delta
+    /// event on a fixed cadence, so the frontend's "已运行 X" label can
+    /// refresh without spinning a client-side interval. `None` returned
+    /// when there are no running runs so callers can skip
+    /// serializing/paying for an empty payload.
+    #[allow(dead_code)]
     pub async fn running_heartbeat(&self) -> Vec<ActionRunHeartbeat> {
         let now = Utc::now();
         let runs = self.runs.read().await;
@@ -1375,7 +1384,14 @@ async fn snapshot_with_cursor(
                     .collect(),
                 None => {
                     let total = guard.len();
-                    let after_cursor = total.saturating_sub(before_lines);
+                    // `before_lines` is a pagination cursor that means
+                    // "skip this many trailing lines". The default value
+                    // (`before_lines == 0`) therefore means "skip nothing"
+                    // and return the full buffer — `total.saturating_sub(0)`
+                    // accidentally returned `total` and produced an empty
+                    // snapshot, dropping every historical log from
+                    // `/api/action-runs` and its realtime WS snapshot.
+                    let after_cursor = before_lines.min(total);
                     guard.iter().skip(after_cursor).cloned().collect()
                 }
             };

@@ -60,7 +60,7 @@ export function ActionCard({
   onExpandLogs: (runId: string) => void
   onOpenHistory: (action: ActionDefinition) => void
   readOnly?: boolean
-  /** 是否已开启自启动。开启时在卡片左上角显示「自启动」徽章。 */
+  /** 是否已开启自启动。开启时在卡片标题左侧显示「自动启动」徽章。 */
   autoStart?: boolean
 }) {
   const { language, t } = useI18n()
@@ -101,18 +101,21 @@ export function ActionCard({
 
   return (
     <Card className="relative flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>
-      {autoStart && (
-        <span
-          className="absolute -left-1 -top-1 inline-flex h-5 items-center gap-1 rounded-full border border-background bg-amber-500 px-1.5 text-[10px] font-semibold leading-none text-white shadow-sm"
-          title={t('autoStart.badgeTooltip')}
-          aria-label={t('autoStart.badgeTooltip')}
-        >
-          {t('autoStart.badge')}
-        </span>
-      )}
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="truncate text-base font-semibold">{action.name}</h2>
+          <div className="flex items-center gap-2">
+            {autoStart && (
+              <Badge
+                className="shrink-0"
+                tone="warning"
+                title={t('autoStart.badgeTooltip')}
+                aria-label={t('autoStart.badgeTooltip')}
+              >
+                {t('autoStart.badge')}
+              </Badge>
+            )}
+            <h2 className="truncate text-base font-semibold">{action.name}</h2>
+          </div>
           <p className="mt-1 truncate text-xs text-muted-foreground">{action.id}</p>
         </div>
         <div className="flex shrink-0 items-center gap-1">

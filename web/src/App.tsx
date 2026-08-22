@@ -38,7 +38,7 @@ import { scrollElementToBottom } from './lib/logs'
 import { moduleForActivePanel, resolveTermGridPanel, termGridLinkId } from './lib/navigation'
 import { pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
 import { probeEventMatchesSearch } from './lib/probe'
-import { useTypedEventSource, type SseConnectionState } from './lib/useTypedEventSource'
+import { useRealtimeTopic } from './lib/useRealtime'
 import { appendCreatedRunToCache, insertOptimisticRunningRun } from './lib/actionRunsCache'
 import type {
   ActionDefinition,
@@ -164,8 +164,8 @@ export function App() {
   // the server-side `push_event` ring buffer (`terminal_log_lines`) so the
   // UI never grows unbounded between snapshot refreshes. See
   // openspec/specs/realtime-push/spec.md.
-  const actionRunsSse = useTypedEventSource<ActionRun[]>(
-    isAuthenticated ? apiUrl('/api/action-runs/stream') : null,
+  useRealtimeTopic<ActionRun[]>(
+    'action_runs',
     {
       snapshot: (data) => {
         queryClient.setQueryData<ActionRun[]>(['action-runs'], data)
@@ -253,7 +253,6 @@ export function App() {
     },
   )
   // Exposed for Phase 5's global SSE connection indicator.
-  const actionRunsConnectionState = actionRunsSse.connectionState
   const pm2Query = useQuery({
     queryKey: ['pm2-processes'],
     queryFn: ({ signal }) => api<Pm2Process[]>('/api/pm2/processes', { signal }),
@@ -261,8 +260,8 @@ export function App() {
   })
   // Replace prior 3s polling with Pm2 SSE. Snapshot covers the cache (also
   // handles fresh logins / reconnects), delta merges per the kind discriminator.
-  const pm2Sse = useTypedEventSource<Pm2Process[]>(
-    isAuthenticated ? apiUrl('/api/pm2/processes/stream') : null,
+  useRealtimeTopic<Pm2Process[]>(
+    'pm2_processes',
     {
       snapshot: (data) => {
         queryClient.setQueryData<Pm2Process[]>(['pm2-processes'], data)
@@ -288,7 +287,6 @@ export function App() {
       },
     },
   )
-  const pm2ConnectionState = pm2Sse.connectionState
   const settingsQuery = useQuery({
     queryKey: ['settings'],
     queryFn: ({ signal }) => api<AppSettings>('/api/settings', { signal }),
@@ -326,8 +324,8 @@ export function App() {
     }
     return s
   }, [autoStartEntries])
-  const termGridActionsSse = useTypedEventSource<ActionDefinition[]>(
-    isAuthenticated ? apiUrl('/api/term-grid/actions/stream') : null,
+  useRealtimeTopic<ActionDefinition[]>(
+    'term_grid_actions',
     {
       snapshot: (data) => {
         queryClient.setQueryData<ActionDefinition[]>(['term-grid-actions'], data)
@@ -352,7 +350,6 @@ export function App() {
       },
     },
   )
-  const termGridConnectionState = termGridActionsSse.connectionState
   const probeEventsQuery = useQuery({
     queryKey: ['probe-events'],
     // First page uses the backend default page size so the initial render shows
@@ -369,7 +366,6 @@ export function App() {
   const [probeLoadingMore, setProbeLoadingMore] = useState(false)
   const [probeLoadMoreError, setProbeLoadMoreError] = useState(false)
   const probeLoadingMoreRef = useRef(false)
-  const [probeConnectionState, setProbeConnectionState] = useState<SseConnectionState>('closed')
   const actionHistoryQuery = useQuery({
     queryKey: ['runs', historyAction?.id],
     queryFn: ({ signal }) =>
@@ -380,13 +376,8 @@ export function App() {
   // scoped to the selected action, so the client does not need to filter all
   // historical runs on every reconnect. Delta is an Added record; we keep
   // matching the selected action in the cache.
-  const runsStreamUrl = isAuthenticated
-    ? apiUrl(historyAction
-        ? `/api/runs/stream?command_id=${encodeURIComponent(historyAction.id)}&log_lines=${terminalLogLines}`
-        : `/api/runs/stream?log_lines=${terminalLogLines}`)
-    : null
-  const runsStreamSse = useTypedEventSource<ActionHistoryRecord[]>(
-    runsStreamUrl,
+  useRealtimeTopic<ActionHistoryRecord[]>(
+    'runs',
     {
       snapshot: (data) => {
         if (historyAction) {
@@ -413,8 +404,8 @@ export function App() {
         )
       },
     },
+    isAuthenticated && historyAction !== null,
   )
-  const runsConnectionState = runsStreamSse.connectionState
   const actions = actionsQuery.data ?? emptyActions
   const runs = runsQuery.data ?? emptyRuns
   const pm2Processes = pm2Query.data ?? emptyPm2Processes
@@ -1054,18 +1045,15 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePanel, isAuthenticated, terminalLogLines, visiblePm2ProcessIds])
 
-  useEffect(() => {
-    if (!isAuthenticated) {
-      setProbeConnectionState('closed')
-      return undefined
-    }
-
-    setProbeConnectionState('connecting')
-    const source = new EventSource(apiUrl('/api/probe/events/stream'), { withCredentials: true })
-    source.addEventListener('open', () => setProbeConnectionState('open'))
-    source.onmessage = (event) => {
-      try {
-        const item = JSON.parse(event.data) as ProbeEvent
+  useRealtimeTopic<ProbeEvent>(
+    'probe_events',
+    {
+      snapshot: (data) => {
+        queryClient.setQueryData<ProbeEvent[]>(['probe-events'], Array.isArray(data) ? data : [])
+      },
+      delta: (raw) => {
+        if (typeof raw !== 'object' || raw === null) return
+        const item = raw as ProbeEvent
         // Prepend the new event to the cached first page. The infinite-scroll
         // state (probeExtraPages) holds older history and is untouched here so
         // the user keeps the pages they already loaded. Dedup by id so retries
@@ -1075,17 +1063,10 @@ export function App() {
           if (list.some((existing) => existing.id === item.id)) return list
           return [item, ...list]
         })
-      } catch {
-        // Ignore malformed SSE payloads.
-      }
-    }
-    source.addEventListener('error', () => setProbeConnectionState('closed'))
-
-    return () => {
-      source.close()
-      setProbeConnectionState('closed')
-    }
-  }, [isAuthenticated, queryClient])
+      },
+    },
+    isAuthenticated,
+  )
 
   useLayoutEffect(() => {
     visibleActions.forEach((action) => {
@@ -1391,13 +1372,6 @@ export function App() {
           </TabsList>
           <div className="flex items-center gap-2">
             <SseStatusIndicator
-              states={[
-                { label: t('realtime.actionRuns'), url: apiUrl('/api/action-runs/stream'), state: actionRunsConnectionState },
-                { label: t('realtime.pm2Processes'), url: apiUrl('/api/pm2/processes/stream'), state: pm2ConnectionState },
-                { label: t('realtime.termGridActions'), url: apiUrl('/api/term-grid/actions/stream'), state: termGridConnectionState },
-                { label: t('realtime.runsHistory'), url: runsStreamUrl ?? apiUrl('/api/runs/stream'), state: runsConnectionState },
-                { label: t('realtime.probeEvents'), url: apiUrl('/api/probe/events/stream'), state: probeConnectionState },
-              ]}
               okLabel={t('realtime.connectionOk')}
               degradedLabel={t('realtime.connectionDegraded')}
             />

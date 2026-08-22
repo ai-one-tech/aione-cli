@@ -1,13 +1,30 @@
-import { useState, type ComponentProps } from 'react'
+import { useEffect, useState, type ComponentProps } from 'react'
 import PlugZap from 'lucide-react/dist/esm/icons/plug-zap'
 import { Button } from '../../components/ui/button'
 import { ModuleSearchInput } from '../../components/ModuleSearchInput'
 import { useI18n } from '../../i18n'
 import { cn } from '../../lib/utils'
 import type { ProbeSubPage } from '../../lib/navigation'
+import { LocalToolsPanel } from '../local-tools/LocalToolsPanel'
 import { ProbePanel, type ProbeSortOrder } from './ProbePanel'
 
-type ToolSubPage = ProbeSubPage | 'network' | 'storage' | 'system'
+type ToolSubPage = ProbeSubPage | 'network' | 'storage' | 'system' | 'local-tools'
+
+const probeActiveSubPageStorageKey = 'aione-cli-probe-active-sub-page'
+// Only sub-pages that are actually selectable today are persisted, so that
+// a stale value pointing at a disabled placeholder ('network' / 'storage' /
+// 'system') doesn't lock the user out of the page after a future enable/disable
+// change.
+const enabledProbeSubPages: ReadonlySet<ToolSubPage> = new Set(['console-logs', 'local-tools'])
+
+function savedProbeActiveSubPage(): ToolSubPage {
+  if (typeof window === 'undefined') return 'console-logs'
+  const saved = window.localStorage.getItem(probeActiveSubPageStorageKey)
+  if (saved && enabledProbeSubPages.has(saved as ToolSubPage)) {
+    return saved as ToolSubPage
+  }
+  return 'console-logs'
+}
 
 export function ProbeModulePage({
   searchQuery,
@@ -20,8 +37,13 @@ export function ProbeModulePage({
   onOpenIntegrate: () => void
 } & Omit<ComponentProps<typeof ProbePanel>, 'sortOrder' | 'onToggleSortOrder'>) {
   const { t } = useI18n()
-  const [activeSubPage, setActiveSubPage] = useState<ToolSubPage>('console-logs')
+  const [activeSubPage, setActiveSubPage] = useState<ToolSubPage>(savedProbeActiveSubPage)
   const [sortOrder, setSortOrder] = useState<ProbeSortOrder>('newest')
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    window.localStorage.setItem(probeActiveSubPageStorageKey, activeSubPage)
+  }, [activeSubPage])
 
   const searchInput = (
     <ModuleSearchInput
@@ -35,6 +57,7 @@ export function ProbeModulePage({
 
   const subPages: { id: ToolSubPage; label: string; disabled: boolean }[] = [
     { id: 'console-logs', label: t('probe.subMenu.debugLogs'), disabled: false },
+    { id: 'local-tools', label: t('probe.subMenu.localTools'), disabled: false },
     { id: 'network', label: t('probe.subMenu.network'), disabled: true },
     { id: 'storage', label: t('probe.subMenu.storage'), disabled: true },
     { id: 'system', label: t('probe.subMenu.systemInfo'), disabled: true },
@@ -88,15 +111,15 @@ export function ProbeModulePage({
 
       {/* 子页面内容 */}
       {activeSubPage === 'console-logs' && (
-        <>
-          <ProbePanel
-            {...probePanelProps}
-            searchInput={searchInput}
-            sortOrder={sortOrder}
-            onToggleSortOrder={toggleSortOrder}
-          />
-        </>
+        <ProbePanel
+          {...probePanelProps}
+          searchInput={searchInput}
+          sortOrder={sortOrder}
+          onToggleSortOrder={toggleSortOrder}
+        />
       )}
+
+      {activeSubPage === 'local-tools' && <LocalToolsPanel />}
 
       {activeSubPage === 'network' && (
         <div className="flex items-center justify-center py-12">

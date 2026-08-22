@@ -1,0 +1,410 @@
+import { useCallback, useEffect, useMemo, useState } from "react"
+import Loader2 from 'lucide-react/dist/esm/icons/loader-2'
+import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
+import Search from 'lucide-react/dist/esm/icons/search'
+import Square from 'lucide-react/dist/esm/icons/square'
+import X from 'lucide-react/dist/esm/icons/x'
+import { Button } from '../../components/ui/button'
+import { Checkbox } from '../../components/ui/checkbox'
+import { Dialog } from '../../components/ui/dialog'
+import { Input } from '../../components/ui/input'
+import { useI18n } from '../../i18n'
+import {
+  type ListeningPort,
+  type LocalToolDescriptor,
+  type StopProcessResult,
+  listListeningPorts,
+  listLocalTools,
+  stopListeningProcess,
+} from '../../lib/api'
+
+/**
+ * "Coding Tools → 本地工具" 面板。
+ *
+ * 左侧列出当前内置的本地工具；右侧展示选中工具的详情。
+ * 目前内置的第一个工具是「本地端口」，可列出本机监听的端口并一键
+ * 结束占用进程。后续新增工具时往 `localTools` 中追加即可。
+ */
+export function LocalToolsPanel() {
+  const { t } = useI18n()
+  const [tools, setTools] = useState<LocalToolDescriptor[]>([])
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [activeId, setActiveId] = useState<string | null>(null)
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    listLocalTools(ctrl.signal)
+      .then((items) => {
+        setTools(items)
+        setLoadFailed(false)
+        if (items.length > 0 && activeId === null) {
+          setActiveId(items[0].id)
+        }
+      })
+      .catch(() => setLoadFailed(true))
+    return () => ctrl.abort()
+  }, [activeId])
+
+  const active = useMemo(
+    () => tools.find((tool) => tool.id === activeId) ?? null,
+    [tools, activeId],
+  )
+
+  return (
+    <div className="grid gap-4 lg:grid-cols-[14rem_1fr]">
+      <aside className="space-y-1 rounded-md border bg-card p-2">
+        <h3 className="px-2 pb-2 pt-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+          {t('localTools.sidebarTitle')}
+        </h3>
+        {loadFailed && (
+          <p className="px-2 py-3 text-xs text-destructive">
+            {t('localTools.loadFailed')}
+          </p>
+        )}
+        {!loadFailed && tools.length === 0 && (
+          <p className="px-2 py-3 text-xs text-muted-foreground">
+            {t('localTools.empty')}
+          </p>
+        )}
+        <ul className="space-y-1">
+          {tools.map((tool) => {
+            const selected = tool.id === activeId
+            return (
+              <li key={tool.id}>
+                <button
+                  type="button"
+                  className={
+                    'flex w-full flex-col items-start gap-0.5 rounded-md border px-3 py-2 text-left text-sm transition-colors ' +
+                    (selected
+                      ? 'border-primary bg-primary/10 text-foreground'
+                      : 'border-transparent text-muted-foreground hover:bg-accent hover:text-accent-foreground')
+                  }
+                  onClick={() => setActiveId(tool.id)}
+                >
+                  <span className="font-medium">{tool.name}</span>
+                  <span className="line-clamp-2 text-xs text-muted-foreground">
+                    {tool.description}
+                  </span>
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      </aside>
+
+      <section className="min-w-0 space-y-3">
+        {active === null ? (
+          <div className="flex items-center justify-center rounded-md border bg-card py-12">
+            <p className="text-sm text-muted-foreground">
+              {t('localTools.selectPrompt')}
+            </p>
+          </div>
+        ) : active.id === 'local-ports' ? (
+          <LocalPortsTool />
+        ) : (
+          <div className="flex items-center justify-center rounded-md border bg-card py-12">
+            <p className="text-sm text-muted-foreground">
+              {t('probe.subMenu.comingSoon')}
+            </p>
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}
+
+/** 本地端口工具：列出监听端口 + 过滤 + 杀进程。 */
+function LocalPortsTool() {
+  const { t } = useI18n()
+  const [ports, setPorts] = useState<ListeningPort[]>([])
+  const [loading, setLoading] = useState(false)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [filter, setFilter] = useState('')
+  const [pendingStop, setPendingStop] = useState<ListeningPort | null>(null)
+  const [forceKill, setForceKill] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const [stopMessage, setStopMessage] = useState<{
+    kind: 'success' | 'error'
+    text: string
+  } | null>(null)
+
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    setLoadFailed(false)
+    try {
+      const items = await listListeningPorts()
+      setPorts(items)
+    } catch (err) {
+      setLoadFailed(true)
+      setStopMessage({
+        kind: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : t('localPorts.loadFailed'),
+      })
+    } finally {
+      setLoading(false)
+    }
+  }, [t])
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+
+  const filtered = useMemo(() => {
+    const q = filter.trim().toLowerCase()
+    if (!q) return ports
+    return ports.filter((port) => {
+      if (port.port.toLowerCase().includes(q)) return true
+      if (port.address.toLowerCase().includes(q)) return true
+      if (port.pid.toString().includes(q)) return true
+      if (port.process_name && port.process_name.toLowerCase().includes(q)) {
+        return true
+      }
+      if (port.exe_path && port.exe_path.toLowerCase().includes(q)) {
+        return true
+      }
+      return false
+    })
+  }, [ports, filter])
+
+  async function handleConfirmStop() {
+    if (!pendingStop) return
+    setStopping(true)
+    try {
+      const result: StopProcessResult = await stopListeningProcess(
+        pendingStop.pid,
+        forceKill,
+      )
+      setPendingStop(null)
+      setForceKill(false)
+      if (result.stopped) {
+        setStopMessage({
+          kind: 'success',
+          text: t('localPorts.stopSuccess', {
+            pid: pendingStop.pid,
+            note: result.note,
+          }),
+        })
+      } else {
+        setStopMessage({
+          kind: 'error',
+          text: t('localPorts.stopResultNotStopped', {
+            pid: pendingStop.pid,
+            note: result.note,
+          }),
+        })
+      }
+      await refresh()
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : t('localPorts.stopUnknownError')
+      setStopMessage({ kind: 'error', text: message })
+    } finally {
+      setStopping(false)
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <div className="space-y-1">
+          <h3 className="text-base font-semibold">{t('localPorts.title')}</h3>
+          <p className="text-xs text-muted-foreground">{t('localPorts.description')}</p>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          className="h-9 gap-1.5 px-3 text-sm"
+          onClick={() => void refresh()}
+          disabled={loading}
+          aria-label={t('localPorts.refresh')}
+          title={t('localPorts.refresh')}
+        >
+          {loading ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : (
+            <RefreshCw className="h-4 w-4" />
+          )}
+          {t('localPorts.refresh')}
+        </Button>
+      </header>
+
+      <div className="relative">
+        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+          placeholder={t('localPorts.searchPlaceholder')}
+          className="h-10 pl-9 pr-3"
+        />
+      </div>
+
+      {stopMessage && (
+        <div
+          role="status"
+          className={
+            'flex items-start justify-between gap-2 rounded-md border p-3 text-sm ' +
+            (stopMessage.kind === 'success'
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-destructive/40 bg-destructive/10 text-destructive')
+          }
+        >
+          <span className="flex-1 break-words">{stopMessage.text}</span>
+          <button
+            type="button"
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-current opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => setStopMessage(null)}
+            aria-label={t('common.close')}
+            title={t('common.close')}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      <div className="overflow-hidden rounded-md border">
+        <table className="w-full text-sm">
+          <thead className="bg-muted/50 text-xs uppercase tracking-wide text-muted-foreground">
+            <tr>
+              <th className="px-3 py-2 text-left font-medium">{t('localPorts.col.protocol')}</th>
+              <th className="px-3 py-2 text-left font-medium">{t('localPorts.col.address')}</th>
+              <th className="px-3 py-2 text-left font-medium">{t('localPorts.col.port')}</th>
+              <th className="px-3 py-2 text-left font-medium">{t('localPorts.col.pid')}</th>
+              <th className="px-3 py-2 text-left font-medium">{t('localPorts.col.process')}</th>
+              <th className="px-3 py-2 text-right font-medium">{t('localPorts.col.actions')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.length === 0 && (
+              <tr>
+                <td colSpan={6} className="px-3 py-6 text-center text-sm text-muted-foreground">
+                  {loadFailed
+                    ? t('localPorts.loadFailed')
+                    : loading
+                      ? t('localPorts.loading')
+                      : t('localPorts.empty')}
+                </td>
+              </tr>
+            )}
+            {filtered.map((port) => {
+              const key = `${port.protocol}-${port.address}-${port.port}-${port.pid}`
+              const appLabel =
+                port.process_name ?? t('localPorts.unknownProcess')
+              return (
+                <tr key={key} className="border-t">
+                  <td className="px-3 py-2 font-mono text-xs uppercase">
+                    {port.protocol}
+                  </td>
+                  <td className="px-3 py-2 font-mono text-xs">{port.address}</td>
+                  <td className="px-3 py-2 font-mono text-xs">{port.port}</td>
+                  <td className="px-3 py-2 font-mono text-xs">{port.pid}</td>
+                  <td className="px-3 py-2">
+                    <div className="flex flex-col">
+                      <span className="font-medium">{appLabel}</span>
+                      {port.exe_path && (
+                        <span
+                          className="max-w-[24rem] truncate text-xs text-muted-foreground"
+                          title={port.exe_path}
+                        >
+                          {port.exe_path}
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="px-3 py-2 text-right">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-8 gap-1 px-2.5 text-xs"
+                      onClick={() => {
+                        setForceKill(false)
+                        setPendingStop(port)
+                      }}
+                      aria-label={t('localPorts.stopAction', { pid: port.pid })}
+                      title={t('localPorts.stopAction', { pid: port.pid })}
+                    >
+                      <Square className="h-3.5 w-3.5" />
+                      {t('localPorts.stop')}
+                    </Button>
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      <p className="text-xs text-muted-foreground">
+        {t('localPorts.footerHint')}
+      </p>
+
+      <Dialog
+        open={pendingStop !== null}
+        onClose={() => {
+          if (stopping) return
+          setPendingStop(null)
+          setForceKill(false)
+        }}
+        title={t('localPorts.confirmTitle')}
+        footer={
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              className="h-9 px-3 text-sm"
+              onClick={() => {
+                setPendingStop(null)
+                setForceKill(false)
+              }}
+              disabled={stopping}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              className="h-9 px-3 text-sm"
+              onClick={() => void handleConfirmStop()}
+              disabled={stopping}
+            >
+              {stopping ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : null}
+              {t('localPorts.confirmStop')}
+            </Button>
+          </>
+        }
+      >
+        {pendingStop && (
+          <div className="space-y-3 text-sm">
+            <p>
+              {t('localPorts.confirmBody', {
+                pid: pendingStop.pid,
+                name: pendingStop.process_name ?? t('localPorts.unknownProcess'),
+                port: `${pendingStop.address}:${pendingStop.port}`,
+              })}
+            </p>
+            <label className="flex cursor-pointer items-center gap-2 rounded-md border bg-card px-3 py-2">
+              <Checkbox
+                checked={forceKill}
+                onChange={(event) => setForceKill(event.target.checked)}
+              />
+              <div className="space-y-0.5">
+                <span className="text-sm font-medium">
+                  {t('localPorts.forceLabel')}
+                </span>
+                <p className="text-xs text-muted-foreground">
+                  {t('localPorts.forceHint')}
+                </p>
+              </div>
+            </label>
+          </div>
+        )}
+      </Dialog>
+    </div>
+  )
+}

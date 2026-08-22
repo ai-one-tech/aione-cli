@@ -98,3 +98,45 @@ export function verifyCredential(body: { id?: string; username?: string; passwor
 export function getPlatformInfo(signal?: AbortSignal) {
   return api<PlatformInfo>('/api/settings/platform', { signal })
 }
+
+// --- Coding Tools: 本地工具 ---
+
+export type LocalToolDescriptor = {
+  id: string
+  name: string
+  description: string
+}
+
+export type ListeningPort = {
+  protocol: 'tcp' | 'udp' | string
+  address: string
+  port: string
+  pid: number
+  process_name: string | null
+  exe_path: string | null
+}
+
+export type StopProcessResult = {
+  pid: number
+  force: boolean
+  stopped: boolean
+  note: string
+}
+
+export function listLocalTools(signal?: AbortSignal) {
+  return api<LocalToolDescriptor[]>('/api/tools', { signal })
+}
+
+export function listListeningPorts(signal?: AbortSignal) {
+  return api<ListeningPort[]>('/api/tools/local-ports/listening', { signal })
+}
+
+export function stopListeningProcess(pid: number, force: boolean) {
+  return api<StopProcessResult>(
+    `/api/tools/local-ports/processes/${encodeURIComponent(String(pid))}/stop`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    },
+  )
+}
