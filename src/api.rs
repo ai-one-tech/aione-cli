@@ -102,7 +102,20 @@ pub struct IndexQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct ListCommandsQuery {
-    group: Option<String>,
+    /// Repeatable `?group=a&group=b`. When empty / missing, every command
+    /// is returned. Used by the frontend when a subset of groups is
+    /// currently selected, so we don't have to ship every action when
+    /// only a handful of groups are visible.
+    #[serde(default)]
+    group: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ListTermGridActionsQuery {
+    /// When supplied, only return actions for the term-grid link with this
+    /// id. Used by the frontend when a single `.tg` is active so we don't
+    /// have to parse every linked project on each panel switch.
+    link_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -780,14 +793,17 @@ async fn list_commands(
     Query(query): Query<ListCommandsQuery>,
 ) -> Json<Vec<CommandDefinition>> {
     let config = state.inner.config.read().await;
+    let group_filter: Option<std::collections::HashSet<String>> = query
+        .group
+        .as_ref()
+        .map(|groups| groups.iter().filter(|g| !g.is_empty()).cloned().collect())
+        .filter(|set: &std::collections::HashSet<String>| !set.is_empty());
     let commands = config
         .commands
         .iter()
-        .filter(|cmd| {
-            query
-                .group
-                .as_ref()
-                .map_or(true, |group| &cmd.group == group)
+        .filter(|cmd| match &group_filter {
+            Some(allowed) => allowed.contains(&cmd.group),
+            None => true,
         })
         .cloned()
         .collect();
@@ -1006,9 +1022,20 @@ async fn delete_term_grid_link(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn list_term_grid_actions(State(state): State<AppState>) -> Json<Vec<CommandDefinition>> {
+async fn list_term_grid_actions(
+    State(state): State<AppState>,
+    Query(query): Query<ListTermGridActionsQuery>,
+) -> Json<Vec<CommandDefinition>> {
     let config = state.inner.config.read().await;
-    Json(state.inner.term_grid.actions_for_links(&config.term_grid_links))
+    if let Some(link_id) = query.link_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(link) = config.term_grid_links.iter().find(|l| l.id == link_id) {
+            Json(state.inner.term_grid.actions_for_link(link).unwrap_or_default())
+        } else {
+            Json(Vec::new())
+        }
+    } else {
+        Json(state.inner.term_grid.actions_for_links(&config.term_grid_links))
+    }
 }
 
 
@@ -1089,6 +1116,14 @@ struct ListActionRunsQuery {
     /// Used by the frontend to load progressively older history in chunks.
     #[serde(default)]
     before_lines: Option<usize>,
+    /// Optional list of `command_id`s to scope the response to (repeatable
+    /// `?command_id=a&command_id=b`). When supplied (non-empty), the
+    /// underlying SQL `WHERE command_id IN (...)` filter keeps the response
+    /// bounded to the actions the caller currently cares about — used by
+    /// the frontend when only a subset of groups / a single term-grid link
+    /// is active.
+    #[serde(default)]
+    command_ids: Option<Vec<String>>,
 }
 
 /// Parse an RFC3339 `before_created_at` cursor into a `DateTime<Utc>`.
@@ -1135,7 +1170,12 @@ async fn list_action_runs(
             }
         }
     };
-    Json(state.inner.action_runs.list(inclusion).await)
+    let command_ids = query
+        .command_ids
+        .as_ref()
+        .map(|ids| ids.iter().filter(|id| !id.is_empty()).cloned().collect::<Vec<_>>())
+        .filter(|ids| !ids.is_empty());
+    Json(state.inner.action_runs.list(inclusion, command_ids.as_deref()).await)
 }
 
 async fn get_action_run(

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import Sun from 'lucide-react/dist/esm/icons/sun'
 import Moon from 'lucide-react/dist/esm/icons/moon'
 import LockKeyhole from 'lucide-react/dist/esm/icons/lock-keyhole'
@@ -39,7 +39,20 @@ import { moduleForActivePanel, resolveTermGridPanel, termGridLinkId } from './li
 import { pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
 import { probeEventMatchesSearch } from './lib/probe'
 import { useRealtimeTopic } from './lib/useRealtime'
-import { appendCreatedRunToCache, insertOptimisticRunningRun } from './lib/actionRunsCache'
+import {
+  ACTION_RUNS_QUERY_KEY,
+  appendCreatedRunToCache,
+  insertOptimisticRunningRun,
+} from './lib/actionRunsCache'
+import {
+  allRunsQueryKey,
+  runsQueryKey,
+  scopeForActionId,
+  actionsQueryKey,
+  runsScopeForPanel,
+  termGridActionsQueryKey,
+  type RunsScope,
+} from './lib/queryScopes' 
 import type {
   ActionDefinition,
   ActionFormState,
@@ -145,17 +158,19 @@ export function App() {
     queryFn: ({ signal }) => authStatus(signal),
   })
   const isAuthenticated = authQuery.data?.authenticated ?? false
+  const activeTermGridLinkId = termGridLinkId(activePanel)
+  // Actions 始终全量拉一次（用于渲染分组列表），仅在 actions tab 激活
+  // 时启用。切到其它面板时不会再触发 /api/actions 请求。
   const actionsQuery = useQuery({
-    queryKey: ['actions'],
+    queryKey: actionsQueryKey(),
     queryFn: ({ signal }) => api<ActionDefinition[]>('/api/actions', { signal }),
-    enabled: isAuthenticated,
+    enabled: isAuthenticated && activePanel === 'actions',
   })
-  const runsQuery = useQuery({
-    queryKey: ['action-runs'],
-    queryFn: ({ signal }) =>
-      api<ActionRun[]>('/api/action-runs?include_logs=summary', { signal }),
-    enabled: isAuthenticated,
-  })
+  // 仅当前面板所需的 runs：actions tab 时按当前选中分组过滤；term-grid
+  // tab 时按当前 link 过滤。WebSocket 仍持续推全量作为兜底。
+  // 真正的 runsQuery 在 termGridActionsQuery 之后声明，以便其 queryFn
+  // 能复用 termGridActionsQuery.data 与 selectedGroups。
+  const runsScope: RunsScope = runsScopeForPanel(activePanel, activeTermGridLinkId)
   // Replace the prior 2s polling with a global SSE stream. The snapshot frame
   // arrives on connect/reconnect and overwrites the cache. Status deltas
   // trigger a refetch (meta changes are infrequent). Log deltas are appended
@@ -168,16 +183,42 @@ export function App() {
     'action_runs',
     {
       snapshot: (data) => {
-        queryClient.setQueryData<ActionRun[]>(['action-runs'], data)
+        // 服务器推送的 snapshot 是全量；写入 all-scope 缓存作为权威源。
+        // 各面板 scope 的缓存（按 command_id 过滤后的子集）在面板激活
+        // 时通过 /api/action-runs?command_id= 单独拉取，本快照仅做全量
+        // 备份——面板切换时优先用对应 scope 的 cache，未命中再触发 fetch。
+        queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, data)
       },
       delta: (raw) => {
         if (typeof raw !== 'object' || raw === null) return
         const event = raw as ActionRunEvent
         const kind = (raw as { kind?: unknown }).kind
+        // 从 delta 帧里解析 action_id 以路由到正确的 scope。
+        const actionId =
+          typeof (raw as { action_id?: unknown }).action_id === 'string'
+            ? ((raw as { action_id?: string }).action_id as string)
+            : null
+        const runId =
+          typeof (raw as { run_id?: unknown }).run_id === 'string'
+            ? ((raw as { run_id?: string }).run_id as string)
+            : null
+        const scope: ReturnType<typeof scopeForActionId> = actionId
+          ? scopeForActionId(actionId)
+          : 'all'
+        const writeAll = (mutator: (prev: ActionRun[]) => ActionRun[]) => {
+          queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) =>
+            mutator(prev ?? []),
+          )
+          if (scope !== 'all') {
+            queryClient.setQueryData<ActionRun[]>(runsQueryKey(scope), (prev) =>
+              mutator(prev ?? []),
+            )
+          }
+        }
         switch (kind) {
           case 'status':
-            // Lifecycle changed — refresh the list to pull authoritative meta.
-            void queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+            // 生命周期变更 — 失效对应 scope，让 React Query 自动重拉。
+            void queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
             break
           case 'log': {
             // Append a single stdout/stderr line to the cached run. Immutably
@@ -185,9 +226,10 @@ export function App() {
             // ActionLogsDialog) re-render, and trim to the same cap the
             // server enforces in `push_event` so the UI stays bounded.
             const cap = terminalLogLines
-            queryClient.setQueryData<ActionRun[]>(['action-runs'], (prev) =>
-              (prev ?? []).map((run) => {
-                if (run.id !== event.run_id) return run
+            if (!runId) return
+            writeAll((list) =>
+              list.map((run) => {
+                if (run.id !== runId) return run
                 const next = (run.logs ?? []).concat(event)
                 return next.length > cap
                   ? { ...run, logs: next.slice(next.length - cap) }
@@ -210,12 +252,8 @@ export function App() {
             // cleanup). Drop it from the cache so the UI no longer treats
             // it as a live, in-progress run. The history dialog still has
             // the persisted SQLite record if the user wants to inspect it.
-            const removed = raw as { run_id?: unknown }
-            const runId = typeof removed.run_id === 'string' ? removed.run_id : null
             if (!runId) return
-            queryClient.setQueryData<ActionRun[]>(['action-runs'], (prev) =>
-              (prev ?? []).filter((run) => run.id !== runId),
-            )
+            writeAll((list) => list.filter((run) => run.id !== runId))
             break
           }
           case 'running_tick': {
@@ -229,12 +267,12 @@ export function App() {
               finished_at?: unknown
               uptime_secs?: unknown
             }
-            const runId = typeof tick.run_id === 'string' ? tick.run_id : null
+            const tickRunId = typeof tick.run_id === 'string' ? tick.run_id : null
             const uptime = typeof tick.uptime_secs === 'number' ? tick.uptime_secs : null
-            if (!runId || uptime === null) return
-            queryClient.setQueryData<ActionRun[]>(['action-runs'], (prev) =>
-              (prev ?? []).map((run) => {
-                if (run.id !== runId) return run
+            if (!tickRunId || uptime === null) return
+            writeAll((list) =>
+              list.map((run) => {
+                if (run.id !== tickRunId) return run
                 return {
                   ...run,
                   status: (tick.status as ActionRun['status']) ?? run.status,
@@ -256,7 +294,10 @@ export function App() {
   const pm2Query = useQuery({
     queryKey: ['pm2-processes'],
     queryFn: ({ signal }) => api<Pm2Process[]>('/api/pm2/processes', { signal }),
-    enabled: isAuthenticated,
+    // 按面板启用：只在 pm2 tab 激活时才拉，避免进入页面时所有面板的
+    // 列表接口被同时触发。WebSocket 始终连接，snapshot 仍会兜底写入
+    // cache，但首次打开非 pm2 tab 时不再产生这次请求。
+    enabled: isAuthenticated && activePanel === 'pm2',
   })
   // Replace prior 3s polling with Pm2 SSE. Snapshot covers the cache (also
   // handles fresh logins / reconnects), delta merges per the kind discriminator.
@@ -290,6 +331,8 @@ export function App() {
   const settingsQuery = useQuery({
     queryKey: ['settings'],
     queryFn: ({ signal }) => api<AppSettings>('/api/settings', { signal }),
+    // 始终启用：terminal_log_lines 等设置在 actions/pm2/term-grid 面板
+    // 都会用到，且此接口轻量；切到任意面板都需要它的最新值。
     enabled: isAuthenticated,
   })
   const terminalLogLines = Math.max(
@@ -299,22 +342,32 @@ export function App() {
   const termGridLinksQuery = useQuery({
     queryKey: ['term-grid-links'],
     queryFn: ({ signal }) => api<TermGridLink[]>('/api/term-grid/links', { signal }),
-    enabled: isAuthenticated,
+    // 按面板启用：只有进入 term-grid tab 才拉取链接列表。
+    enabled: isAuthenticated && activePanel.startsWith('term-grid:'),
   })
+  // term-grid tab 启用；只拉当前 link 的 actions（不再一次性拉所有
+  // 链接的 actions）。`all` scope 用于删除/取消链接后兜底重拉。
   const termGridActionsQuery = useQuery({
-    queryKey: ['term-grid-actions'],
-    queryFn: ({ signal }) => api<ActionDefinition[]>('/api/term-grid/actions', { signal }),
-    enabled: isAuthenticated,
+    queryKey: termGridActionsQueryKey(activeTermGridLinkId),
+    queryFn: ({ signal }) => {
+      const linkId = activeTermGridLinkId
+      const query = linkId ? `?link_id=${encodeURIComponent(linkId)}` : ''
+      return api<ActionDefinition[]>(`/api/term-grid/actions${query}`, { signal })
+    },
+    enabled: isAuthenticated && activePanel.startsWith('term-grid:') && activeTermGridLinkId !== null,
   })
   // Replace prior 3s polling with TermGrid SSE. Snapshot covers the cache on
   // connect/reconnect; delta events are filtered to ActionsSnapshot payloads
   // (which we currently treat as a full re-merge, since external `.tg` edits
   // can change ids / order).
+  // actions 或 term-grid 面板才需要 autoStart 设置；其它面板不拉。
   const autoStartQuery = useQuery({
     queryKey: ['auto-start'],
     queryFn: ({ signal }) =>
       api<AutoStartEntry[]>('/api/auto-start', { signal }),
-    enabled: isAuthenticated,
+    enabled:
+      isAuthenticated &&
+      (activePanel === 'actions' || activePanel.startsWith('term-grid:')),
   })
   const autoStartEntries = autoStartQuery.data ?? []
   const autoStartSet = useMemo(() => {
@@ -328,21 +381,35 @@ export function App() {
     'term_grid_actions',
     {
       snapshot: (data) => {
-        queryClient.setQueryData<ActionDefinition[]>(['term-grid-actions'], data)
+        // snapshot 是全量：写到 all-scope 备份（不再用单一的
+        // `term-grid-actions` cache）。每个 link 的 cache 在面板切换到该
+        // link 时由 /api/term-grid/actions?link_id= 单链接拉取填充。
+        queryClient.setQueryData<ActionDefinition[]>(
+          termGridActionsQueryKey(null),
+          data,
+        )
       },
       delta: (raw) => {
         if (typeof raw !== 'object' || raw === null) return
         const record = raw as { kind?: unknown; link_id?: unknown; actions?: unknown }
         if (record.kind === 'actions_snapshot' && Array.isArray(record.actions)) {
-          queryClient.setQueryData<ActionDefinition[]>(['term-grid-actions'], (prev) => {
-            const prevList = prev ?? []
-            const linkId = record.link_id as string
-            const next = (record.actions as ActionDefinition[]).filter(
-              (a) => a.id.startsWith(`term-grid:${linkId}:`),
-            )
-            const others = prevList.filter((a) => !a.id.startsWith(`term-grid:${linkId}:`))
-            return [...others, ...next]
-          })
+          const linkId = record.link_id as string
+          // 全量备份 + 单链接 cache 都更新，保持一致。
+          queryClient.setQueryData<ActionDefinition[]>(
+            termGridActionsQueryKey(null),
+            (prev) => {
+              const prevList = prev ?? []
+              const next = (record.actions as ActionDefinition[]).filter(
+                (a) => a.id.startsWith(`term-grid:${linkId}:`),
+              )
+              const others = prevList.filter((a) => !a.id.startsWith(`term-grid:${linkId}:`))
+              return [...others, ...next]
+            },
+          )
+          queryClient.setQueryData<ActionDefinition[]>(
+            termGridActionsQueryKey(linkId),
+            () => (record.actions as ActionDefinition[]).filter((a) => a.id.startsWith(`term-grid:${linkId}:`)),
+          )
         } else if (record.kind === 'link_added' || record.kind === 'link_removed') {
           void queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
           void queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
@@ -356,7 +423,9 @@ export function App() {
     // the same volume as a cold load (matches the documented `?limit=100`).
     queryFn: ({ signal }) =>
       api<ProbeEvent[]>(`/api/probe/events?limit=${probePageSize}&offset=0`, { signal }),
-    enabled: isAuthenticated,
+    // 按面板启用：只在 probe tab 激活时才拉。打开非 probe tab 时不会触发
+    // 这次请求；切到 probe tab 时按需启动。
+    enabled: isAuthenticated && activePanel === 'probe',
   })
   // Pagination state for the infinite-scroll list. The first page lives in the
   // React Query cache above; subsequent pages are appended here as they arrive.
@@ -406,8 +475,11 @@ export function App() {
     },
     isAuthenticated && historyAction !== null,
   )
+  // 仅当前面板所需的 runs：actions tab 时按当前选中分组过滤；term-grid
+  // tab 时按当前 link 过滤。WebSocket 仍持续推全量作为兜底。
+  // （runsScopeIds/runsQuery 在 selectedGroups 之后定义）
   const actions = actionsQuery.data ?? emptyActions
-  const runs = runsQuery.data ?? emptyRuns
+  // `runs` 在 selectedGroups 之后的 runsQuery 声明旁定义。
   const pm2Processes = pm2Query.data ?? emptyPm2Processes
   const termGridLinks = termGridLinksQuery.data ?? emptyTermGridLinks
   const termGridActions = termGridActionsQuery.data ?? emptyTermGridActions
@@ -418,7 +490,7 @@ export function App() {
     }) => {
       // 仅刷新 autoStartQuery 即可；autoStartSet 会随 query 重新计算。
       void queryClient.invalidateQueries({ queryKey: ['auto-start'] })
-      void queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      void queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
       // 「立刻启动」返回的 runNowIds 包含实际触发本次 run 的 action / cell。
       // 服务端通过 SSE 推送 `created` 帧会自然补一条权威记录，但推送要等一
       // 个网络往返 + 反序列化，ActionCard 在这段空窗里仍会显示旧状态（已停
@@ -506,7 +578,6 @@ export function App() {
   ])
   const probeRetentionDays = settingsQuery.data?.probe_retention_days ?? 14
   const currentModule = moduleForActivePanel(activePanel)
-  const activeTermGridLinkId = termGridLinkId(activePanel)
   const activeTermGridLink = termGridLinks.find((link) => link.id === activeTermGridLinkId) ?? null
   const activeTermGridActions = activeTermGridLinkId
     ? termGridActions.filter((action) => action.id.startsWith(`term-grid:${activeTermGridLinkId}:`))
@@ -520,6 +591,57 @@ export function App() {
     return names.length ? names : ['default']
   }, [activeTermGridActions])
   const [selectedGroups, setSelectedGroups] = useState<string[]>([])
+  // 仅当前面板所需的 runs：actions tab 时按当前选中分组过滤；term-grid
+  // tab 时按当前 link 过滤。WebSocket 仍持续推全量作为兜底。
+  // - runsScopeIds 派生出当前面板"应包含哪些 command_id"，排序后作
+  //   为 queryKey 的一部分；scope / 选中分组 / link 内 actions 列表任一
+  //   变化都会触发 refetch，符合"按分组 / link 拉取"的语义。
+  // - 首次进入 term-grid 时，termGridActionsQuery 还没返回，ids 为空；
+  //   用 enabled 阻止空查询，请求暂不发，等 actions 数据到位。
+  // 用户勾选/取消分组时会同步更新 selectedGroups；为了避免连续点击
+  // 触发 N 次重发，把 selectedGroups 用 useDeferredValue 包裹。React
+  // 会在高优先级渲染结束（filter 勾选 UI 立即响应）后再用这个低
+  // 优先级值去重算 runsQueryKey → runs fetch 自动合并到一批。
+  // 用户勾选/取消分组时会同步更新 selectedGroups；用 useDeferredValue
+  // 包裹后，React 会在高优先级渲染结束（filter 勾选 UI 立即响应）后
+  // 再用这个低优先级值去重算 runsQueryKey，连续点击不会再发 N 次
+  // 请求。term-grid 切 link 是低频动作（一次切一个），仍走即时 fetch，
+  // 避免 UI 切换后短暂显示旧 link 数据。
+  const deferredSelectedGroups = useDeferredValue(selectedGroups)
+  const runsScopeIds = useMemo<string[]>(() => {
+    if (runsScope === 'actions') {
+      // 选中分组为空 -> "全部分组" -> 拉所有 actions 的 id；
+      // 选中具体分组 -> 仅传这些分组的 action id。
+      if (deferredSelectedGroups.length === 0) return actions.map((a) => a.id)
+      return actions
+        .filter((action) => deferredSelectedGroups.includes(groupName(action.group)))
+        .map((a) => a.id)
+    }
+    if (runsScope.startsWith('term-grid:')) {
+      return (termGridActionsQuery.data ?? []).map((a) => a.id)
+    }
+    return []
+  }, [runsScope, deferredSelectedGroups, actions, termGridActionsQuery.data])
+  const runsQueryKeyValue = useMemo(
+    () => [...runsQueryKey(runsScope), ...runsScopeIds.slice().sort()],
+    [runsScope, runsScopeIds],
+  )
+  const runsQuery = useQuery({
+    queryKey: runsQueryKeyValue,
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams()
+      params.set('include_logs', 'summary')
+      for (const id of runsScopeIds) {
+        if (id) params.append('command_id', id)
+      }
+      return api<ActionRun[]>(`/api/action-runs?${params.toString()}`, { signal })
+    },
+    enabled:
+      isAuthenticated &&
+      (activePanel === 'actions' || activePanel.startsWith('term-grid:')) &&
+      runsScopeIds.length > 0,
+  })
+  const runs = runsQuery.data ?? emptyRuns
   const [selectedStatuses, setSelectedStatuses] = useState<ActionStatusFilter[]>([])
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null)
@@ -670,7 +792,7 @@ export function App() {
       setEditingAction(null)
       const nextGroup = groupName(action.group)
       setSelectedGroups((current) => (current.length && !current.includes(nextGroup) ? [...current, nextGroup] : current))
-      queryClient.invalidateQueries({ queryKey: ['actions'] })
+      queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
     },
     onError: (err) => setError(err instanceof Error ? err.message : t('action.createFailed')),
   })
@@ -682,7 +804,7 @@ export function App() {
       setEditingAction(null)
       const nextGroup = groupName(action.group)
       setSelectedGroups((current) => (current.length && !current.includes(nextGroup) ? [...current, nextGroup] : current))
-      queryClient.invalidateQueries({ queryKey: ['actions'] })
+      queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
     },
     onError: (err) => setError(err instanceof Error ? err.message : t('action.updateFailed')),
   })
@@ -693,8 +815,8 @@ export function App() {
       setDeletingAction(null)
       setSelectedActionId(null)
       setSelectedRunId(null)
-      queryClient.invalidateQueries({ queryKey: ['actions'] })
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
     },
     onError: (err) => setError(err instanceof Error ? err.message : t('action.deleteFailed')),
   })
@@ -713,7 +835,7 @@ export function App() {
         current && expandedActionIdRef.current === run.action_id ? run.id : current,
       )
       showToast('success', t('action.runStarted'))
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.runFailed'))
@@ -726,7 +848,7 @@ export function App() {
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/stop`, { method: 'POST', body: JSON.stringify({}) }),
     onSuccess: () => {
       showToast('success', t('action.runStopped'))
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.stopFailed'))
@@ -743,7 +865,7 @@ export function App() {
       // 放大窗口如果正显示被重启的旧 run，跟随跳到新 run，避免新日志看不到
       setExpandedRunId((current) => (current === oldRunId ? run.id : current))
       showToast('success', t('action.runRestarted'))
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.restartFailed'))
@@ -756,7 +878,7 @@ export function App() {
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/clear-logs`, { method: 'POST', body: JSON.stringify({}) }),
     onSuccess: () => {
       showToast('success', t('action.logsCleared'))
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.clearLogsFailed'))
@@ -803,7 +925,7 @@ export function App() {
       setSelectedStatuses([])
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
       showToast('success', t('termGrid.unlinkSuccess'))
     },
     onError: (err) => {
@@ -925,10 +1047,25 @@ export function App() {
   })
 
   function latestRun(actionId: string) {
-    return runs
+    // 优先使用当前面板的 runs（已按 scope 过滤），命中即返回；
+    // 未命中则回退到 all-scope 全量缓存——保证切到其它面板后，
+    // 右上角徽标仍能反映该 action 的最新运行状态（SSE 维护全量）。
+    const local = runs
+      .filter((run) => run.action_id === actionId)
+      .sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime())[0]
+    if (local) return local
+    const all = queryClient.getQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY) ?? []
+    return all
       .filter((run) => run.action_id === actionId)
       .sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime())[0]
   }
+
+  // 顶部 tab 徽标用的"全局运行计数"。从 all-scope 缓存读，不依赖
+  // 当前面板的 useQuery——即使用户停留在 pm2/probe tab，右上角
+  // actions/term-grid 的数字也能随 SSE 实时更新。
+  const globalRuns = queryClient.getQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY) ?? []
+  const runningActionsCount = globalRuns.filter((run) => run.status === 'running' && !run.action_id.startsWith('term-grid:')).length
+  const runningTermGridCount = globalRuns.filter((run) => run.status === 'running' && run.action_id.startsWith('term-grid:')).length
 
   const expandedRun = runs.find((run) => run.id === expandedRunId)
   // 放大窗口需要 action 来支持 "运行" 按钮（重启/停止直接吃 run.id）
@@ -937,9 +1074,7 @@ export function App() {
   useEffect(() => {
     expandedActionIdRef.current = expandedRun?.action_id ?? null
   }, [expandedRun])
-  const runningActionsCount = actions.filter((action) => latestRun(action.id)?.status === 'running').length
   const runningPm2Count = pm2Processes.filter((process) => process.status === 'online').length
-  const runningTermGridCount = termGridActions.filter((action) => latestRun(action.id)?.status === 'running').length
   const pm2Statuses = useMemo(
     () => Array.from(new Set(pm2Processes.map((process) => process.status))).sort(),
     [pm2Processes],
@@ -1259,8 +1394,8 @@ export function App() {
       setAuthToken('')
       setError(null)
       queryClient.invalidateQueries({ queryKey: ['auth-status'] })
-      queryClient.invalidateQueries({ queryKey: ['actions'] })
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
@@ -1285,6 +1420,8 @@ export function App() {
       queryClient.removeQueries({ queryKey: ['term-grid-links'] })
       queryClient.removeQueries({ queryKey: ['term-grid-actions'] })
       queryClient.removeQueries({ queryKey: ['probe-events'] })
+      queryClient.removeQueries({ queryKey: ['auto-start'] })
+      queryClient.removeQueries({ queryKey: ['settings'] })
     },
     onError: (err) => setError(errorMessage(err, t('auth.logoutFailed'))),
   })

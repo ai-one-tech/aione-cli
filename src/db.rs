@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
 use anyhow::Context;
@@ -124,6 +124,11 @@ create index if not exists idx_probe_events_created on probe_events(created_at);
 create index if not exists idx_probe_events_type on probe_events(type);
 create index if not exists idx_runs_finished_at on runs(finished_at);
 create index if not exists idx_runs_started_at on runs(started_at);
+-- 覆盖 WHERE command_id = ? / IN (...) ORDER BY started_at DESC 的查询。
+-- 之前没有该索引，导致每次按分组 / term-grid link 过滤 runs 时都做全表扫描；
+-- 数据量大时（数千条 runs 行）查询会明显变慢。复合索引让 SQLite 先按
+-- command_id 定位行，再就地按 started_at 倒序取 LIMIT N，省掉临时排序。
+create index if not exists idx_runs_command_started on runs(command_id, started_at desc);
 create table if not exists auto_start_entries (
     target_kind text not null,
     target_id text not null,
@@ -200,6 +205,13 @@ impl Database {
     fn migrate(&self) -> anyhow::Result<()> {
         let conn = self.conn()?;
         conn.execute_batch(MIGRATION_SQL)?;
+        // 运行时高频查询用到的索引补偿。`MIGRATION_SQL` 已经包含
+        // `create index if not exists`，但 (a) 升级老库时 MIGRATION_SQL
+        // 不会执行"已存在"的索引；(b) 未来新增索引时若忘记放进
+        // MIGRATION_SQL，旧库永远补不上。`ensure_indexes` 显式列出
+        // 期望存在的索引名，缺哪个补哪个，并打印 info 日志，便于
+        // 运维确认启动期已经为 `runs` 表补齐索引。
+        self.ensure_indexes(&conn)?;
         self.ensure_runs_column(&conn, "state", "text not null default 'exited'")?;
         self.ensure_runs_column(&conn, "action_name", "text")?;
         self.ensure_runs_column(&conn, "group_name", "text")?;
@@ -225,6 +237,49 @@ impl Database {
             params![now],
         )?;
         Ok(())
+    }
+
+    /// 启动期检查运行时查询强依赖的索引是否存在，缺失则补建。每条
+    /// `CREATE INDEX` 都带 `IF NOT EXISTS`，重复执行幂等；本方法本质
+    /// 是把"哪些索引是查询性能必需"集中显式列出，避免依赖运维手工
+    /// `CREATE INDEX` 或依赖 MIGRATION_SQL 的隐式行为。日志走
+    /// `tracing::info!`，方便启动期观察。
+    fn ensure_indexes(&self, conn: &Connection) -> anyhow::Result<()> {
+        // 期望存在的索引 -> 建表语句。
+        // 注意：`CREATE INDEX` 内的列名 / 排序方向一旦写入就锁定，
+        // 后续想改要么 DROP 再 CREATE（影响在线查询），要么新增一个
+        // 不同名的索引。所以这里新增条目时务必起新名（如
+        // `idx_runs_command_started_v2`），不要覆盖历史定义。
+        const EXPECTED_INDEXES: &[(&str, &str)] = &[
+            (
+                "idx_runs_command_started",
+                "create index if not exists idx_runs_command_started                  on runs(command_id, started_at desc)",
+            ),
+        ];
+        let existing = self.list_indexes(conn, "runs")?;
+        for (name, ddl) in EXPECTED_INDEXES {
+            if existing.contains(*name) {
+                continue;
+            }
+            tracing::info!(
+                index = name,
+                table = "runs",
+                "db: missing runtime-required index, creating it now",
+            );
+            conn.execute_batch(ddl)?;
+        }
+        Ok(())
+    }
+
+    fn list_indexes(&self, conn: &Connection, table: &str) -> anyhow::Result<HashSet<String>> {
+        // `pragma index_list(<table>)` 返回该表上所有索引名（不含
+        // 自动创建的 sqlite_autoindex_* 主键索引的某些场景，但这里
+        // 我们关心的全是显式索引，无影响）。
+        let mut stmt = conn.prepare(&format!("pragma index_list({table})"))?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(names.into_iter().collect())
     }
 
     fn ensure_runs_column(
@@ -359,16 +414,59 @@ impl Database {
         Ok(())
     }
 
+    /// Fetch runs filtered by `command_id` (single) or `command_ids` (multiple).
+    /// When `command_ids` is `Some` with at least one entry, an `IN (?,?,...)`
+    /// clause is emitted with parameter binding to avoid SQL injection. When
+    /// both are `None`, every recent run is returned (existing behaviour).
     pub fn list_runs(
         &self,
         command_id: Option<&str>,
         limit: i64,
         log_lines: usize,
     ) -> anyhow::Result<Vec<RunRecord>> {
+        let command_ids: Option<Vec<String>> = None;
+        self.list_runs_filtered(command_id, command_ids.as_deref(), limit, log_lines)
+    }
+
+    pub fn list_runs_filtered(
+        &self,
+        command_id: Option<&str>,
+        command_ids: Option<&[String]>,
+        limit: i64,
+        log_lines: usize,
+    ) -> anyhow::Result<Vec<RunRecord>> {
         let conn = self.conn()?;
         let mut records = Vec::new();
-        if let Some(command_id) = command_id {
-            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at, user_username from runs where command_id = ?1 order by started_at desc limit ?2")?;
+        let base_columns = "id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at, user_username";
+        if let Some(ids) = command_ids {
+            if ids.is_empty() {
+                return Ok(records);
+            }
+            let placeholders = std::iter::repeat("?")
+                .take(ids.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "select {base} from runs where command_id in ({placeholders}) order by started_at desc limit ?{n}",
+                base = base_columns,
+                placeholders = placeholders,
+                n = ids.len() + 1,
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut bound_params: Vec<&dyn rusqlite::ToSql> =
+                ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            bound_params.push(&limit);
+            let rows = stmt.query_map(rusqlite::params_from_iter(bound_params), map_run)?;
+            for row in rows {
+                let mut record = row?;
+                record.trim_logs(log_lines);
+                records.push(record);
+            }
+        } else if let Some(command_id) = command_id {
+            let mut stmt = conn.prepare(&format!(
+                "select {base} from runs where command_id = ?1 order by started_at desc limit ?2",
+                base = base_columns
+            ))?;
             let rows = stmt.query_map(params![command_id, limit], map_run)?;
             for row in rows {
                 let mut record = row?;
@@ -376,7 +474,10 @@ impl Database {
                 records.push(record);
             }
         } else {
-            let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at, user_username from runs order by started_at desc limit ?1")?;
+            let mut stmt = conn.prepare(&format!(
+                "select {base} from runs order by started_at desc limit ?1",
+                base = base_columns
+            ))?;
             let rows = stmt.query_map(params![limit], map_run)?;
             for row in rows {
                 let mut record = row?;
@@ -852,6 +953,39 @@ mod tests {
             )
             .unwrap();
         assert_eq!(keyword.len(), 1);
+    }
+
+    #[test]
+    fn ensure_indexes_creates_missing_runtime_indexes() {
+        // 模拟一个老库：只跑了 `MIGRATION_SQL` 的建表，但没有
+        // `idx_runs_command_started`。`ensure_indexes` 应当补建。
+        let (_dir, db) = test_db();
+        let conn = db.conn().unwrap();
+        conn.execute_batch("drop index if exists idx_runs_command_started")
+            .unwrap();
+        // 确认确实删掉了
+        let before = db.list_indexes(&conn, "runs").unwrap();
+        assert!(!before.contains("idx_runs_command_started"));
+        // 重新跑 migrate 应触发补偿
+        db.migrate().unwrap();
+        let after = db.list_indexes(&conn, "runs").unwrap();
+        assert!(
+            after.contains("idx_runs_command_started"),
+            "expected idx_runs_command_started after migrate, got: {:?}",
+            after
+        );
+    }
+
+    #[test]
+    fn ensure_indexes_is_idempotent() {
+        // 第二次跑 migrate 不应报错、也不应重复创建（`if not exists`
+        // + HashSet 已存在跳过）。
+        let (_dir, db) = test_db();
+        db.migrate().unwrap();
+        db.migrate().unwrap();
+        let conn = db.conn().unwrap();
+        let names = db.list_indexes(&conn, "runs").unwrap();
+        assert!(names.contains("idx_runs_command_started"));
     }
 
     #[test]

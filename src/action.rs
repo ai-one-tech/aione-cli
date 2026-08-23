@@ -587,25 +587,45 @@ impl ActionRunManager {
     /// keep `/api/action-runs` showing recent history, this method merges
     /// the live in-memory runs with the most recent
     /// `COMPLETED_HISTORY_LIMIT` rows from the `runs` table.
-    pub async fn list(&self, inclusion: LogInclusion) -> Vec<ActionRunSnapshot> {
+    /// Snapshot runs, optionally filtered by `action_ids`. When
+    /// `action_ids` is `None` or empty, every known run is returned (the
+    /// legacy behaviour). When `Some` with at least one id, only runs whose
+    /// `action_id` matches one of the supplied ids are returned. Used by the
+    /// HTTP list endpoint to scope payloads to the currently active panel
+    /// (e.g. only the actions whose `group` checkbox is selected).
+    pub async fn list(
+        &self,
+        inclusion: LogInclusion,
+        action_ids: Option<&[String]>,
+    ) -> Vec<ActionRunSnapshot> {
         let mut snapshots: Vec<ActionRunSnapshot> = Vec::new();
         let mut live_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        let id_filter: Option<std::collections::HashSet<&str>> = action_ids
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| ids.iter().map(|s| s.as_str()).collect());
         {
             let runs = self.runs.read().await;
             for run in runs.values() {
                 let meta = run.meta.read().await;
+                if let Some(ref allowed) = id_filter {
+                    if !allowed.contains(meta.action_id.as_str()) {
+                        continue;
+                    }
+                }
                 live_ids.insert(meta.id.clone());
                 let snap = snapshot(run, inclusion).await;
                 snapshots.push(snap);
             }
         }
 
-        // Pull recent history from SQLite. `command_id` is `None` so we span
-        // every action, matching the in-memory list semantics. Every
-        // production caller of `list()` passes `Tail(n)` (n derived from the
-        // configured terminal display line count); ask the DB layer to trim
-        // to that cap up front instead of always pulling the full
+        // Pull recent history from SQLite. When `action_ids` is provided we
+        // pass them through to `list_runs_filtered` so the `WHERE command_id IN (...)`
+        // clause runs server-side instead of fetching every row and trimming
+        // in Rust — keeps the JSON payload bounded when many groups of
+        // actions exist. Every production caller passes `Tail(n)` (n derived
+        // from the configured terminal display line count); ask the DB layer
+        // to trim to that cap up front instead of always pulling the full
         // stdout/stderr text — those columns are unbounded on write and a
         // long-lived action can accumulate tens of MB. The query itself is
         // handed to `spawn_blocking` because it's synchronous SQLite I/O plus
@@ -617,8 +637,11 @@ impl ActionRunManager {
             LogInclusion::Full => usize::MAX,
         };
         let db = self.db.clone();
+        let owned_ids: Option<Vec<String>> = action_ids
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| ids.to_vec());
         let records = tokio::task::spawn_blocking(move || {
-            db.list_runs(None, COMPLETED_HISTORY_LIMIT, log_lines_cap)
+            db.list_runs_filtered(None, owned_ids.as_deref(), COMPLETED_HISTORY_LIMIT, log_lines_cap)
         })
         .await
         .ok()
@@ -1849,9 +1872,9 @@ mod tests {
         for i in 0..10 {
             push_event(&live_run, "stdout", format!("line-{i}"), None).await;
         }
-        let none = manager.list(LogInclusion::None).await;
-        let tail = manager.list(LogInclusion::Tail(3)).await;
-        let full = manager.list(LogInclusion::Full).await;
+        let none = manager.list(LogInclusion::None, None).await;
+        let tail = manager.list(LogInclusion::Tail(3), None).await;
+        let full = manager.list(LogInclusion::Full, None).await;
         // Stop the run so the spawned child doesn't leak into other tests.
         let _ = manager.stop(&started.meta.id).await;
 
@@ -2028,7 +2051,7 @@ mod tests {
             .unwrap();
         let _ = wait_for_status(&manager, &second.meta.id, ActionRunStatus::Exited).await;
 
-        let listed = manager.list(LogInclusion::None).await;
+        let listed = manager.list(LogInclusion::None, None).await;
         let ids: Vec<String> = listed.iter().map(|s| s.meta.id.clone()).collect();
         assert!(
             ids.contains(&first.meta.id),

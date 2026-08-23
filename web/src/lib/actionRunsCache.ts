@@ -1,12 +1,16 @@
 import type { QueryClient } from '@tanstack/react-query'
-import type { ActionDefinition, ActionRun, ActionRunEvent } from '../types'
+import type { ActionDefinition, ActionRun } from '../types'
+import { allRunsQueryKey, runsQueryKey, scopeForActionId, type RunsScope } from './queryScopes'
 
 /**
- * React Query cache key for the live `action-runs` list. Every place that
- * builds / mutates the list routes through here so the SSE bridge and the
- * optimistic UI updates stay aligned on the same shape.
+ * Canonical runs cache key for the global scope. Every place that builds /
+ * mutates the live `action-runs` list routes through here so the SSE bridge
+ * and optimistic UI updates stay aligned on the same shape. We also write
+ * per-scope slices (`['action-runs', 'actions']` / `['action-runs',
+ * 'term-grid:<linkId>']`) so panel switching can render without an extra
+ * HTTP round trip — see `runsScopeForPanel`.
  */
-export const ACTION_RUNS_QUERY_KEY = ['action-runs'] as const
+export const ACTION_RUNS_QUERY_KEY = allRunsQueryKey()
 
 /**
  * Marker prefix used by `insertOptimisticRunningRun` so the SSE `created`
@@ -45,20 +49,22 @@ function buildOptimisticRunningRun(action: ActionDefinition): ActionRun {
  * `ActionCard` switches its badge to "运行中" before the server has had a
  * chance to broadcast the `created` SSE delta. Pair every call with
  * `clearPlaceholderRunsForAction` once the real run lands.
+ *
+ * Writes to the all-scope cache and to the action_id's resolved scope so
+ * both views reflect the optimistic entry immediately.
  */
 export function insertOptimisticRunningRun(
   queryClient: QueryClient,
   action: ActionDefinition,
 ): void {
   const placeholder = buildOptimisticRunningRun(action)
-  queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) => {
-    const list = prev ?? []
+  const scope = scopeForActionId(action.id)
+  upsertRunInAllScopes(queryClient, placeholder, scope, (list) => {
     // Avoid piling up duplicate placeholders when the user re-clicks
     // "立即启动" before the server has settled.
-    const filtered = list.filter(
+    return list.filter(
       (run) => !(run.id.startsWith(PLACEHOLDER_RUN_ID_PREFIX) && run.action_id === action.id),
     )
-    return [...filtered, placeholder]
   })
 }
 
@@ -71,12 +77,17 @@ export function clearPlaceholderRunsForAction(
   queryClient: QueryClient,
   actionId: string,
 ): void {
-  queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) => {
-    const list = prev ?? []
-    return list.filter(
+  const scope = scopeForActionId(actionId)
+  queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) =>
+    (prev ?? []).filter(
       (run) => !(run.id.startsWith(PLACEHOLDER_RUN_ID_PREFIX) && run.action_id === actionId),
-    )
-  })
+    ),
+  )
+  queryClient.setQueryData<ActionRun[]>(runsQueryKey(scope), (prev) =>
+    (prev ?? []).filter(
+      (run) => !(run.id.startsWith(PLACEHOLDER_RUN_ID_PREFIX) && run.action_id === actionId),
+    ),
+  )
 }
 
 /**
@@ -87,6 +98,9 @@ export function clearPlaceholderRunsForAction(
  * Mirrors the inline `case 'created':` branch in `App.tsx`; keeping the
  * same body in one place ensures the auto-start optimistic insert and the
  * server-driven path share identical merge semantics.
+ *
+ * Writes into both the all-scope cache and the action_id's resolved scope
+ * so any panel that becomes active immediately reflects the new run.
  */
 export function appendCreatedRunToCache(
   queryClient: QueryClient,
@@ -132,12 +146,38 @@ export function appendCreatedRunToCache(
       : undefined,
     logs: [],
   }
-  queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) => {
-    const list = prev ?? []
+  const scope = scopeForActionId(actionId)
+  upsertRunInAllScopes(queryClient, newRun, scope, (list) => {
     if (list.some((run) => run.id === runId)) return list
     const withoutPlaceholders = list.filter(
       (run) => !(run.id.startsWith(PLACEHOLDER_RUN_ID_PREFIX) && run.action_id === actionId),
     )
     return [...withoutPlaceholders, newRun]
   })
+}
+
+/**
+ * Apply `transform` to every per-scope cache slice that contains
+ * `scope`. Centralises the dual-write logic so every mutator above stays
+ * consistent: write to the all-scope slice (used by the SSE snapshot
+ * initialiser) AND to the per-scope slice (`actions` /
+ * `term-grid:<linkId>`).
+ */
+function upsertRunInAllScopes(
+  queryClient: QueryClient,
+  newRun: ActionRun,
+  scope: RunsScope,
+  transform: (list: ActionRun[]) => ActionRun[],
+): void {
+  queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) =>
+    transform(prev ?? []),
+  )
+  // Only write the per-scope slice when the scope is concrete (not the
+  // sentinel `all` cache key). Per-scope caches are panel-bound and we
+  // don't want to leak term-grid runs into the global cache accidentally.
+  if (scope !== 'all') {
+    queryClient.setQueryData<ActionRun[]>(runsQueryKey(scope), (prev) =>
+      transform(prev ?? []),
+    )
+  }
 }

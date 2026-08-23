@@ -247,7 +247,7 @@ async fn tool_action_run_list(state: &AppState, args: Value) -> anyhow::Result<V
     let runs = state
         .inner
         .action_runs
-        .list(crate::action::LogInclusion::Tail(list_lines))
+        .list(crate::action::LogInclusion::Tail(list_lines), None)
         .await;
     let filtered: Vec<_> = runs
         .into_iter()

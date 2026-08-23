@@ -47,7 +47,7 @@ async fn term_grid_snapshot_value(state: &AppState) -> Value {
 }
 
 async fn action_runs_snapshot_value(state: &AppState, inclusion: LogInclusion) -> Value {
-    json!(state.inner.action_runs.list(inclusion).await)
+    json!(state.inner.action_runs.list(inclusion, None).await)
 }
 
 async fn runs_snapshot_value(state: &AppState) -> Value {
