@@ -165,7 +165,7 @@ fn squash_whitespace(s: &str) -> String {
 mod tests {
     use super::*;
 
-    fn skill(body: &str) -> EmbeddedSkill {
+    fn skill(body: &'static str) -> EmbeddedSkill {
         EmbeddedSkill {
             id: "demo",
             source_path: "skills/demo/SKILL.md",

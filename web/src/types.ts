@@ -17,7 +17,7 @@ export type ActionDefinition = {
   user_credential_id?: string | null
 }
 
-export type ActionRunStatus = 'running' | 'exited' | 'failed' | 'stopped' | 'abandoned'
+export type ActionRunStatus = 'running' | 'stopping' | 'exited' | 'failed' | 'stopped' | 'abandoned'
 export type ActionStatusFilter = ActionRunStatus | 'not_run'
 export type ActivePanel = 'actions' | 'pm2' | 'probe' | `term-grid:${string}`
 export type ToastTone = 'success' | 'error'

@@ -116,6 +116,13 @@ pub struct AppSettings {
     /// misleads the frontend UI.
     #[serde(default = "default_runs_reconcile_grace_secs")]
     pub runs_reconcile_grace_secs: u64,
+    /// 跨重启存活：开启后 `action run` 启动的子进程用 `setsid()` /
+    /// `DETACHED_PROCESS` 从 aione-cli 进程组剥离，stdout/stderr 写入
+    /// `<data_dir>/runs/<run_id>.log`，重启后通过 `kill(pid, 0)` 探活
+    /// 重新挂载。关闭时回到旧的"重启即 abandoned"语义。
+    /// 默认 `true`，便于灰度回滚。
+    #[serde(default = "default_runs_detached")]
+    pub runs_detached: bool,
     /// How often the `Pm2Manager` reconcile task runs `pm2 jlist` to detect
     /// processes that were killed or restarted outside of aione-cli. Lower =
     /// faster detection, higher CPU. Default 30s.
@@ -151,6 +158,7 @@ impl Default for AppSettings {
             probe_retention_days: default_probe_retention_days(),
             runs_retention_days: default_runs_retention_days(),
             runs_reconcile_grace_secs: default_runs_reconcile_grace_secs(),
+            runs_detached: default_runs_detached(),
             pm2_poll_interval_secs: default_pm2_poll_interval_secs(),
             term_grid_poll_interval_secs: default_term_grid_poll_interval_secs(),
             sample_interval_secs: default_sample_interval_secs(),
@@ -340,15 +348,11 @@ pub fn load_config(config: Option<PathBuf>) -> anyhow::Result<(Paths, AppConfig)
 fn validate_config(config: &AppConfig) -> anyhow::Result<()> {
     let workers = config.server.workers;
     if workers < 1 || workers > 64 {
-        anyhow::bail!(
-            "server.workers must be in [1, 64], got {workers}"
-        );
+        anyhow::bail!("server.workers must be in [1, 64], got {workers}");
     }
     let capacity = config.settings.history_capacity;
     if capacity < 1 || capacity > 10000 {
-        anyhow::bail!(
-            "settings.history_capacity must be in [1, 10000], got {capacity}"
-        );
+        anyhow::bail!("settings.history_capacity must be in [1, 10000], got {capacity}");
     }
     Ok(())
 }
@@ -397,4 +401,8 @@ mod tests {
             vec![PathBuf::from(".env.local")]
         );
     }
+}
+
+pub fn default_runs_detached() -> bool {
+    true
 }

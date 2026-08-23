@@ -1,6 +1,5 @@
 mod action;
 mod api;
-mod realtime;
 mod command;
 mod config;
 mod credentials;
@@ -10,10 +9,12 @@ mod mcp;
 mod parser;
 mod pm2;
 mod probe;
+mod process;
+mod realtime;
 mod runs_event;
 mod runtime;
-mod service;
 mod server;
+mod service;
 mod session;
 mod shell;
 mod skills;
@@ -256,6 +257,28 @@ async fn serve(
                 .settings
                 .runs_reconcile_grace_secs
         };
+        // 跨重启存活：先按 PID 探活 attach 仍然活着的 run；
+        // 再用 grace 窗口兜底回收没有 PID 信息的旧记录。
+        // `runs_detached = false` 时跳过 rehydrate，回到旧的
+        // "全部 abandoned" 语义，便于回滚。
+        let runs_detached = state.inner.config.read().await.settings.runs_detached;
+        let rehydrate_result = if runs_detached {
+            state.inner.action_runs.rehydrate().await
+        } else {
+            Ok((0, 0))
+        };
+        match rehydrate_result {
+            Ok((reattached, abandoned)) => {
+                tracing::info!(
+                    reattached,
+                    abandoned,
+                    "rehydrated action runs after restart"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "action run rehydrate failed");
+            }
+        }
         match state.inner.db.reconcile_running_runs(grace_secs) {
             Ok(ids) if !ids.is_empty() => {
                 tracing::info!(
@@ -283,7 +306,13 @@ async fn serve(
             let cfg = auto_start_state.inner.config.read().await;
             let delay = cfg.settings.auto_start_delay_secs;
             match auto_start_state.inner.db.list_auto_start_entries() {
-                Ok(entries) => (delay, entries.into_iter().filter(|e| e.enabled).collect::<Vec<_>>()),
+                Ok(entries) => (
+                    delay,
+                    entries
+                        .into_iter()
+                        .filter(|e| e.enabled)
+                        .collect::<Vec<_>>(),
+                ),
                 Err(err) => {
                     tracing::warn!(error = %err, "auto-start: list entries failed");
                     return;
@@ -306,7 +335,12 @@ async fn serve(
         );
         let mut handles = Vec::with_capacity(enabled_entries.len());
         for entry in enabled_entries {
-            if auto_start_state.inner.action_runs.is_action_running(&entry.target_id).await {
+            if auto_start_state
+                .inner
+                .action_runs
+                .is_action_running(&entry.target_id)
+                .await
+            {
                 tracing::debug!(
                     target_id = %entry.target_id,
                     "auto-start: target already running, skipping"
@@ -319,7 +353,12 @@ async fn serve(
                 let cfg = state.inner.config.read().await;
                 let cmd = match target_kind.as_str() {
                     "action" => cfg.commands.iter().find(|c| c.id == target_id).cloned(),
-                    "term_grid" => state.inner.term_grid.find_action(&cfg.term_grid_links, &target_id).ok().flatten(),
+                    "term_grid" => state
+                        .inner
+                        .term_grid
+                        .find_action(&cfg.term_grid_links, &target_id)
+                        .ok()
+                        .flatten(),
                     _ => None,
                 };
                 drop(cfg);
@@ -331,7 +370,12 @@ async fn serve(
                     );
                     return false;
                 };
-                if let Err(err) = state.inner.action_runs.run(cmd, crate::action::ActionRunRequest::default()).await {
+                if let Err(err) = state
+                    .inner
+                    .action_runs
+                    .run(cmd, crate::action::ActionRunRequest::default())
+                    .await
+                {
                     tracing::warn!(
                         target_id = %target_id,
                         error = %err,
@@ -384,7 +428,10 @@ async fn serve(
                     "runs retention sweep completed"
                 );
             }
-            cleanup_state.inner.heartbeats.record_tick("cleanup", started);
+            cleanup_state
+                .inner
+                .heartbeats
+                .record_tick("cleanup", started);
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
@@ -407,7 +454,13 @@ async fn serve(
             database_for_master,
             auth_token_for_master,
             worker_count,
-            state.inner.config.read().await.server.worker_stop_grace_secs,
+            state
+                .inner
+                .config
+                .read()
+                .await
+                .server
+                .worker_stop_grace_secs,
         )
         .await;
     }
@@ -494,10 +547,8 @@ async fn run_master(
 
     // Tag every child so it can detect it was forked by the master and
     // skip the fork-decision branch in its own `serve()` invocation.
-    let extra_env: Vec<(String, String)> = vec![(
-        "AIONE_WORKER_CHILD".to_string(),
-        "1".to_string(),
-    )];
+    let extra_env: Vec<(String, String)> =
+        vec![("AIONE_WORKER_CHILD".to_string(), "1".to_string())];
 
     let mut handles = cluster::spawn_workers(child_count, &program, args.clone(), &extra_env)
         .context("spawning worker subprocesses")?;

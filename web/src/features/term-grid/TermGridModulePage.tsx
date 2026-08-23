@@ -17,7 +17,6 @@ export function TermGridModulePage({
   onSelectLink,
   onOpenLink,
   onUnlinkLink,
-  runningCountForLink,
   searchQuery,
   onSearchChange,
   runs,
@@ -28,7 +27,6 @@ export function TermGridModulePage({
   onSelectLink: (id: string) => void
   onOpenLink: () => void
   onUnlinkLink: (link: TermGridLink) => void
-  runningCountForLink: (linkId: string) => number
   searchQuery: string
   onSearchChange: (value: string) => void
   /** Full run list, used by the auto-start dialog to skip already-running cells. */
@@ -72,14 +70,10 @@ export function TermGridModulePage({
               <TabsTrigger
                 key={link.id}
                 active={link.id === activeLinkId}
-                className="relative pr-6"
                 onClick={() => onSelectLink(link.id)}
                 title={link.path}
               >
                 {link.name}
-                <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-cyan-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-cyan-300 dark:text-slate-950">
-                  {runningCountForLink(link.id)}
-                </span>
               </TabsTrigger>
             ))}
             <Button

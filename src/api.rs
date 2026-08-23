@@ -26,7 +26,9 @@ use uuid::Uuid;
 
 use crate::action::{ActionRunManager, ActionRunRequest};
 use crate::command::{run_defined_command, RunRequest};
-use crate::config::{self, ActionType, AppConfig, AppSettings, CommandDefinition, ParserDefinition, Paths};
+use crate::config::{
+    self, ActionType, AppConfig, AppSettings, CommandDefinition, ParserDefinition, Paths,
+};
 use crate::db::{Database, ProbeEvent, ProbeEventFilter};
 use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::probe::{IngestProbeEventRequest, ProbeEventManager};
@@ -269,10 +271,7 @@ impl AppState {
         // configurable later via AppSettings if needed.
         let probe_interval: u64 = 30;
         let probe_retention = config.settings.probe_retention_days;
-        let pm2 = crate::pm2::Pm2Manager::with_poll_interval(
-            pm2_interval,
-            Arc::clone(&heartbeats),
-        );
+        let pm2 = crate::pm2::Pm2Manager::with_poll_interval(pm2_interval, Arc::clone(&heartbeats));
         let runs = crate::runs_event::RunsManager::new();
         let action_runs = ActionRunManager::with_runs_sender(
             db.clone(),
@@ -284,6 +283,10 @@ impl AppState {
             },
             runs.sender_clone(),
         );
+        // 跨重启存活：把 home 目录下的 `runs/` 子目录作为 detached 子进程的
+        // 日志输出目录。`runs_detached = false` 时仍按内存 pipe 模式运行
+        // （行为兼容旧版本），开关用于回滚。
+        let action_runs = action_runs.with_log_dir(paths.home.join("runs"));
         // Share a single credentials handle between the action runtime
         // and the API layer. The handle is populated by
         // `main::load_credentials_into_state` at startup.
@@ -338,7 +341,14 @@ impl AppState {
     }
 
     pub async fn shutdown(&self) {
-        self.inner.action_runs.stop_all().await;
+        // 注意：这里不再调用 `action_runs.stop_all()`。aione-cli 服务关闭时
+        // 不应该去杀掉用户已经启动的其他服务（action 子进程 / pm2 进程等），
+        // 它们由调用方通过 /api/action-runs/:id/stop 或 pm2 自己的 stop 流程
+        // 单独控制。服务自身的生命周期与其他服务的生命周期解耦。
+        //
+        // 保留 `shutdown` 入口是为了让 `main::shutdown_signal` 的 future
+        // 仍然是一个可 await 的位置，便于将来挂接真正必要的清理工作
+        // （例如持久化最终心跳、刷新 sampler ring buffer 等）。
     }
 }
 
@@ -433,7 +443,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/settings/users/:id", delete(delete_user))
         .route("/api/settings/platform", get(get_platform))
         .route("/api/tools", get(list_tools))
-        .route("/api/tools/local-ports/listening", get(list_listening_ports_handler))
+        .route(
+            "/api/tools/local-ports/listening",
+            get(list_listening_ports_handler),
+        )
         .route(
             "/api/tools/local-ports/processes/:pid/stop",
             post(stop_listening_process_handler),
@@ -468,10 +481,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mcp/info", get(mcp_info))
         // Public runtime diagnostics endpoints. No auth required so
         // curl/浏览器 can hit them directly during incident response.
-        .route(
-            "/api/diagnostics",
-            get(diagnostics::snapshot_handler),
-        )
+        .route("/api/diagnostics", get(diagnostics::snapshot_handler))
         .route(
             "/api/diagnostics/history",
             get(diagnostics::history_handler),
@@ -715,7 +725,10 @@ async fn download_skill(Path(id): Path<String>) -> Response {
 
     let mut response = (
         StatusCode::OK,
-        [(CONTENT_TYPE, HeaderValue::from_static("text/markdown; charset=utf-8"))],
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/markdown; charset=utf-8"),
+        )],
         skill.body.to_string(),
     )
         .into_response();
@@ -1016,7 +1029,10 @@ async fn delete_term_grid_link(
     config::save_config(&state.inner.paths.config, &config)?;
     drop(config);
     for action_id in &action_ids {
-        let _ = state.inner.db.delete_auto_start_entries_for_target(action_id)?;
+        let _ = state
+            .inner
+            .db
+            .delete_auto_start_entries_for_target(action_id)?;
     }
     state.inner.term_grid.notify_link_removed(&id);
     Ok(Json(json!({ "ok": true })))
@@ -1029,16 +1045,25 @@ async fn list_term_grid_actions(
     let config = state.inner.config.read().await;
     if let Some(link_id) = query.link_id.as_deref().filter(|s| !s.is_empty()) {
         if let Some(link) = config.term_grid_links.iter().find(|l| l.id == link_id) {
-            Json(state.inner.term_grid.actions_for_link(link).unwrap_or_default())
+            Json(
+                state
+                    .inner
+                    .term_grid
+                    .actions_for_link(link)
+                    .unwrap_or_default(),
+            )
         } else {
             Json(Vec::new())
         }
     } else {
-        Json(state.inner.term_grid.actions_for_links(&config.term_grid_links))
+        Json(
+            state
+                .inner
+                .term_grid
+                .actions_for_links(&config.term_grid_links),
+        )
     }
 }
-
-
 
 async fn list_auto_start(
     State(state): State<AppState>,
@@ -1129,7 +1154,9 @@ struct ListActionRunsQuery {
 /// Parse an RFC3339 `before_created_at` cursor into a `DateTime<Utc>`.
 /// Invalid values fall back to `None` so a bad cursor simply returns the
 /// trailing slice instead of an error.
-fn parse_before_created_at(raw: Option<&str>) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+fn parse_before_created_at(
+    raw: Option<&str>,
+) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
     let Some(value) = raw else {
         return Ok(None);
     };
@@ -1173,9 +1200,20 @@ async fn list_action_runs(
     let command_ids = query
         .command_ids
         .as_ref()
-        .map(|ids| ids.iter().filter(|id| !id.is_empty()).cloned().collect::<Vec<_>>())
+        .map(|ids| {
+            ids.iter()
+                .filter(|id| !id.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+        })
         .filter(|ids| !ids.is_empty());
-    Json(state.inner.action_runs.list(inclusion, command_ids.as_deref()).await)
+    Json(
+        state
+            .inner
+            .action_runs
+            .list(inclusion, command_ids.as_deref())
+            .await,
+    )
 }
 
 async fn get_action_run(
@@ -1198,8 +1236,8 @@ async fn get_action_run(
     } else {
         crate::action::LogInclusion::from_query(raw_inclusion, resolved_lines)
     };
-    let before_created_at = parse_before_created_at(query.before_created_at.as_deref())
-        .map_err(ApiError::from)?;
+    let before_created_at =
+        parse_before_created_at(query.before_created_at.as_deref()).map_err(ApiError::from)?;
     let before_lines = query.before_lines.unwrap_or(0);
     let snapshot = state
         .inner
@@ -1309,8 +1347,6 @@ async fn action_run_events(
     ))
 }
 
-
-
 async fn list_pm2_processes(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<crate::pm2::Pm2Process>>, ApiError> {
@@ -1329,7 +1365,11 @@ async fn start_pm2_process(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        state.inner.pm2.process_action(id, Pm2ProcessAction::Start).await?,
+        state
+            .inner
+            .pm2
+            .process_action(id, Pm2ProcessAction::Start)
+            .await?,
     ))
 }
 
@@ -1338,7 +1378,11 @@ async fn stop_pm2_process(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        state.inner.pm2.process_action(id, Pm2ProcessAction::Stop).await?,
+        state
+            .inner
+            .pm2
+            .process_action(id, Pm2ProcessAction::Stop)
+            .await?,
     ))
 }
 
@@ -1347,7 +1391,11 @@ async fn restart_pm2_process(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        state.inner.pm2.process_action(id, Pm2ProcessAction::Restart).await?,
+        state
+            .inner
+            .pm2
+            .process_action(id, Pm2ProcessAction::Restart)
+            .await?,
     ))
 }
 
@@ -1356,7 +1404,11 @@ async fn reload_pm2_process(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        state.inner.pm2.process_action(id, Pm2ProcessAction::Reload).await?,
+        state
+            .inner
+            .pm2
+            .process_action(id, Pm2ProcessAction::Reload)
+            .await?,
     ))
 }
 
@@ -1365,7 +1417,11 @@ async fn delete_pm2_process(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        state.inner.pm2.process_action(id, Pm2ProcessAction::Delete).await?,
+        state
+            .inner
+            .pm2
+            .process_action(id, Pm2ProcessAction::Delete)
+            .await?,
     ))
 }
 
@@ -1388,18 +1444,18 @@ async fn save_pm2(
     Ok(Json(state.inner.pm2.save().await?))
 }
 
-
-
 async fn pm2_log_events(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, ApiError> {
     let terminal_log_lines = state.inner.config.read().await.settings.terminal_log_lines;
-    Ok(Sse::new(crate::pm2::log_stream(id, terminal_log_lines).await?).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    ))
+    Ok(
+        Sse::new(crate::pm2::log_stream(id, terminal_log_lines).await?).keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        ),
+    )
 }
 
 async fn list_runs(
@@ -1416,8 +1472,6 @@ async fn list_runs(
             .await??;
     Ok(Json(records))
 }
-
-
 
 async fn ingest_probe_event(
     State(state): State<AppState>,
@@ -1465,8 +1519,6 @@ async fn list_probe_sessions(
         state.inner.probe.list_sessions(query.app_id.as_deref())?,
     ))
 }
-
-
 
 async fn create_session(
     State(state): State<AppState>,
@@ -1735,9 +1787,9 @@ struct CredentialInput {
 
 impl CredentialInput {
     fn into_credential(self, existing_password: Option<String>) -> crate::credentials::Credential {
-        let password = self.password.unwrap_or_else(|| {
-            existing_password.unwrap_or_default()
-        });
+        let password = self
+            .password
+            .unwrap_or_else(|| existing_password.unwrap_or_default());
         crate::credentials::Credential {
             id: self.id,
             username: self.username,
@@ -1773,7 +1825,11 @@ async fn get_users(State(state): State<AppState>) -> Result<Json<UsersListRespon
     let guard = state.inner.credentials.read().await;
     let file = guard.as_ref();
     let credentials = match file {
-        Some(f) => f.credentials.iter().map(CredentialView::from_credential).collect(),
+        Some(f) => f
+            .credentials
+            .iter()
+            .map(CredentialView::from_credential)
+            .collect(),
         None => Vec::new(),
     };
     Ok(Json(UsersListResponse { credentials }))
@@ -1781,7 +1837,9 @@ async fn get_users(State(state): State<AppState>) -> Result<Json<UsersListRespon
 
 #[cfg(not(unix))]
 async fn get_users() -> Result<Json<UsersListResponse>, ApiError> {
-    Err(ApiError::not_found("credentials are not supported on this platform"))
+    Err(ApiError::not_found(
+        "credentials are not supported on this platform",
+    ))
 }
 
 #[cfg(unix)]
@@ -1795,8 +1853,7 @@ async fn put_users(
     let (existing_ids, existing_pw) = {
         let guard = state.inner.credentials.read().await;
         let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut pws: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        let mut pws: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         if let Some(file) = guard.as_ref() {
             for c in &file.credentials {
                 ids.insert(c.id.clone());
@@ -1836,10 +1893,12 @@ async fn put_users(
             .collect(),
     };
     new_file.sanitise_for_update();
-    new_file.save(&state.inner.credentials_path).map_err(|err| {
-        tracing::warn!(error = %err, "failed to persist credentials file");
-        ApiError::bad_request(&err.to_string())
-    })?;
+    new_file
+        .save(&state.inner.credentials_path)
+        .map_err(|err| {
+            tracing::warn!(error = %err, "failed to persist credentials file");
+            ApiError::bad_request(&err.to_string())
+        })?;
 
     let view: Vec<CredentialView> = new_file
         .credentials
@@ -1853,7 +1912,9 @@ async fn put_users(
 
 #[cfg(not(unix))]
 async fn put_users() -> Result<Json<UsersListResponse>, ApiError> {
-    Err(ApiError::not_found("credentials are not supported on this platform"))
+    Err(ApiError::not_found(
+        "credentials are not supported on this platform",
+    ))
 }
 
 #[cfg(unix)]
@@ -1880,7 +1941,9 @@ async fn delete_user(
     _state: State<AppState>,
     _id: Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    Err(ApiError::not_found("credentials are not supported on this platform"))
+    Err(ApiError::not_found(
+        "credentials are not supported on this platform",
+    ))
 }
 
 #[cfg(unix)]
@@ -1915,7 +1978,12 @@ async fn verify_user(
         if let Some(id) = id_for_mark.as_deref() {
             let mut guard = state.inner.credentials.write().await;
             if let Some(file) = guard.as_mut() {
-                file.mark_verified(id, result.verified_at.unwrap_or_else(crate::credentials::unix_now_secs));
+                file.mark_verified(
+                    id,
+                    result
+                        .verified_at
+                        .unwrap_or_else(crate::credentials::unix_now_secs),
+                );
                 let _ = file.save(&state.inner.credentials_path);
             }
         }
@@ -1928,7 +1996,9 @@ async fn verify_user(
     _state: State<AppState>,
     _req: Json<UserVerifyRequest>,
 ) -> Result<Json<crate::credentials::VerifyResult>, ApiError> {
-    Err(ApiError::not_found("credentials are not supported on this platform"))
+    Err(ApiError::not_found(
+        "credentials are not supported on this platform",
+    ))
 }
 
 async fn get_platform(State(state): State<AppState>) -> Json<PlatformInfo> {

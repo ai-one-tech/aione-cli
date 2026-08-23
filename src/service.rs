@@ -240,6 +240,7 @@ WantedBy=default.target
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::path::Path;
 
         #[test]
         fn escapes_systemd_args() {

@@ -66,6 +66,9 @@ export function ActionCard({
   const { language, t } = useI18n()
   const status = run?.status ?? 'not_run'
   const isRunning = status === 'running'
+  // stopping 是一个用户已点 stop 但子进程尚未真正退出的中间态：停止按钮
+  // 应禁用以避免重复点击，运行按钮同理。
+  const isLive = isRunning || status === 'stopping'
   const liveLogs = run?.logs ?? []
   // Page size for "load older history" requests: use the same cap as the
   // live tail so each older chunk matches what the user can already see.
@@ -88,7 +91,7 @@ export function ActionCard({
     : liveLogs.slice(-pageSize)
   // 服务端在 snapshot / 每 5s heartbeat 帧里实时计算 uptime_secs，前端直接
   // 读取展示，避免本地 setInterval 驱动重渲染。
-  const runningForLabel = isRunning && typeof run?.uptime_secs === 'number'
+  const runningForLabel = isRunning && typeof run?.uptime_secs === 'number'  // 只在真正 running 时显示已运行秒数；stopping 下隐藏
     ? t('action.runningFor', {
         duration: formatDuration(run.uptime_secs * 1000, {
           days: t('action.duration.days'),
@@ -187,7 +190,7 @@ export function ActionCard({
               event.stopPropagation()
               onRun(action.id)
             }}
-            disabled={isRunning}
+            disabled={isLive}
           >
             <Play className="h-4 w-4" />
             {t('action.run')}
@@ -208,7 +211,7 @@ export function ActionCard({
               event.stopPropagation()
               if (run) onStop(run.id)
             }}
-            disabled={!isRunning || !run}
+            disabled={!isLive || !run}
           >
             <Square className="h-4 w-4" />
             {t('action.stop')}

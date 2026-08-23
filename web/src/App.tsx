@@ -43,6 +43,7 @@ import {
   ACTION_RUNS_QUERY_KEY,
   appendCreatedRunToCache,
   insertOptimisticRunningRun,
+  upsertRunByIdInCache,
 } from './lib/actionRunsCache'
 import {
   allRunsQueryKey,
@@ -214,6 +215,14 @@ export function App() {
               mutator(prev ?? []),
             )
           }
+          // 同步当前面板的派生 runsQuery 缓存（runsQueryKey(scope) ++
+          // sorted(scopeIds)）。WebSocket 收到的是全量增删日志事件，理应
+          // 反映在面板的 runsQuery.data 上；如果只写 scope slice，面板
+          // 组件拿到的还是上一次 fetch 的旧版，靠 invalidate 兜底又需要
+          // 等待下次切换 tab/动作重拉。
+          for (const key of [runsQueryKeyValue]) {
+            queryClient.setQueryData<ActionRun[]>(key, (prev) => mutator(prev ?? []))
+          }
         }
         switch (kind) {
           case 'status':
@@ -254,6 +263,33 @@ export function App() {
             // the persisted SQLite record if the user wants to inspect it.
             if (!runId) return
             writeAll((list) => list.filter((run) => run.id !== runId))
+            break
+          }
+          case 'op_stop_requested': {
+            // 点击 stop 后由 ActionRunManager::stop 主动发出的回执，告知
+            // 前端 stop API 已成功受理并已发信号。让所有 tab（包括同一 tab
+            // 里别的 panel 缓存的 ACTION_RUNS_QUERY_KEY / scope slice）立刻
+            // 把对应 run 标记为 stopping，避免依赖子进程真正终结带来的 status
+            // 帧（最快也要几百毫秒）。这个 transient 状态会被后续 spawn_waiter
+            // 推送的 status=stopped 帧覆盖。
+            if (!runId) return
+            writeAll((list) =>
+              list.map((run) =>
+                run.id === runId ? { ...run, status: 'stopping' as ActionRun['status'] } : run,
+              ),
+            )
+            break
+          }
+          case 'op_logs_cleared': {
+            // 点击清空日志后由 ActionRunManager::clear_logs 主动广播，使所有
+            // tab / panel 的 logs 缓存立即清零（无需 invalidate 重拉）。运行中
+            // 子进程后续真实日志稍后会继续 append。
+            if (!runId) return
+            writeAll((list) =>
+              list.map((run) =>
+                run.id === runId ? { ...run, logs: [] } : run,
+              ),
+            )
             break
           }
           case 'running_tick': {
@@ -835,7 +871,10 @@ export function App() {
         current && expandedActionIdRef.current === run.action_id ? run.id : current,
       )
       showToast('success', t('action.runStarted'))
-      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
+      // server 已返回权威 snapshot（含 logs=[]），立即同步进 cache，不依赖
+      // SSE 推 run_started 帧。同时把 runsQuery 的派生 cache 也写一遍，让
+      // `runs = runsQuery.data` 这条链路立即 pick up 新 run。
+      upsertRunByIdInCache(queryClient, run, [runsQueryKeyValue])
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.runFailed'))
@@ -846,8 +885,14 @@ export function App() {
 
   const stopMutation = useMutation({
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/stop`, { method: 'POST', body: JSON.stringify({}) }),
-    onSuccess: () => {
+    onSuccess: (snapshot, runId) => {
       showToast('success', t('action.runStopped'))
+      // server 也会通过 WebSocket 推 op_stop_requested；前端 onSuccess 先
+      // 把当前 run 的 status 标记为 'stopping'，让用户立刻看到反馈，避免
+      // 依赖子进程真正终结带来的 status=stopped 帧。
+      const next: ActionRun = { ...snapshot, status: 'stopping' as ActionRun['status'] }
+      upsertRunByIdInCache(queryClient, next, [runsQueryKeyValue])
+      // 兜底：等子进程真正终结后 invalidate 一次，确保 status 字段被权威值覆盖。
       queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
     },
     onError: (err) => {
@@ -865,7 +910,9 @@ export function App() {
       // 放大窗口如果正显示被重启的旧 run，跟随跳到新 run，避免新日志看不到
       setExpandedRunId((current) => (current === oldRunId ? run.id : current))
       showToast('success', t('action.runRestarted'))
-      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
+      // server 已返回新 run 的 snapshot，立即同步进 cache + 当前面板 cache，
+      // 不依赖 SSE 推 run_started 帧。
+      upsertRunByIdInCache(queryClient, run, [runsQueryKeyValue])
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.restartFailed'))
@@ -876,9 +923,20 @@ export function App() {
 
   const clearLogsMutation = useMutation({
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/clear-logs`, { method: 'POST', body: JSON.stringify({}) }),
-    onSuccess: () => {
+    onSuccess: (snapshot, runId) => {
       showToast('success', t('action.logsCleared'))
-      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
+      // server snapshot 携带 logs=[]，写入 ACTION_RUNS_QUERY_KEY / 当前面板
+      // 的派生 cache 即可立刻把面板上的日志清空。server 同时也会广播
+      // op_logs_cleared 给所有 tab，让其它打开同一页面的用户也立即看到清空。
+      if (snapshot.logs !== undefined) {
+        const clearedLogs = snapshot.logs as ActionRunEvent[]
+        const applyClear = (prev: ActionRun[] | undefined): ActionRun[] =>
+          (prev ?? []).map((run) =>
+            run.id === runId ? { ...run, logs: clearedLogs } : run,
+          )
+        queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, applyClear)
+        queryClient.setQueryData<ActionRun[]>(runsQueryKeyValue, applyClear)
+      }
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.clearLogsFailed'))
@@ -1060,12 +1118,6 @@ export function App() {
       .sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime())[0]
   }
 
-  // 顶部 tab 徽标用的"全局运行计数"。从 all-scope 缓存读，不依赖
-  // 当前面板的 useQuery——即使用户停留在 pm2/probe tab，右上角
-  // actions/term-grid 的数字也能随 SSE 实时更新。
-  const globalRuns = queryClient.getQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY) ?? []
-  const runningActionsCount = globalRuns.filter((run) => run.status === 'running' && !run.action_id.startsWith('term-grid:')).length
-  const runningTermGridCount = globalRuns.filter((run) => run.status === 'running' && run.action_id.startsWith('term-grid:')).length
 
   const expandedRun = runs.find((run) => run.id === expandedRunId)
   // 放大窗口需要 action 来支持 "运行" 按钮（重启/停止直接吃 run.id）
@@ -1074,7 +1126,6 @@ export function App() {
   useEffect(() => {
     expandedActionIdRef.current = expandedRun?.action_id ?? null
   }, [expandedRun])
-  const runningPm2Count = pm2Processes.filter((process) => process.status === 'online').length
   const pm2Statuses = useMemo(
     () => Array.from(new Set(pm2Processes.map((process) => process.status))).sort(),
     [pm2Processes],
@@ -1485,23 +1536,14 @@ export function App() {
               <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
             </div>
           <TabsList className="flex-1 justify-center">
-            <TabsTrigger active={currentModule === 'actions'} className="relative pr-6" onClick={() => selectPanel('actions')}>
+            <TabsTrigger active={currentModule === 'actions'} onClick={() => selectPanel('actions')}>
               {t('app.actions')}
-              <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-primary px-1 text-[11px] font-semibold leading-none text-primary-foreground">
-                {runningActionsCount}
-              </span>
             </TabsTrigger>
-            <TabsTrigger active={currentModule === 'pm2'} className="relative pr-6" onClick={() => selectPanel('pm2')}>
+            <TabsTrigger active={currentModule === 'pm2'} onClick={() => selectPanel('pm2')}>
               {t('app.pm2')}
-              <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-emerald-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-emerald-300 dark:text-slate-950">
-                {runningPm2Count}
-              </span>
             </TabsTrigger>
-            <TabsTrigger active={currentModule === 'termGrid'} className="relative pr-6" onClick={selectTermGridModule}>
+            <TabsTrigger active={currentModule === 'termGrid'} onClick={selectTermGridModule}>
               {t('app.termGrid')}
-              <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-cyan-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-cyan-300 dark:text-slate-950">
-                {runningTermGridCount}
-              </span>
             </TabsTrigger>
             <TabsTrigger active={currentModule === 'probe'} onClick={() => selectPanel('probe')}>
               {t('app.probe')}
@@ -1684,11 +1726,6 @@ export function App() {
               setError(null)
               setDeletingTermGridLink(link)
             }}
-            runningCountForLink={(linkId) =>
-              termGridActions
-                .filter((action) => action.id.startsWith(`term-grid:${linkId}:`))
-                .filter((action) => latestRun(action.id)?.status === 'running').length
-            }
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             actions={activeTermGridActions}

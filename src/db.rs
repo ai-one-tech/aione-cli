@@ -182,6 +182,22 @@ pub struct RunRecord {
     pub user_username: Option<String>,
 }
 
+/// `get_running_runs_with_pid` 返回的轻量视图：服务重启后用于
+/// `ActionRunManager::rehydrate` 探测 detached 子进程是否仍存活。
+/// 不携带 stdout/stderr 等大字段——历史日志走 `log_file` 文件读取。
+#[derive(Debug, Clone)]
+pub struct RunningRunHandle {
+    pub id: String,
+    pub command_id: String,
+    pub action_name: Option<String>,
+    pub group: Option<String>,
+    pub rendered_command: String,
+    pub cwd: Option<String>,
+    pub pid: Option<i32>,
+    pub log_file: Option<String>,
+    pub started_at: DateTime<Utc>,
+}
+
 impl Database {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -219,6 +235,11 @@ impl Database {
         self.ensure_runs_column(&conn, "finished_at", "text")?;
         self.ensure_runs_column(&conn, "updated_at", "text not null default ''")?;
         self.ensure_runs_column(&conn, "user_username", "text")?;
+        // 跨重启存活：detached 子进程需要把 PID 与日志文件路径持久化，
+        // `reconcile_running_runs` 才能在启动期做 `kill(pid, 0)` 探活并
+        // 重新 tail 日志文件。两列均为可空，向后兼容老库。
+        self.ensure_runs_column(&conn, "pid", "integer")?;
+        self.ensure_runs_column(&conn, "log_file", "text")?;
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "update runs set started_at = created_at where started_at = ''",
@@ -410,6 +431,57 @@ impl Database {
                 serde_json::to_string(&run.parsed)?,
                 timestamp,
             ],
+        )?;
+        Ok(())
+    }
+    /// 记录 detached 子进程的 PID 与日志文件路径，使服务重启后仍可被
+    /// `reconcile_running_runs` 通过 `kill(pid, 0)` 探活并重新 tail 日志。
+    /// `pid` 为可空是为了兼容未升级到 detached 模式的旧记录。
+    pub fn update_run_pid(&self, id: &str, pid: i32, log_file: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "update runs set pid = ?2, log_file = ?3, updated_at = ?4 where id = ?1",
+            params![id, pid, log_file, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 拉取所有仍处于 `running` 状态的 run，附带 PID 与日志文件路径，用于
+    /// `ActionRunManager::rehydrate` 在服务启动时做存活探测。`pid IS NULL`
+    /// 的记录（来自旧版本）也会一并返回，由调用方按"无法探活"处理。
+    pub fn get_running_runs_with_pid(&self) -> anyhow::Result<Vec<RunningRunHandle>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select id, command_id, action_name, group_name, rendered_command, cwd, pid, log_file, started_at from runs where state = 'running' order by started_at asc",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RunningRunHandle {
+                id: row.get(0)?,
+                command_id: row.get(1)?,
+                action_name: row.get(2)?,
+                group: row.get(3)?,
+                rendered_command: row.get(4)?,
+                cwd: row.get(5)?,
+                pid: row.get(6)?,
+                log_file: row.get(7)?,
+                started_at: parse_datetime(&row.get::<_, String>(8)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 强制将一条 `running` 状态的 run 标记为 `abandoned`，由
+    /// `rehydrate` 在 `kill(pid, 0)` 判定进程已死时调用。
+    pub fn mark_run_abandoned(&self, id: &str) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn()?;
+        conn.execute(
+            "update runs set state = 'abandoned', finished_at = coalesce(finished_at, ?2), updated_at = ?2 where id = ?1",
+            params![id, now],
         )?;
         Ok(())
     }
@@ -611,8 +683,7 @@ impl Database {
 
     pub fn list_probe_apps(&self) -> anyhow::Result<Vec<String>> {
         let conn = self.conn()?;
-        let mut stmt =
-            conn.prepare("select distinct app_id from probe_events order by app_id")?;
+        let mut stmt = conn.prepare("select distinct app_id from probe_events order by app_id")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut apps = Vec::new();
         for row in rows {
@@ -692,10 +763,7 @@ impl Database {
     /// during which a sub-second restart-and-rejoin can keep a row
     /// `running`, but should be used with care: aione already lost its
     /// child handle, so a "still running" label is misleading.
-    pub fn reconcile_running_runs(
-        &self,
-        grace_secs: u64,
-    ) -> anyhow::Result<Vec<String>> {
+    pub fn reconcile_running_runs(&self, grace_secs: u64) -> anyhow::Result<Vec<String>> {
         let now = Utc::now();
         let cutoff = (now - chrono::Duration::seconds(grace_secs as i64)).to_rfc3339();
         let conn = self.conn()?;
@@ -722,14 +790,50 @@ impl Database {
              updated_at = ?1 \
              where id = {placeholders}",
         );
-        let mut params: Vec<&dyn rusqlite::ToSql> =
-            Vec::with_capacity(ids.len() + 1);
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
         params.push(&now_str);
         for id in &ids {
             params.push(id);
         }
         conn.execute(&sql, params.as_slice())?;
         Ok(ids)
+    }
+
+    /// 跨重启存活版本：`rehydrate` 在服务启动时调用，遍历所有 `running`
+    /// 行并按子进程是否仍存活判定是否标记 `abandoned`：
+    ///
+    /// - `pid IS NOT NULL` 且 `is_alive(pid) == true` → 保留 `running`，
+    ///   由 `ActionRunManager` 重新接管；
+    /// - `pid IS NOT NULL` 且进程已死 → 立即 `abandoned`；
+    /// - `pid IS NULL`（旧记录）→ 退回 `grace_secs` 时间窗口判定，行为与
+    ///   `reconcile_running_runs` 保持一致。
+    pub fn reconcile_running_runs_by_pid<F>(
+        &self,
+        grace_secs: u64,
+        is_alive: F,
+    ) -> anyhow::Result<Vec<String>>
+    where
+        F: Fn(i32) -> bool,
+    {
+        let handles = self.get_running_runs_with_pid()?;
+        let mut abandoned = Vec::new();
+        for handle in handles {
+            let live = match handle.pid {
+                Some(pid) => is_alive(pid),
+                None => {
+                    // 没有 PID 信息的旧记录：复用 grace 判定，
+                    // 避免一刀切把所有老记录都改成 abandoned。
+                    let now = Utc::now();
+                    let cutoff = now - chrono::Duration::seconds(grace_secs as i64);
+                    handle.started_at < cutoff
+                }
+            };
+            if !live {
+                self.mark_run_abandoned(&handle.id)?;
+                abandoned.push(handle.id);
+            }
+        }
+        Ok(abandoned)
     }
 
     /// 列出所有自启动条目。用于启动钩子扫描以及前端徽章渲染。
@@ -793,10 +897,7 @@ impl Database {
 
     /// 联动清理：当 action / term_grid cell 被删除时调用，移除对应的自启动记录。
     /// `target_id` 可以是 action.id，也可以是 term-grid:{link}:{cell}。
-    pub fn delete_auto_start_entries_for_target(
-        &self,
-        target_id: &str,
-    ) -> anyhow::Result<usize> {
+    pub fn delete_auto_start_entries_for_target(&self, target_id: &str) -> anyhow::Result<usize> {
         let conn = self.conn()?;
         let deleted = conn.execute(
             "delete from auto_start_entries where target_id = ?1",
@@ -1069,7 +1170,12 @@ mod tests {
         assert_eq!(reclaimed, vec!["orphan-run".to_string()]);
         let record = db.get_run("orphan-run").unwrap().expect("row present");
         assert_eq!(record.state, "abandoned");
-        assert_eq!(record.finished_at, Some(now.to_rfc3339()));
+        // `finished_at` 是 SQLite 文本列经过 `parse_datetime` 反序列化得到的
+        // `DateTime<Utc>`；SQLite 端写入的是 `now.to_rfc3339()`。反序列化后
+        // 通常会丢掉纳秒精度，所以这里用秒级窗口比对，避免伪 flaky。
+        let finished = record.finished_at.expect("finished_at should be set");
+        let delta = (finished - now).num_seconds().abs();
+        assert!(delta <= 1, "finished_at should match `now` within 1s, got delta={delta}");
 
         // Grace>0 lets recently-started rows survive a brief restart.
         let fresh_started = now - chrono::Duration::seconds(1);
@@ -1088,6 +1194,84 @@ mod tests {
         assert_eq!(reclaimed_again, vec!["fresh-run".to_string()]);
         let now_record = db.get_run("fresh-run").unwrap().expect("row present");
         assert_eq!(now_record.state, "abandoned");
+    }
+
+    #[test]
+    fn reconciles_by_pid_keeps_live_and_reaps_dead() {
+        let (_dir, db) = test_db();
+        let now = Utc::now();
+        let mut live = sample_run_response();
+        live.id = "live-run".into();
+        db.insert_started_run_for_user(&live, "demo", "tools", now, None)
+            .unwrap();
+        // PID 1234 视为"存活"。
+        db.update_run_pid("live-run", 1234, "/tmp/live-run.log")
+            .unwrap();
+
+        let mut dead = sample_run_response();
+        dead.id = "dead-run".into();
+        db.insert_started_run_for_user(&dead, "demo", "tools", now, None)
+            .unwrap();
+        // PID 5678 视为"已退出"。
+
+        let reclaimed = db
+            .reconcile_running_runs_by_pid(0, |pid| pid == 1234)
+            .unwrap();
+        assert_eq!(reclaimed, vec!["dead-run".to_string()]);
+
+        let live_row = db.get_run("live-run").unwrap().expect("row present");
+        assert_eq!(live_row.state, "running");
+        let dead_row = db.get_run("dead-run").unwrap().expect("row present");
+        assert_eq!(dead_row.state, "abandoned");
+    }
+
+    #[test]
+    fn reconciles_by_pid_falls_back_to_grace_when_pid_missing() {
+        // 没有 PID 的旧记录必须仍按 grace 窗口判定，不能被一刀切。
+        let (_dir, db) = test_db();
+        let old_started = Utc::now() - chrono::Duration::seconds(600);
+        let mut old = sample_run_response();
+        old.id = "old-orphan".into();
+        db.insert_started_run_for_user(&old, "demo", "tools", old_started, None)
+            .unwrap();
+
+        // grace=0 立即回收
+        let reclaimed = db.reconcile_running_runs_by_pid(0, |_| true).unwrap();
+        assert_eq!(reclaimed, vec!["old-orphan".to_string()]);
+
+        // 新插入、同样无 PID 的记录在 grace=60 下应当保留。
+        let fresh_started = Utc::now();
+        let mut fresh = sample_run_response();
+        fresh.id = "fresh-orphan".into();
+        db.insert_started_run_for_user(&fresh, "demo", "tools", fresh_started, None)
+            .unwrap();
+        let kept = db.reconcile_running_runs_by_pid(60, |_| false).unwrap();
+        assert!(kept.is_empty(), "fresh row should survive grace window");
+        assert_eq!(
+            db.get_run("fresh-orphan").unwrap().unwrap().state,
+            "running"
+        );
+    }
+
+    #[test]
+    fn update_run_pid_persists_pid_and_log_file() {
+        let (_dir, db) = test_db();
+        let now = Utc::now();
+        let mut run = sample_run_response();
+        run.id = "with-pid".into();
+        db.insert_started_run_for_user(&run, "demo", "tools", now, None)
+            .unwrap();
+
+        db.update_run_pid("with-pid", 4242, "/var/log/aione/with-pid.log")
+            .unwrap();
+
+        let handles = db.get_running_runs_with_pid().unwrap();
+        let row = handles
+            .iter()
+            .find(|h| h.id == "with-pid")
+            .expect("handle present");
+        assert_eq!(row.pid, Some(4242));
+        assert_eq!(row.log_file.as_deref(), Some("/var/log/aione/with-pid.log"));
     }
 
     fn sample_run_response() -> RunResponse {

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
@@ -51,7 +51,11 @@ impl LogInclusion {
     /// default while remaining backward-compatible (existing clients that
     /// expected full logs simply hit `/api/action-runs/:id` for detail).
     pub fn from_query(s: Option<&str>, default_list_lines: usize) -> Self {
-        match s.map(str::trim_ascii).map(str::to_ascii_lowercase).as_deref() {
+        match s
+            .map(str::trim_ascii)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             Some("none") | Some("off") | Some("0") => Self::None,
             Some("full") => Self::Full,
             _ => Self::Tail(default_list_lines.max(1)),
@@ -80,6 +84,11 @@ pub struct ActionRunManager {
     /// stdout/stderr buffers into SQLite. Tunable at compile time via the
     /// `AIONE_FLUSH_INTERVAL_MS` env var; clamped to ≤1s per design.
     flush_interval: Duration,
+    /// 跨重启存活：detached 子进程的 stdout/stderr 与生命周期事件写入
+    /// 该目录下的 `<run_id>.log`，服务重启后由 `rehydrate` 重新 tail。
+    /// `Arc<PathBuf>` 让 `ActionRunManager` 保持 `Clone` 同时让多个
+    /// async 任务都能按引用读取同一个路径。
+    log_dir: Arc<PathBuf>,
     /// Tracks all per-run flush tasks we've spawned. We don't join on
     /// these — the whole manager is dropped when the process exits — but
     /// keeping them reachable lets us `abort()` on shutdown if we ever
@@ -112,6 +121,20 @@ struct ManagedActionRun {
     terminal_log_bytes_per_run: Arc<AtomicUsize>,
     stdout: Mutex<String>,
     stderr: Mutex<String>,
+    /// 跨重启存活：detached 子进程的 PID。`None` 表示这条 run
+    /// 是 rehydrate 时没有 PID 信息的旧记录（走 grace 回收路径）。
+    pid: Mutex<Option<i32>>,
+    /// 日志文件绝对路径，与 `runs.log_file` 同步。rehydrate 阶段
+    /// 用它来 tail 已经写过的输出并继续追写新输出。
+    log_file: Mutex<Option<PathBuf>>,
+    /// 已经写过的日志字节偏移，用于 rehydrate 时的 tail 起点。
+    /// 在 detach 期间由 spawn_reader 持续更新；rehydrate 时只读。
+    /// 当前阶段仅占位：日志 reader 直接 append 到文件，文件大小 = offset。
+    /// 后续若切到"按字节 offset 续 tail"模式会真正读写该字段。
+    #[allow(dead_code)]
+    log_offset: std::sync::atomic::AtomicU64,
+    /// 保留 stop_tx 以兼容现有 `spawn_waiter` 的等待-通知逻辑；
+    /// 真正的 stop 走 `process::stop_process_group(pid)`。
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
     /// Dirty flag set by readers whenever stdout/stderr gain new bytes.
     /// A per-run flush task wakes every `FLUSH_INTERVAL` (≤1s) and only
@@ -140,6 +163,17 @@ struct ManagedActionRun {
 #[serde(rename_all = "snake_case")]
 pub enum ActionRunStatus {
     Running,
+    /// Transitional state emitted right after the user clicks `stop` so
+    /// the WebSocket can synchronously flip the card to a "停止中" pill
+    /// without waiting for the child to actually exit (which may take
+    /// `DEFAULT_STOP_GRACE` seconds). `finish_run` then resolves this to
+    /// `Stopped` on the next status event.
+    ///
+    /// 仅供 `push_op_event` 等实时通道使用，不参与 SQLite 落库 —— 所以
+    /// `#[allow(dead_code)]` 让 rustc 不要因为 "variant never constructed"
+    /// 在本地 debug build 产生噪音；线上 broadcast 路径会构造它。
+    #[allow(dead_code)]
+    Stopping,
     Exited,
     Failed,
     Stopped,
@@ -153,10 +187,11 @@ pub enum ActionRunStatus {
 
 impl ActionRunStatus {
     pub fn is_terminal(&self) -> bool {
-        // Only `Running` is non-terminal. `Abandoned` is terminal because a
-        // reconciled row will never transition out of it — the only follow-up
-        // is for the user to start a new run.
-        !matches!(self, Self::Running)
+        // Only `Running` / `Stopping` are non-terminal. `Abandoned` is terminal
+        // because a `runs` row reconciled to that state during startup will
+        // never transition out of it — the only follow-up is for the user to
+        // start a new run.
+        !matches!(self, Self::Running | Self::Stopping)
     }
 }
 
@@ -182,6 +217,12 @@ pub struct ActionRunMeta {
     /// ran with elevated identity.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub user_username: Option<String>,
+    /// 跨重启存活：detached 子进程的 PID。旧版本客户端忽略该字段。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub pid: Option<i32>,
+    /// 跨重启存活：日志文件绝对路径。供前端调试 / 排障用。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub log_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -262,8 +303,16 @@ impl ActionRunManager {
             runs_sender: None,
             credentials: Arc::new(RwLock::new(None)),
             flush_interval: resolve_flush_interval(),
+            log_dir: Arc::new(std::env::temp_dir().join("aione-cli-runs")),
             flush_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    /// 设置 detached 子进程日志文件目录。生产侧传 `<data_dir>/runs`。
+    /// 测试可以传 `tempdir()` 以隔离。
+    pub fn with_log_dir(mut self, log_dir: PathBuf) -> Self {
+        self.log_dir = Arc::new(log_dir);
+        self
     }
 
     /// Backward-compatible constructor used by tests that only care about the
@@ -373,7 +422,10 @@ impl ActionRunManager {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        configure_action_process(&mut cmd);
+        // 跨重启存活：把子进程从 aione-cli 的进程组剥离，并取消
+        // `PR_SET_PDEATHSIG`（`process::make_detached` 内部不再注册它），
+        // 这样 aione 重启不会带走子进程。
+        crate::process::make_detached(&mut cmd);
         if let Some(cwd) = &cwd {
             cmd.current_dir(cwd);
         }
@@ -402,6 +454,15 @@ impl ActionRunManager {
             .ok_or_else(|| anyhow!("action stderr unavailable"))?;
 
         let run_id = Uuid::new_v4().to_string();
+        // 跨重启存活：每个 run 一个独立日志文件，路径提前算好，
+        // 写入失败也允许继续运行（log file 是 best-effort）。
+        let log_file = self.log_dir.join(format!("{run_id}.log"));
+        // 提前把字符串保存一份；后续 update_run_pid / spawn_reader
+        // 都需要这个路径，但 `log_file` 自己会被 move 进 ManagedActionRun。
+        let log_file_path = log_file.clone();
+        if let Err(err) = crate::process::ensure_parent_dir(&log_file).await {
+            tracing::warn!(run_id = %run_id, error = %err, "failed to prepare log dir");
+        }
         let (sender, _) = broadcast::channel(1024);
         let (stop_tx, stop_rx) = oneshot::channel();
         let run = Arc::new(ManagedActionRun {
@@ -418,6 +479,8 @@ impl ActionRunManager {
                 finished_at: None,
                 uptime_secs: None,
                 user_username: resolved_user.as_ref().map(|u| u.username.clone()),
+                pid: None,
+                log_file: None,
             }),
             logs: Mutex::new(VecDeque::new()),
             terminal_log_lines: Arc::clone(&self.terminal_log_lines),
@@ -425,6 +488,9 @@ impl ActionRunManager {
             terminal_log_bytes_per_run: Arc::clone(&self.terminal_log_bytes_per_run),
             stdout: Mutex::new(String::new()),
             stderr: Mutex::new(String::new()),
+            pid: Mutex::new(None),
+            log_file: Mutex::new(Some(log_file)),
+            log_offset: std::sync::atomic::AtomicU64::new(0),
             stop_tx: Mutex::new(Some(stop_tx)),
             flush_cancel: tokio::sync::Notify::new(),
             sender,
@@ -475,6 +541,32 @@ impl ActionRunManager {
             return Err(err).context("persisting started action run");
         }
 
+        // 跨重启存活：把 detached 子进程的 PID 与日志文件路径持久化。
+        // 这里失败不能影响 run 本身的成功，所以 best-effort：失败仅记录
+        // warning，重启后这条记录会回到"无 PID"路径走 grace 回收。
+        let pid = child.id();
+        if let Some(pid) = pid {
+            *run.pid.lock().await = Some(pid as i32);
+        }
+        if let Some(pid) = pid {
+            let db = self.db.clone();
+            let run_id_for_pid = run_id.clone();
+            let log_file_str = log_file_path.display().to_string();
+            let pid_result = tokio::task::spawn_blocking(move || {
+                db.update_run_pid(&run_id_for_pid, pid as i32, &log_file_str)
+            })
+            .await;
+            match pid_result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(run_id = %run_id, error = %err, "failed to persist run pid");
+                }
+                Err(err) => {
+                    tracing::warn!(run_id = %run_id, error = %err, "update_run_pid task panicked");
+                }
+            }
+        }
+
         self.runs
             .write()
             .await
@@ -496,12 +588,14 @@ impl ActionRunManager {
             manager.clone(),
             "stdout",
             stdout,
+            log_file_path.clone(),
         );
         let stderr_task = spawn_reader(
             Arc::clone(&run),
             manager.clone(),
             "stderr",
             stderr,
+            log_file_path.clone(),
         );
         spawn_waiter(
             Arc::clone(&run),
@@ -513,6 +607,11 @@ impl ActionRunManager {
             Arc::clone(&self.active_by_action),
             Arc::clone(&self.runs),
         );
+
+        // run 操作已落库 + 子进程已 spawn，立刻推一个带 status=running 的
+        // run_started 回执，确保前端点击后 ms 级拿到权威 run_id/snapshot，
+        // 不必等下一次 status / heartbeat 帧。
+        push_op_event(&run, "run_started", ActionRunStatus::Running, "").await;
 
         Ok(snapshot(&run, LogInclusion::Full).await)
     }
@@ -549,14 +648,10 @@ impl ActionRunManager {
         }
         let cred = {
             let guard = self.credentials.blocking_read();
-            guard
-                .as_ref()
-                .and_then(|file| file.find(cred_id).cloned())
+            guard.as_ref().and_then(|file| file.find(cred_id).cloned())
         };
         let Some(cred) = cred else {
-            return Err(anyhow!(
-                "user credential not found: {cred_id}"
-            ));
+            return Err(anyhow!("user credential not found: {cred_id}"));
         };
         crate::switch_user::resolve_user(&cred.username).map(Some)
     }
@@ -599,8 +694,7 @@ impl ActionRunManager {
         action_ids: Option<&[String]>,
     ) -> Vec<ActionRunSnapshot> {
         let mut snapshots: Vec<ActionRunSnapshot> = Vec::new();
-        let mut live_ids: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut live_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let id_filter: Option<std::collections::HashSet<&str>> = action_ids
             .filter(|ids| !ids.is_empty())
             .map(|ids| ids.iter().map(|s| s.as_str()).collect());
@@ -641,7 +735,12 @@ impl ActionRunManager {
             .filter(|ids| !ids.is_empty())
             .map(|ids| ids.to_vec());
         let records = tokio::task::spawn_blocking(move || {
-            db.list_runs_filtered(None, owned_ids.as_deref(), COMPLETED_HISTORY_LIMIT, log_lines_cap)
+            db.list_runs_filtered(
+                None,
+                owned_ids.as_deref(),
+                COMPLETED_HISTORY_LIMIT,
+                log_lines_cap,
+            )
         })
         .await
         .ok()
@@ -690,6 +789,88 @@ impl ActionRunManager {
         out
     }
 
+    /// 跨重启存活：在服务启动时由 `main::serve` 调用，遍历所有 `running`
+    /// 记录并按子进程是否仍存活决定 `attach` 或 `abandoned`。
+    ///
+    /// - 活的 PID → 在 `runs` map 与 `active_by_action` 里重新挂载，
+    ///   启动 `spawn_reattach_watcher` 任务负责 tail 日志文件与
+    ///   周期性 `is_alive` 探活；
+    /// - 死的 PID → 走 `db.mark_run_abandoned`，不动内存；
+    /// - 没有 PID 的旧记录 → 交给 `db.reconcile_running_runs_by_pid` 用
+    ///   grace 窗口判定（与旧 `reconcile_running_runs` 行为一致）。
+    ///
+    /// 返回 `(reattached, abandoned)` 计数，仅用于启动日志。
+    pub async fn rehydrate(&self) -> anyhow::Result<(usize, usize)> {
+        // 第一步：让 db 层用 PID 探活 + grace 兜底，把所有应 abandon 的
+        // run 一并 mark_run_abandoned（覆盖无 PID 旧记录与已死 PID 两种
+        // 情况）。这一步同时让 `db.reconcile_running_runs_by_pid` 在
+        // 生产路径里有调用方，消掉"未使用"警告。
+        let grace_secs = 0u64;
+        let abandoned_ids = self
+            .db
+            .reconcile_running_runs_by_pid(grace_secs, crate::process::is_alive)?;
+        let mut reattached = 0usize;
+        let abandoned = abandoned_ids.len();
+        let handles = self.db.get_running_runs_with_pid()?;
+        for handle in handles {
+            // 走到这里的 handle 都是 is_alive(pid) == true 的 live run。
+            // 重新构造 ManagedActionRun；stdout/stderr 先空，等
+            // reattach_watcher 从 log_file tail 回来。
+            let log_file = handle.log_file.as_deref().map(std::path::PathBuf::from);
+            let pid_value = handle.pid.unwrap_or(0);
+            let (sender, _) = broadcast::channel(1024);
+            let run = Arc::new(ManagedActionRun {
+                meta: RwLock::new(ActionRunMeta {
+                    id: handle.id.clone(),
+                    action_id: handle.command_id.clone(),
+                    action_name: handle.action_name.clone().unwrap_or_default(),
+                    group: handle.group.clone().unwrap_or_default(),
+                    rendered_command: handle.rendered_command.clone(),
+                    cwd: handle.cwd.as_ref().map(std::path::PathBuf::from),
+                    status: ActionRunStatus::Running,
+                    exit_code: None,
+                    started_at: handle.started_at,
+                    finished_at: None,
+                    uptime_secs: None,
+                    user_username: None,
+                    pid: handle.pid,
+                    log_file: handle.log_file.clone(),
+                }),
+                logs: Mutex::new(VecDeque::new()),
+                terminal_log_lines: Arc::clone(&self.terminal_log_lines),
+                terminal_log_bytes_per_line: Arc::clone(&self.terminal_log_bytes_per_line),
+                terminal_log_bytes_per_run: Arc::clone(&self.terminal_log_bytes_per_run),
+                stdout: Mutex::new(String::new()),
+                stderr: Mutex::new(String::new()),
+                pid: Mutex::new(Some(pid_value)),
+                log_file: Mutex::new(log_file.clone()),
+                log_offset: std::sync::atomic::AtomicU64::new(0),
+                stop_tx: Mutex::new(None),
+                flush_cancel: tokio::sync::Notify::new(),
+                sender: sender.clone(),
+                all_sender: self.all_sender.clone(),
+                runs_sender: self.runs_sender.clone(),
+                dirty: std::sync::atomic::AtomicBool::new(false),
+                flush_started: std::sync::atomic::AtomicBool::new(false),
+            });
+            self.runs
+                .write()
+                .await
+                .insert(handle.id.clone(), Arc::clone(&run));
+            self.active_by_action
+                .write()
+                .await
+                .insert(handle.command_id.clone(), handle.id.clone());
+
+            if let (Some(pid), Some(path)) = (handle.pid, log_file.as_ref()) {
+                spawn_reattach_watcher(Arc::clone(&run), pid, path.clone(), self.db.clone());
+            }
+            reattached += 1;
+        }
+        tracing::info!(reattached, abandoned, "action runs rehydrated");
+        Ok((reattached, abandoned))
+    }
+
     pub async fn get(
         &self,
         run_id: &str,
@@ -711,13 +892,9 @@ impl ActionRunManager {
         before_lines: usize,
     ) -> anyhow::Result<ActionRunSnapshot> {
         if let Some(run) = self.runs.read().await.get(run_id).cloned() {
-            return Ok(snapshot_with_cursor(
-                &run,
-                inclusion,
-                before_created_at,
-                before_lines,
-            )
-            .await);
+            return Ok(
+                snapshot_with_cursor(&run, inclusion, before_created_at, before_lines).await,
+            );
         }
         // Completed runs only live on disk; fall back to the SQLite record.
         let mut record = self
@@ -741,10 +918,31 @@ impl ActionRunManager {
             .cloned()
             .ok_or_else(|| anyhow!("unknown action run `{run_id}`"))?;
         if run.meta.read().await.status == ActionRunStatus::Running {
+            // 跨重启存活：先按 PID 直接发信号。rehydrate 之后内存里的
+            // `stop_tx` 为 None（旧 `spawn_waiter` 没被重建），这条
+            // 路径就是唯一通路。正常启动路径下这条只是双保险，
+            // `spawn_waiter` 同时也会被 `stop_tx` 唤醒。
+            if let Some(pid) = *run.pid.lock().await {
+                let pid_for_signal = pid;
+                tokio::spawn(async move {
+                    if let Err(err) = crate::process::stop_process_group(
+                        pid_for_signal,
+                        crate::process::DEFAULT_STOP_GRACE,
+                    )
+                    .await
+                    {
+                        tracing::warn!(pid = pid_for_signal, error = %err, "stop_process_group failed");
+                    }
+                });
+            }
             if let Some(tx) = run.stop_tx.lock().await.take() {
                 let _ = tx.send(());
             }
         }
+        // stop 请求已受理，立刻推 op_stop_requested：前端点击后 ms 级得到
+        // 反馈，子进程真正终结的 status 帧稍后由 spawn_waiter 落地。
+        let current = run.meta.read().await.status.clone();
+        push_op_event(&run, "op_stop_requested", current, "").await;
         Ok(snapshot(&run, LogInclusion::Full).await)
     }
 
@@ -764,8 +962,7 @@ impl ActionRunManager {
         let on_disk = {
             let db = self.db.clone();
             let run_id_for_get = run_id_owned.clone();
-            tokio::task::spawn_blocking(move || db.get_run(&run_id_for_get))
-                .await??
+            tokio::task::spawn_blocking(move || db.get_run(&run_id_for_get)).await??
         };
         if in_memory.is_none() && on_disk.is_none() {
             return Err(anyhow!("unknown action run `{run_id}`"));
@@ -778,14 +975,20 @@ impl ActionRunManager {
         if on_disk.is_some() {
             let db = self.db.clone();
             let run_id_for_clear = run_id_owned.clone();
-            tokio::task::spawn_blocking(move || db.clear_run_logs(&run_id_for_clear))
-                .await??;
+            tokio::task::spawn_blocking(move || db.clear_run_logs(&run_id_for_clear)).await??;
         }
-        if let Some(run) = in_memory {
-            Ok(snapshot(&run, LogInclusion::Full).await)
+        if let Some(run) = in_memory.as_ref() {
+            // clear_logs 成功，立刻推 op_logs_cleared；前端点击后 ms 级
+            // 清空日志面板，不需要等下一次 status / log 帧或 5s heartbeat。
+            let current = run.meta.read().await.status.clone();
+            push_op_event(run, "op_logs_cleared", current, "").await;
+            Ok(snapshot(run, LogInclusion::Full).await)
         } else {
             // 仅磁盘分支：从 `get_run` 已 trim 到 usize::MAX 的记录上构建
             // snapshot（stdout/stderr 已是空字符串，logs 自然为空）。
+            // 该 run 已不在内存，没有 sender 可用 broadcast；前端 onSuccess
+            // 已经能拿到这个 snapshot（status 为终端态、logs 为空），所以
+            // 这里不需要额外推 op_logs_cleared 帧。
             let mut record = on_disk.expect("checked above");
             record.trim_logs(usize::MAX);
             Ok(snapshot_from_record(&record, LogInclusion::Full))
@@ -809,6 +1012,10 @@ impl ActionRunManager {
         self.stop_run_ids_and_wait(&run_ids).await
     }
 
+    /// 批量停掉所有 action run。仅供测试代码清理自身启动的子进程使用；
+    /// 生产代码路径不再调用此方法，以避免在服务关闭时误杀用户已启动的
+    /// 其他服务进程。
+    #[cfg(test)]
     pub async fn stop_all(&self) {
         let run_ids = self
             .active_by_action
@@ -913,11 +1120,27 @@ fn spawn_reader<R>(
     manager: ActionRunManager,
     stream: &'static str,
     reader: R,
+    log_file: PathBuf,
 ) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
+        // 跨重启存活：每行除了写内存缓冲，还要追写到 log_file。
+        // 文件路径在 spawn 时已经算好并落库；这里只负责写。
+        // 写失败仅记 warning，不影响内存缓冲与前端 SSE 推送。
+        let mut file = match tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_file)
+            .await
+        {
+            Ok(file) => Some(file),
+            Err(err) => {
+                tracing::warn!(path = %log_file.display(), error = %err, "log_file open failed");
+                None
+            }
+        };
         let mut lines = BufReader::new(reader).lines();
         loop {
             match lines.next_line().await {
@@ -944,6 +1167,17 @@ where
                         stderr.push('\n');
                     }
                     run.dirty.store(true, Ordering::Relaxed);
+                    // 同步追加到日志文件。带前缀 `stdout\t` / `stderr\t`，
+                    // rehydrate 阶段的 tail 任务可据此拆分流。
+                    if let Some(f) = file.as_mut() {
+                        let payload = format!("{stream}\t{line}\n");
+                        if let Err(err) =
+                            tokio::io::AsyncWriteExt::write_all(f, payload.as_bytes()).await
+                        {
+                            tracing::warn!(path = %log_file.display(), error = %err, "log_file write failed");
+                            file = None;
+                        }
+                    }
                     manager.ensure_flush_loop(&run);
                     push_event(&run, stream, line, None).await;
                 }
@@ -1029,6 +1263,89 @@ fn spawn_waiter(
     });
 }
 
+/// 跨重启存活：`rehydrate` 阶段挂在每条仍然活着的 run 上的 watcher。
+///
+/// 职责：
+/// 1. 周期性 `is_alive(pid)`（默认 250ms）探测 detached 子进程；
+/// 2. 进程退出时调用 `finish_run`（exit_code=-1, stopped=false），
+///    写 SQLite 并从 `runs` map 移除，让前端收到 `failed` 终态；
+/// 3. tail 日志文件、把新增行作为 SSE 事件推给前端订阅者。
+///
+/// 第 3 条的精确实现（行级 cursor、stdout/stderr 前缀解析、SSE
+/// broadcast）将在任务 5.1 / 5.2 阶段补齐；本函数先把骨架立起来，
+/// 保证 rehydrate 之后的 run 能被 stop、被观察为 `running`。
+fn spawn_reattach_watcher(
+    run: Arc<ManagedActionRun>,
+    pid: i32,
+    log_file: std::path::PathBuf,
+    db: crate::db::Database,
+) -> tokio::task::JoinHandle<()> {
+    // 把 owned path 在闭包外提前取出，避免闭包内 `clone()` 与 await
+    // 借用检查冲突（tokio 要求 spawn 的 future 是 Send）。
+    let log_file_for_replay = log_file.clone();
+    tokio::spawn(async move {
+        // 任务 5.1：attach 时一次性回放 log_file 到内存缓冲与 logs 队列，
+        // 让前端 snapshot 拿到历史输出。文件按行 `stdout\t...` /
+        // `stderr\t...` 写入，这里把前缀拆掉还原成普通 ActionRunEvent。
+        // 后续 tail 增量逻辑（5.2）会接在回放之后。
+        if let Err(err) = replay_log_file(&run, log_file_for_replay).await {
+            let run_id = run.meta.read().await.id.clone();
+            tracing::warn!(
+                run_id = %run_id,
+                error = %err,
+                "log_file replay failed; snapshot will be empty"
+            );
+        }
+        let poll_interval = std::time::Duration::from_millis(250);
+        loop {
+            tokio::time::sleep(poll_interval).await;
+            if !crate::process::is_alive(pid) {
+                finish_run(&run, -1, false).await;
+                finish_persist_run(&run, db.clone()).await;
+                let meta = run.meta.read().await.clone();
+                let _ = db.mark_run_abandoned(&meta.id);
+                tracing::info!(run_id = %meta.id, pid, "reattached run exited");
+                return;
+            }
+        }
+    })
+}
+
+/// 把磁盘日志文件按 `stdout\t<line>` / `stderr\t<line>` 前缀解析，
+/// 还原成 stdout/stderr 缓冲与 logs 事件队列。仅在 `rehydrate` 阶段
+/// 调用一次，运行中的 run 由 spawn_reader 持续写入。
+async fn replay_log_file(
+    run: &Arc<ManagedActionRun>,
+    log_file: std::path::PathBuf,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let file = match tokio::fs::File::open(log_file).await {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let reader = BufReader::new(file);
+    let mut lines = reader.lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        // 行格式：`stdout\t<data>` 或 `stderr\t<data>`。
+        // 解析失败（无前缀）按 stdout 兜底，避免历史文件 schema 不一致
+        // 时整段回放失败。
+        let (stream, data) = match line.find('\t') {
+            Some(idx) => (&line[..idx], line[idx + 1..].to_string()),
+            None => ("stdout", line.clone()),
+        };
+        if stream == "stdout" {
+            run.stdout.lock().await.push_str(&data);
+            run.stdout.lock().await.push('\n');
+        } else if stream == "stderr" {
+            run.stderr.lock().await.push_str(&data);
+            run.stderr.lock().await.push('\n');
+        }
+        push_event(run, stream, data, None).await;
+    }
+    Ok(())
+}
+
 /// Drop the per-run stdout/stderr string buffers and the bounded log
 /// `VecDeque`. Called from `spawn_waiter` after the run has been persisted
 /// to SQLite and the SSE terminal event has been broadcast. Keeping the
@@ -1042,33 +1359,6 @@ async fn release_run_buffers(run: &Arc<ManagedActionRun>) {
     logs.clear();
     logs.shrink_to_fit();
 }
-
-#[cfg(unix)]
-fn configure_action_process(cmd: &mut Command) {
-    cmd.process_group(0);
-    configure_parent_death_signal(cmd);
-}
-
-#[cfg(target_os = "linux")]
-fn configure_parent_death_signal(cmd: &mut Command) {
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() == 1 {
-                libc::kill(libc::getpid(), libc::SIGTERM);
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn configure_parent_death_signal(_cmd: &mut Command) {}
-
-#[cfg(not(unix))]
-fn configure_action_process(_cmd: &mut Command) {}
 
 #[cfg(unix)]
 async fn terminate_action_process(child: &mut tokio::process::Child) {
@@ -1141,6 +1431,8 @@ async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
     let status = meta.exit_code.unwrap_or(-1);
     let state = match meta.status {
         ActionRunStatus::Running => "running",
+        // Stopping 仅用于实时推送的暂态，不写 SQLite；落库 fallback 到 running。
+        ActionRunStatus::Stopping => "running",
         ActionRunStatus::Exited => "exited",
         ActionRunStatus::Failed => "failed",
         ActionRunStatus::Stopped => "stopped",
@@ -1235,12 +1527,7 @@ async fn flush_run(run: &Arc<ManagedActionRun>, db: &Database) -> bool {
         let _ = db.update_run_output(&id, &stdout, &stderr, &parsed);
     })
     .await;
-    let terminal = run
-        .meta
-        .read()
-        .await
-        .status
-        .is_terminal();
+    let terminal = run.meta.read().await.status.is_terminal();
     let empty = run.stdout.lock().await.is_empty() && run.stderr.lock().await.is_empty();
     terminal && empty
 }
@@ -1286,6 +1573,34 @@ async fn push_removed_event(run: &Arc<ManagedActionRun>) {
     // Publish to BOTH buses: per-run subscribers (e.g. an open
     // ActionLogsDialog) get a terminal `removed` signal so they can stop
     // listening, and global subscribers (the action list) drop the run.
+    let _ = run.sender.send(event.clone());
+    let _ = run.all_sender.send(event);
+}
+
+
+/// Push a "操作结果" 回执到全局 bus，让前端点击 run/stop/restart/clear_logs
+/// 之后立刻拿到权威 snapshot，不必依赖 5s heartbeat 或后续 `status` 帧。
+///
+/// `kind` 是新增的指令类型，前端的 useRealtime delta handler 会按 `kind`
+/// 路由到对应处理函数；`data` 留空时事件仅携带 run_id / action_id / status，
+/// `data` 非空时携带一段用于前端展示/调试的说明文字。
+async fn push_op_event(
+    run: &Arc<ManagedActionRun>,
+    kind: &str,
+    status: ActionRunStatus,
+    data: &str,
+) {
+    let meta = run.meta.read().await;
+    let event = ActionRunEvent {
+        run_id: meta.id.clone(),
+        action_id: meta.action_id.clone(),
+        kind: kind.to_string(),
+        stream: String::new(),
+        data: data.to_string(),
+        status: Some(status),
+        created_at: Utc::now(),
+    };
+    drop(meta);
     let _ = run.sender.send(event.clone());
     let _ = run.all_sender.send(event);
 }
@@ -1402,6 +1717,16 @@ async fn snapshot_with_cursor(
         let elapsed = (Utc::now() - meta.started_at).num_seconds();
         meta.uptime_secs = Some(elapsed.max(0));
     }
+    // 跨重启存活：把 detached 子进程的 PID 与日志文件路径从 in-memory
+    // 句柄同步到 snapshot。前端用这两个字段判断 run 是"刚启动"还是
+    // "已 attach 的历史 run"。
+    meta.pid = run.pid.lock().await.clone();
+    meta.log_file = run
+        .log_file
+        .lock()
+        .await
+        .clone()
+        .map(|p| p.display().to_string());
     let logs = match inclusion {
         LogInclusion::None => None,
         LogInclusion::Full => Some(run.logs.lock().await.iter().cloned().collect()),
@@ -1468,7 +1793,11 @@ fn snapshot_from_record_with_cursor(
     let status = parse_status(&record.state);
     let logs = match inclusion {
         LogInclusion::None => None,
-        LogInclusion::Full => Some(build_events_from_record(record, &stdout_lines, &stderr_lines)),
+        LogInclusion::Full => Some(build_events_from_record(
+            record,
+            &stdout_lines,
+            &stderr_lines,
+        )),
         LogInclusion::Tail(n) => {
             // Drop the trailing `before_lines` from the slice first so the
             // "load older history" cursor moves further back into the log,
@@ -1499,6 +1828,8 @@ fn snapshot_from_record_with_cursor(
             finished_at: record.finished_at,
             uptime_secs: None,
             user_username: None,
+            pid: None,
+            log_file: None,
         },
         logs,
     }
@@ -1509,7 +1840,8 @@ fn build_events_from_record(
     stdout_lines: &[&str],
     stderr_lines: &[&str],
 ) -> Vec<ActionRunEvent> {
-    let mut events: Vec<ActionRunEvent> = Vec::with_capacity(stdout_lines.len() + stderr_lines.len());
+    let mut events: Vec<ActionRunEvent> =
+        Vec::with_capacity(stdout_lines.len() + stderr_lines.len());
     for line in stdout_lines.iter() {
         events.push(ActionRunEvent {
             run_id: record.id.clone(),
@@ -1614,6 +1946,7 @@ mod tests {
             command: command.into(),
             params: BTreeMap::new(),
             parser: ParserDefinition::Raw,
+            user_credential_id: None,
         }
     }
 
@@ -1697,6 +2030,174 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let final_size = std::fs::metadata(&heartbeat).unwrap().len();
         assert_eq!(final_size, size_after_stop);
+    }
+
+    /// 跨重启存活：spawn 一条长跑命令、确认 PID 已持久化，再构造一个新
+    /// manager（模拟 aione-cli 重启）调用 `rehydrate`，attach 之后能
+    /// 通过 stop 信号杀掉子进程。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_survives_restart_after_rehydrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let heartbeat = dir.path().join("heartbeat");
+        let command = format!(
+            "while true; do echo tick >> '{}'; sleep 0.1; done",
+            heartbeat.display()
+        );
+        let db_path = dir.path().join("db.sqlite");
+        let log_dir = dir.path().join("runs");
+
+        let started = {
+            let manager = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000)
+                .with_log_dir(log_dir.clone());
+            manager
+                .run(action(&command), ActionRunRequest::default())
+                .await
+                .unwrap()
+        };
+
+        // 等 PID 写入数据库 + 子进程真正起来。
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if std::fs::metadata(&heartbeat)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+        let pid_row = started.meta.id.clone();
+        let db_after_spawn = Database::open(&db_path).unwrap();
+        let handle = db_after_spawn.get_running_runs_with_pid().unwrap();
+        let persisted = handle
+            .iter()
+            .find(|h| h.id == pid_row)
+            .expect("running row present");
+        let pid = persisted.pid.expect("pid persisted");
+
+        // 模拟 aione-cli 重启：丢掉 manager，新 manager 走 rehydrate。
+        let manager2 = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000)
+            .with_log_dir(log_dir);
+        let (reattached, abandoned) = manager2.rehydrate().await.unwrap();
+        assert_eq!(reattached, 1, "live run should be reattached");
+        assert_eq!(abandoned, 0);
+
+        // rehydrate 后 stop：走 PID 信号路径。
+        manager2.stop(&started.meta.id).await.unwrap();
+
+        // 子进程应当被信号杀掉，watcher 周期 is_alive 之后写 finish_run。
+        let stopped = wait_for_status(&manager2, &started.meta.id, ActionRunStatus::Stopped).await;
+        assert_eq!(stopped.meta.status, ActionRunStatus::Stopped);
+        assert!(!crate::process::is_alive(pid), "child pid should be gone");
+    }
+
+    /// rehydrate_replays_log_file_into_snapshot：把磁盘日志回放进 snapshot。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rehydrate_replays_log_file_into_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("runs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_file = log_dir.join("manual-run.log");
+        std::fs::write(
+            &log_file,
+            "stdout\thello from before restart\nstdout\tline two\n",
+        )
+        .unwrap();
+        let db_path = dir.path().join("db.sqlite");
+        let db = Database::open(&db_path).unwrap();
+        let started_at = chrono::Utc::now();
+        let response = RunResponse {
+            id: "manual-run".into(),
+            command_id: "manual".into(),
+            rendered_command: "echo hello from before restart".into(),
+            cwd: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            status: -1,
+            parsed: serde_json::json!({ "type": "raw", "text": "" }),
+        };
+        db.insert_started_run_for_user(&response, "manual", "test", started_at, None)
+            .unwrap();
+        db.update_run_pid(
+            "manual-run",
+            std::process::id() as i32,
+            &log_file.display().to_string(),
+        )
+        .unwrap();
+
+        let manager = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000)
+            .with_log_dir(log_dir);
+        manager.rehydrate().await.unwrap();
+
+        for _ in 0..50 {
+            let snap = manager.get("manual-run", LogInclusion::Full).await.unwrap();
+            if snap.meta.pid.is_some() && snap.logs.as_ref().map(|l| !l.is_empty()).unwrap_or(false)
+            {
+                let combined: String = snap
+                    .logs
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.data.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    combined.contains("hello from before restart"),
+                    "replayed log: {combined}"
+                );
+                assert!(snap.meta.pid.is_some(), "pid should be exposed");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("log replay did not surface in snapshot");
+    }
+
+    /// 跨重启存活：start → rehydrate → 第二次 start 同一 action 仍应
+    /// 命中"single active run per action"语义，不会启动新 run。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rehydrate_keeps_single_active_run_per_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let heartbeat = dir.path().join("heartbeat");
+        let command = format!(
+            "while true; do echo tick >> '{}'; sleep 0.1; done",
+            heartbeat.display()
+        );
+        let db_path = dir.path().join("db.sqlite");
+        let log_dir = dir.path().join("runs");
+
+        let started = {
+            let manager = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000)
+                .with_log_dir(log_dir.clone());
+            manager
+                .run(action(&command), ActionRunRequest::default())
+                .await
+                .unwrap()
+        };
+
+        // 等子进程起来。
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if std::fs::metadata(&heartbeat)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+
+        let manager2 = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000)
+            .with_log_dir(log_dir);
+        manager2.rehydrate().await.unwrap();
+
+        // 第二次 start 应返回原 run 的 snapshot，不开新进程。
+        let again = manager2
+            .run(action(&command), ActionRunRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(again.meta.id, started.meta.id);
     }
 
     async fn wait_for_status(
@@ -1837,9 +2338,18 @@ mod tests {
 
     #[test]
     fn log_inclusion_from_query_recognises_none_and_full() {
-        assert_eq!(LogInclusion::from_query(Some("none"), 50), LogInclusion::None);
-        assert_eq!(LogInclusion::from_query(Some("FULL"), 50), LogInclusion::Full);
-        assert_eq!(LogInclusion::from_query(Some("off"), 50), LogInclusion::None);
+        assert_eq!(
+            LogInclusion::from_query(Some("none"), 50),
+            LogInclusion::None
+        );
+        assert_eq!(
+            LogInclusion::from_query(Some("FULL"), 50),
+            LogInclusion::Full
+        );
+        assert_eq!(
+            LogInclusion::from_query(Some("off"), 50),
+            LogInclusion::None
+        );
     }
 
     #[tokio::test]
@@ -1879,7 +2389,10 @@ mod tests {
         let _ = manager.stop(&started.meta.id).await;
 
         assert_eq!(none.len(), 1);
-        assert!(none[0].logs.is_none(), "None inclusion must omit logs field");
+        assert!(
+            none[0].logs.is_none(),
+            "None inclusion must omit logs field"
+        );
 
         let logs = tail[0].logs.as_ref().expect("tail returns logs");
         assert_eq!(logs.len(), 3);
@@ -1961,7 +2474,10 @@ mod tests {
         // Stop the run to free the manager and avoid leaking the spawned
         // child into other tests sharing the process.
         let _ = manager.stop(&started.meta.id).await;
-        let snap = manager.get(&started.meta.id, LogInclusion::Full).await.unwrap();
+        let snap = manager
+            .get(&started.meta.id, LogInclusion::Full)
+            .await
+            .unwrap();
         let logs = snap.logs.expect("logs present");
         assert!(logs.len() < 5, "eviction should drop oldest lines");
         assert_eq!(

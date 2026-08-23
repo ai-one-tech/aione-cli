@@ -439,20 +439,18 @@ async fn tool_term_grid_run_grid(state: &AppState, args: Value) -> anyhow::Resul
     };
     let action_id = action.id.clone();
 
-    // restart-first 语义：若已有 run 在跑，先 stop 旧 run 再 spawn 新 run；
-    // 若未在跑，active_run_id 返回 None，走直接 spawn 路径。
-    if let Some(old_run_id) = state.inner.action_runs.active_run_id(&action_id).await {
-        let _ = state.inner.action_runs.stop(&old_run_id).await?;
-        for _ in 0..20 {
-            let cur = state
+    // 幂等语义：若 cell 已在跑，直接返回当前 snapshot，不 stop、不 spawn。
+    // 与 `tool_action_run` 的行为一致——同 action 同一时刻只允许一个 run。
+    // 主动重启请走前端 UI 的"重启"按钮或 HTTP DELETE/POST 显式重启路径，
+    // 避免被自动化脚本误触发"kill + 再起"。
+    if let Some(active_run_id) = state.inner.action_runs.active_run_id(&action_id).await {
+        if state.inner.action_runs.is_action_running(&action_id).await {
+            let snapshot = state
                 .inner
                 .action_runs
-                .get(&old_run_id, crate::action::LogInclusion::None)
+                .get(&active_run_id, crate::action::LogInclusion::None)
                 .await?;
-            if cur.meta.status != ActionRunStatus::Running {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            return Ok(serde_json::to_value(snapshot)?);
         }
     }
 
@@ -975,8 +973,66 @@ mod tests {
         state.inner.action_runs.stop_all().await;
     }
 
+    /// `term_grid_run_grid` 应该是幂等的：第二次调用不应 stop 第一次的 run，
+    /// 也不应新建一个 run，应原样返回第一次那个 run 的 snapshot。
     #[tokio::test]
-    async fn term_grid_run_grid_and_action_run_restart_combo() {
+    async fn term_grid_run_grid_is_idempotent_when_already_running() {
+        let (dir, state) = test_state().await;
+        let project_dir = dir.path().join("project");
+        let tg_dir = project_dir.join(".term-grid");
+        std::fs::create_dir_all(&tg_dir).unwrap();
+        std::fs::write(
+            tg_dir.join("dev.tg"),
+            "name: Dev\ncells:\n  - id: server\n    title: Server\n    command: sleep 5\n",
+        )
+        .unwrap();
+
+        {
+            let mut config = state.inner.config.write().await;
+            config.term_grid_links.push(TermGridLink {
+                id: "abc12345".to_string(),
+                name: "project".to_string(),
+                path: project_dir,
+            });
+        }
+
+        let list_resp = dispatch(&state, call_request(1, "term_grid_list_grids", json!({}))).await;
+        let grids = tool_text(&list_resp);
+        let grid_id = grids[0]["id"].as_str().unwrap().to_string();
+
+        // 第一次调用：spawn 一个 run。
+        let first = dispatch(
+            &state,
+            call_request(2, "term_grid_run_grid", json!({ "id": grid_id })),
+        )
+        .await;
+        let first_run = tool_text(&first);
+        let first_run_id = first_run["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            first_run["status"].as_str().unwrap(),
+            "running",
+            "first call should produce a running run"
+        );
+
+        // 第二次调用：cell 已在跑，必须返回同一个 run，不能 stop 旧 run、不能新建。
+        let second = dispatch(
+            &state,
+            call_request(3, "term_grid_run_grid", json!({ "id": grid_id })),
+        )
+        .await;
+        let second_run = tool_text(&second);
+        assert_eq!(
+            second_run["id"].as_str().unwrap(),
+            first_run_id,
+            "second call must return the same run_id (no restart)"
+        );
+        assert_eq!(second_run["status"].as_str().unwrap(), "running");
+
+        state.inner.action_runs.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn term_grid_run_grid_then_action_run_restart_combo() {
         let (dir, state) = test_state().await;
         let project_dir = dir.path().join("project");
         let tg_dir = project_dir.join(".term-grid");

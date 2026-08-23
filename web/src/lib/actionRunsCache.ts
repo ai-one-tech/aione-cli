@@ -181,3 +181,47 @@ function upsertRunInAllScopes(
     )
   }
 }
+
+/**
+ * Replace an existing run (matched by `id`) with `next` in every cache
+ * slice that contains it. Used by mutation `onSuccess` callbacks so the
+ * triggering panel reflects the server's authoritative response the
+ * instant the HTTP call resolves, without waiting for the next SSE
+ * status / heartbeat frame.
+ *
+ * If `id` isn't present in a slice (very fresh run, SSE hasn't landed
+ * yet) the entry is inserted at the tail so panel subscribers see the
+ * data the same way the SSE `created` handler would have written it.
+ */
+export function upsertRunByIdInCache(
+  queryClient: QueryClient,
+  next: ActionRun,
+  /**
+   * Optional set of query keys that may *also* be derived from the runs
+   * cache (e.g. `runsQueryKey(scope) ++ scopeIds` used by App's
+   * per-panel `runsQuery`). When provided, the same merge is applied
+   * to each cache entry so panels reading from those keys see the new
+   * run without an extra HTTP round trip.
+   */
+  extraCacheKeys: readonly (readonly unknown[])[] = [],
+): void {
+  const merge = (list: ActionRun[]): ActionRun[] => {
+    const idx = list.findIndex((run) => run.id === next.id)
+    if (idx === -1) return [...list, next]
+    const copy = list.slice()
+    copy[idx] = next
+    return copy
+  }
+  queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) =>
+    merge(prev ?? []),
+  )
+  for (const key of extraCacheKeys) {
+    queryClient.setQueryData<ActionRun[]>(key, (prev) => merge(prev ?? []))
+  }
+  const scope = scopeForActionId(next.action_id)
+  if (scope !== 'all') {
+    queryClient.setQueryData<ActionRun[]>(runsQueryKey(scope), (prev) =>
+      merge(prev ?? []),
+    )
+  }
+}

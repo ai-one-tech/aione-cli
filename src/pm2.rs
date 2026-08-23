@@ -652,7 +652,7 @@ mod tests {
         // Phase 2a introduced the struct; in 2b the constructor also spawns
         // a reconcile tokio task so we now require a runtime. Drop the
         // manager right after to verify construction does not panic.
-        let _ = Pm2Manager::with_poll_interval(60);
+        let _ = Pm2Manager::with_poll_interval(60, crate::api::diagnostics::Heartbeats::new());
         let _ = Pm2Manager::default();
     }
 

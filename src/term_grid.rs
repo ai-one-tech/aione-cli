@@ -531,11 +531,12 @@ mod tests {
     fn manager_with_links(links: Vec<TermGridLink>) -> TermGridManager {
         let config = AppConfig {
             auth: Default::default(),
+            server: Default::default(),
             settings: Default::default(),
             commands: Vec::new(),
             term_grid_links: links,
         };
-        TermGridManager::new(Arc::new(RwLock::new(config, crate::api::diagnostics::Heartbeats::new())))
+        TermGridManager::new(Arc::new(RwLock::new(config)))
     }
 
     #[tokio::test]
