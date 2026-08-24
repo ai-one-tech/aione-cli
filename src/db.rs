@@ -396,6 +396,11 @@ impl Database {
         // 重新 tail 日志文件。两列均为可空，向后兼容老库。
         self.ensure_runs_column(&conn, "pid", "integer")?;
         self.ensure_runs_column(&conn, "log_file", "text")?;
+        // 行级落库依赖 run_log_chunks / runs_log_meta 两张表.
+        // MIGRATION_SQL 已用 `create table if not exists` 保护, 但万一
+        // 升级路径跑了非 Database::open 的代码 (如本地 sqlite3 手动建老
+        // 库) 会跳过 migrate, 这里再做一次防御性检查.
+        self.ensure_chunk_tables(&conn)?;
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "update runs set started_at = created_at where started_at = ''",
@@ -459,6 +464,55 @@ impl Database {
         Ok(names.into_iter().collect())
     }
 
+    /// 防御性补建行级落库依赖的两张表. MIGRATION_SQL 已经
+    /// `create table if not exists`, 但作为兜底: 某些手工 pre-migrate
+    /// 路径 (例如开发期 sqlite3 CLI 直接建老库) 会绕过 migrate,
+    /// 此处再读 `sqlite_master` 兜一次.
+    fn ensure_chunk_tables(&self, conn: &Connection) -> anyhow::Result<()> {
+        const NEEDED: &[&str] = &["run_log_chunks", "runs_log_meta"];
+        let mut stmt = conn.prepare("select name from sqlite_master where type='table'")?;
+        let existing: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect();
+        drop(stmt);
+        for table in NEEDED {
+            if !existing.contains(*table) {
+                tracing::info!(table = table, "db: chunk table missing, creating");
+            }
+        }
+        // 即便 NEEDED 都已存在, 仍然跑一次 MIGRATION_SQL 的 DDL 子集
+        // 也能让 if not exists 自洽. 这里直接执行两段独立的 CREATE,
+        // 不必再 execute_batch 整个 MIGRATION_SQL.
+        conn.execute_batch(
+            "create table if not exists run_log_chunks (
+                 run_id     text not null,
+                 stream     text not null,
+                 seq        integer not null,
+                 content    text not null,
+                 line_count integer not null,
+                 byte_size  integer not null,
+                 created_at text not null,
+                 primary key (run_id, stream, seq)
+             );
+             create index if not exists idx_run_log_chunks_run on run_log_chunks(run_id);
+             create table if not exists runs_log_meta (
+                 run_id            text primary key,
+                 stdout_line_total integer not null default 0,
+                 stderr_line_total integer not null default 0,
+                 stdout_byte_total integer not null default 0,
+                 stderr_byte_total integer not null default 0,
+                 stdout_tail       text not null default '',
+                 stderr_tail       text not null default '',
+                 updated_at        text not null default ''
+             );",
+        )?;
+        Ok(())
+    }
+
+    /// 启动期逐列检查 + 缺失则 ALTER TABLE ADD COLUMN. 老库升级路径.
+    /// 见 `migrate` 调用方.
     fn ensure_runs_column(
         &self,
         conn: &Connection,
@@ -581,10 +635,12 @@ impl Database {
     /// `on conflict do update` 兜底: rehydrate 场景下重新追写同一 seq
     /// 的 chunk 时, 该 SQL 不会失败, 而是覆盖已有内容, 避免主键冲突.
     ///
-    /// PR 4 方案 B 起生产路径切到 `replace_run_output` 整段刷盘,
-    /// 此处逐 chunk 追加 API 当前无生产调用点 (仅测试用),
-    /// 方法保留作为未来 spawn_reader 增量落库的备选路径.
-    #[allow(dead_code)]
+    /// 行级生产路径: `ActionRunManager::chunk_writer` worker 拉批后调
+    /// 一次本方法写一个 chunk 行 + 累加 meta. reader (spawn_reader)
+    /// 不再走 `replace_run_output` 整段覆盖, 改成逐行 fetch_add seq
+    /// 再异步入队, 此方法是落库唯一入口. 配套测试:
+    /// `append_run_log_chunk_inserts_and_accumulates_meta` /
+    /// `_rejects_bad_stream` / `_overwrites_on_conflict`.
     pub fn append_run_log_chunk(
         &self,
         run_id: &str,
@@ -689,6 +745,10 @@ impl Database {
     ///   整段重写语义, 适用于 flush_run 把内存缓冲一次刷盘的场景.
     /// `clear_run_logs_v2` 先清掉旧 chunks, 再从头写入, 保证 seq 0..M
     /// 始终代表"当前 flush 时刻"的完整内容.
+    /// 行级落库路径切到 spawn_reader → chunk_writer 之后, 整段覆盖
+    /// 入口不再被生产代码调用. 保留实现以备回退 / debug 时手工
+    /// rebuild 一个 run 的 chunks.
+    #[allow(dead_code)]
     pub fn replace_run_output(
         &self,
         run_id: &str,
@@ -915,6 +975,56 @@ impl Database {
                  stderr_tail = excluded.stderr_tail,
                  updated_at = excluded.updated_at",
             params![run_id, stdout_tail, stderr_tail, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// flush_run 周期同步的元数据写入路径. 与 `set_run_log_tail` 的差别:
+    /// 这里把 stdout/stderr 的整段文本拿来算总行数/总字节数 + tail
+    /// 末段, 一次性覆盖 `runs_log_meta`. chunks 子表由 spawn_reader
+    /// 异步追加, 这里不碰, 避免和增量路径打架. `load_run_logs` 通过
+    /// meta.total_lines 配合 chunk 顺序读分页, 行为保持一致.
+    ///
+    /// 当前阶段唯一调用点是 `action::flush_run`, 注释保留 dead_code
+    /// 抑制直到 PR 4 切流之后再打开.
+    pub fn update_run_output_meta(
+        &self,
+        run_id: &str,
+        stdout: &str,
+        stderr: &str,
+        tail_lines: usize,
+    ) -> anyhow::Result<()> {
+        let stdout_line_total = stdout.bytes().filter(|&b| b == b'\n').count() as i64;
+        let stderr_line_total = stderr.bytes().filter(|&b| b == b'\n').count() as i64;
+        let stdout_tail = last_n_lines(stdout, tail_lines);
+        let stderr_tail = last_n_lines(stderr, tail_lines);
+        let conn = self.conn()?;
+        conn.execute(
+            "insert into runs_log_meta(
+                 run_id, stdout_line_total, stderr_line_total,
+                 stdout_byte_total, stderr_byte_total,
+                 stdout_tail, stderr_tail, updated_at
+             ) values (
+                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+             )
+             on conflict(run_id) do update set
+                 stdout_line_total = excluded.stdout_line_total,
+                 stderr_line_total = excluded.stderr_line_total,
+                 stdout_byte_total = excluded.stdout_byte_total,
+                 stderr_byte_total = excluded.stderr_byte_total,
+                 stdout_tail = excluded.stdout_tail,
+                 stderr_tail = excluded.stderr_tail,
+                 updated_at = excluded.updated_at",
+            params![
+                run_id,
+                stdout_line_total,
+                stderr_line_total,
+                stdout.len() as i64,
+                stderr.len() as i64,
+                stdout_tail,
+                stderr_tail,
+                Utc::now().to_rfc3339(),
+            ],
         )?;
         Ok(())
     }
@@ -2310,5 +2420,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// 老库 (只跑了 PR 1 之前 schema 的 runs/sessions) 没创建
+    /// `run_log_chunks` / `runs_log_meta` 两张表时, migrate 应该
+    /// 兜底建出来. 用裸 sqlite3 模拟升级路径.
+    #[test]
+    fn ensure_chunk_tables_creates_missing_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.sqlite");
+        use rusqlite::Connection;
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "create table runs (
+                id text primary key,
+                command_id text not null,
+                action_name text,
+                group_name text,
+                rendered_command text not null,
+                cwd text,
+                stdout text not null,
+                stderr text not null,
+                status integer not null,
+                state text not null default 'exited',
+                parsed text not null,
+                created_at text not null,
+                started_at text not null default '',
+                finished_at text,
+                updated_at text not null default ''
+);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.conn().unwrap();
+        let names: HashSet<String> = conn
+            .prepare("select name from sqlite_master where type='table'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            names.contains("run_log_chunks"),
+            "run_log_chunks 表应该被兜底建出来, 实际: {names:?}"
+        );
+        assert!(
+            names.contains("runs_log_meta"),
+            "runs_log_meta 表应该被兜底建出来, 实际: {names:?}"
+        );
     }
 }

@@ -1571,7 +1571,6 @@ pub struct ApiError {
     message: String,
 }
 
-
 impl ApiError {
     fn not_found(message: &str) -> Self {
         Self {

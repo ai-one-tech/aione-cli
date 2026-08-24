@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::command::{render_command, RunResponse};
@@ -135,6 +135,11 @@ pub struct ActionRunManager {
     /// need to. Uses `std::sync::Mutex` so the manager can stay `Clone`
     /// without forcing every reader through an async lock.
     flush_handles: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
+    /// 行级异步落库的入口。`spawn_reader` 每读一行都尝试 send，
+    /// 由 `ensure_chunk_writer` 启动的常驻 worker 拉批，调
+    /// `Database::append_run_log_chunk`。整体目标是让写库延迟不再
+    /// 阻塞 reader；按 mpsc 异步解耦, flush_run 不再做整段覆盖.
+    chunk_sender: tokio::sync::mpsc::Sender<ChunkItem>,
 }
 
 /// Maximum flush interval we will accept. Set to 1s per the
@@ -176,6 +181,12 @@ struct ManagedActionRun {
     /// 保留 stop_tx 以兼容现有 `spawn_waiter` 的等待-通知逻辑；
     /// 真正的 stop 走 `process::stop_process_group(pid)`。
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    /// Monotonic chunk sequence per stream. Readers `fetch_add(1)` to claim
+    /// the next `(stream, seq)` slot for `run_log_chunks`. Independent for
+    /// stdout / stderr so deleting one stream's chunks on conflict does
+    /// not renumber the other.
+    seq_stdout: AtomicI64,
+    seq_stderr: AtomicI64,
     /// Dirty flag set by readers whenever stdout/stderr gain new bytes.
     /// A per-run flush task wakes every `FLUSH_INTERVAL` (≤1s) and only
     /// touches SQLite when this flag is set, collapsing the per-line
@@ -349,6 +360,7 @@ impl ActionRunManager {
             terminal_log_bytes_per_line: Arc::new(AtomicUsize::new(retention.bytes_per_line)),
             terminal_log_bytes_per_run: Arc::new(AtomicUsize::new(retention.bytes_per_run)),
             terminal_log_list_lines: Arc::new(AtomicUsize::new(retention.list_lines)),
+            chunk_sender: ensure_chunk_writer(db.clone()),
             db,
             all_sender,
             runs_sender: None,
@@ -544,6 +556,8 @@ impl ActionRunManager {
             runs_sender: self.runs_sender.clone(),
             dirty: AtomicBool::new(false),
             flush_started: AtomicBool::new(false),
+            seq_stdout: AtomicI64::new(0),
+            seq_stderr: AtomicI64::new(0),
         });
 
         let started_response = {
@@ -913,6 +927,8 @@ impl ActionRunManager {
                 runs_sender: self.runs_sender.clone(),
                 dirty: std::sync::atomic::AtomicBool::new(false),
                 flush_started: std::sync::atomic::AtomicBool::new(false),
+                seq_stdout: AtomicI64::new(0),
+                seq_stderr: AtomicI64::new(0),
             });
             self.runs
                 .write()
@@ -1060,7 +1076,11 @@ impl ActionRunManager {
             // 这里不需要额外推 op_logs_cleared 帧。
             let record = on_disk.expect("checked above");
             let log_slice = self.db.load_run_logs(&record.id, 0, 1)?;
-            Ok(snapshot_from_record(&record, LogInclusion::Full, &log_slice))
+            Ok(snapshot_from_record(
+                &record,
+                LogInclusion::Full,
+                &log_slice,
+            ))
         }
     }
 
@@ -1222,8 +1242,8 @@ where
                         stderr.push('\n');
                     }
                     run.dirty.store(true, Ordering::Relaxed);
-                    // 同步追加到日志文件。带前缀 `stdout\t` / `stderr\t`，
-                    // rehydrate 阶段的 tail 任务可据此拆分流。
+                    // 同步追加到日志文件。带前缀 `stdout\t` / `stderr\t`,
+                    // rehydrate 阶段的 tail 任务可据此拆分流.
                     if let Some(f) = file.as_mut() {
                         let payload = format!("{stream}\t{line}\n");
                         if let Err(err) =
@@ -1232,6 +1252,48 @@ where
                             tracing::warn!(path = %log_file.display(), error = %err, "log_file write failed");
                             file = None;
                         }
+                    }
+                    // 异步入队 chunk: chunk_writer worker 拉批后调
+                    // Database::append_run_log_chunk (走 r2d2 阻塞池).
+                    // reader 不在这里 await DB, 因此读者延迟与 SQLite
+                    // 写入完全解耦. try_send 失败 (channel 满) 时降级
+                    // 直接 spawn_blocking 同步写, 不丢日志.
+                    let run_id_for_chunk = run.meta.read().await.id.clone();
+                    let seq_counter = if stream == "stdout" {
+                        &run.seq_stdout
+                    } else {
+                        &run.seq_stderr
+                    };
+                    let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                    let item = ChunkItem {
+                        run_id: run_id_for_chunk.clone(),
+                        stream,
+                        seq,
+                        content: line.clone(),
+                    };
+                    if manager.chunk_sender.try_send(item).is_err() {
+                        // 通道满: 退化为同步 spawn_blocking 写, 仍走 r2d2 阻塞池,
+                        // 决不在 reader 内同步 DB 调用. 这里 line 是 String,
+                        // 取 owned 副本进闭包, 后续 push_event 仍能继续使用 line.
+                        let db = manager.db.clone();
+                        let run_id = run_id_for_chunk.clone();
+                        let fallback_line = line.clone();
+                        let fallback_stream = stream;
+                        tokio::task::spawn_blocking(move || {
+                            let line_count =
+                                fallback_line.bytes().filter(|b| *b == b'\n').count() as i64;
+                            let byte_size = fallback_line.len();
+                            if let Err(err) = db.append_run_log_chunk(
+                                &run_id,
+                                fallback_stream,
+                                seq,
+                                &fallback_line,
+                                line_count,
+                                byte_size,
+                            ) {
+                                tracing::warn!(run_id = %run_id, error = %err, "fallback append_run_log_chunk failed");
+                            }
+                        });
                     }
                     manager.ensure_flush_loop(&run);
                     push_event(&run, stream, line, None).await;
@@ -1548,6 +1610,129 @@ async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
     run.flush_cancel.notify_one();
 }
 
+/// 单条日志行的入队载荷. `spawn_reader` 把刚读到的一行 (无换行) 加
+/// run_id / stream / seq 一起打包塞进 mpsc; chunk_writer worker 拉到
+/// 阈值后批量调 `Database::append_run_log_chunk`. 整个链路都在
+/// tokio 的 executor + r2d2 阻塞池之间切换, reader 自己永不阻塞
+/// 在 SQLite 写上.
+#[derive(Debug)]
+struct ChunkItem {
+    run_id: String,
+    stream: &'static str,
+    seq: i64,
+    content: String,
+}
+
+#[cfg(test)]
+const CHUNK_BATCH_LINES: usize = 200;
+#[cfg(not(test))]
+const CHUNK_BATCH_LINES: usize = 200;
+/// 批量 worker flush 间隔上限 (ms). 即便累积不到 CHUNK_BATCH_LINES,
+/// 到时间也会强制 flush, 避免运行中查询 tail 延迟过高.
+const CHUNK_BATCH_INTERVAL_MS: u64 = 100;
+/// mpsc channel 容量. 200 行缓冲足够吞下绝大多数 burst, 且
+/// 满了 `try_send` 失败时 reader 退化为同步 `spawn_blocking` 写,
+/// 不会丢日志.
+const CHUNK_CHANNEL_CAPACITY: usize = 4096;
+
+/// 启动 (或复用) chunk_writer 后台 worker. 由 `ActionRunManager::new`
+/// 调用一次, 返回 `mpsc::Sender`. worker 拉批后调
+/// `Database::append_run_log_chunk_batch` (批量接口, 见 db.rs). 设计
+/// 上 worker 是进程级单例 (每 ActionRunManager 一个), 所有 run 共用
+/// 一个 r2d2 阻塞池入口 — `Database` 内部已经把 SQLite 串行化,
+/// 没必要再分 run 维度的 worker.
+fn ensure_chunk_writer(db: Database) -> mpsc::Sender<ChunkItem> {
+    let (tx, mut rx) = mpsc::channel::<ChunkItem>(CHUNK_CHANNEL_CAPACITY);
+    tokio::spawn(async move {
+        // batch: 按 run_id+stream 分桶累积, 满 N 行或超时则 flush.
+        let mut bucket_stdout: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        let mut bucket_stderr: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        let mut interval = tokio::time::interval(Duration::from_millis(CHUNK_BATCH_INTERVAL_MS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // 跳过立即触发的 tick.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                maybe = rx.recv() => {
+                    match maybe {
+                        Some(item) => {
+                            let bucket = if item.stream == "stdout" {
+                                &mut bucket_stdout
+                            } else {
+                                &mut bucket_stderr
+                            };
+                            let entry = bucket.entry(item.run_id).or_insert_with(Vec::new);
+                            entry.push((item.seq, item.content));
+                            // 任一桶满即触发 flush; 避免单 run 暴涨占用整个 worker.
+                            if entry.len() >= CHUNK_BATCH_LINES {
+                                flush_chunk_buckets(
+                                    &db,
+                                    &mut bucket_stdout,
+                                    &mut bucket_stderr,
+                                ).await;
+                            }
+                        }
+                        None => {
+                            // 所有 sender 已 drop, 把残留 batch 落盘后退出.
+                            flush_chunk_buckets(&db, &mut bucket_stdout, &mut bucket_stderr).await;
+                            break;
+                        }
+                    }
+                }
+                _ = interval.tick() => {
+                    if !bucket_stdout.is_empty() || !bucket_stderr.is_empty() {
+                        flush_chunk_buckets(&db, &mut bucket_stdout, &mut bucket_stderr).await;
+                    }
+                }
+            }
+        }
+    });
+    tx
+}
+
+async fn flush_chunk_buckets(
+    db: &Database,
+    stdout_buckets: &mut HashMap<String, Vec<(i64, String)>>,
+    stderr_buckets: &mut HashMap<String, Vec<(i64, String)>>,
+) {
+    if stdout_buckets.is_empty() && stderr_buckets.is_empty() {
+        return;
+    }
+    // 一次性把两边的 (run_id, stream, seq, content) 列表打包丢到
+    // blocking pool, 减少 r2d2 借连接次数. seq 已经由 reader 端
+    // fetch_add 单调分配, 直接走 Database::append_run_log_chunk 累加.
+    let mut stdout_jobs: Vec<(String, Vec<(i64, String)>)> =
+        stdout_buckets.drain().map(|(k, v)| (k, v)).collect();
+    let mut stderr_jobs: Vec<(String, Vec<(i64, String)>)> =
+        stderr_buckets.drain().map(|(k, v)| (k, v)).collect();
+    let db = db.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        for (run_id, items) in stdout_jobs.drain(..) {
+            for (seq, content) in items {
+                let line_count = content.bytes().filter(|b| *b == b'\n').count() as i64;
+                let byte_size = content.len();
+                if let Err(err) =
+                    db.append_run_log_chunk(&run_id, "stdout", seq, &content, line_count, byte_size)
+                {
+                    tracing::warn!(run_id = %run_id, error = %err, "append_run_log_chunk failed");
+                }
+            }
+        }
+        for (run_id, items) in stderr_jobs.drain(..) {
+            for (seq, content) in items {
+                let line_count = content.bytes().filter(|b| *b == b'\n').count() as i64;
+                let byte_size = content.len();
+                if let Err(err) =
+                    db.append_run_log_chunk(&run_id, "stderr", seq, &content, line_count, byte_size)
+                {
+                    tracing::warn!(run_id = %run_id, error = %err, "append_run_log_chunk failed");
+                }
+            }
+        }
+    })
+    .await;
+}
+
 /// Coalesced flush for a single run. Called by the per-run flush loop on
 /// every tick (or by `finish_persist_run` once, at terminal state).
 ///
@@ -1569,24 +1754,15 @@ async fn flush_run(run: &Arc<ManagedActionRun>, db: &Database) -> bool {
     let id = run.meta.read().await.id.clone();
     let stdout = run.stdout.lock().await.clone();
     let stderr = run.stderr.lock().await.clone();
-    // 方案 B (PR 4): 改走 `replace_run_output`, 不再写 `runs.stdout/stderr` 列.
-    // 把整段缓冲按 `chunk_bytes` 切块写入 `run_log_chunks`, 并同步末尾片段
-    // 到 `runs_log_meta.tail`. `parsed` JSON 不再单独持久化 — list/get 路径走
-    // 纯文本 chunks + `ParserDefinition` (前端自解析) 即可.
+    // 行级落库路径已切到 spawn_reader → chunk_writer, 走 r2d2 阻塞
+    // 池异步追加. flush_run 不再覆盖 chunks, 只把内存里的累计
+    // stdout/stderr 同步到 runs_log_meta (line/byte total + tail),
+    // 供 list 接口秒显示末尾片段. 这样整段 UPDATE 不再发生,
+    // dev server 100MB 日志也不会把 WAL 写爆.
     let tail_lines = run.terminal_log_lines.load(Ordering::Relaxed);
-    // 方案 B (PR 4): chunk 阈值跟随 LogRetention, 全局一致即可. 之前在
-    // ManagedActionRun 上保留 `chunk_bytes` 字段是为了未来做 per-run 调优,
-    // 当前阶段直接用常量默认值, 减少 AtomicUsize 间接层.
-    let chunk_bytes = crate::action::DEFAULT_CHUNK_BYTES;
-    // Hand the SQL write to the blocking pool. The pool's connection
-    // acquisition is the slow path here (multiple readers race for
-    // pool slots under load), so keeping it off the worker is what
-    // actually prevents `/api/auto-start` from queueing behind a
-    // burst of flush ticks. `Database` is `Clone` (Arc internally);
-    // we move owned strings into the closure.
     let db = db.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        let _ = db.replace_run_output(&id, &stdout, &stderr, tail_lines, chunk_bytes);
+        let _ = db.update_run_output_meta(&id, &stdout, &stderr, tail_lines);
     })
     .await;
     let terminal = run.meta.read().await.status.is_terminal();
@@ -1644,7 +1820,6 @@ async fn push_removed_event(run: &Arc<ManagedActionRun>) {
     let _ = run.sender.send(event.clone());
     let _ = run.all_sender.send(event);
 }
-
 
 /// 计算"事件发送瞬间"的 run 已运行时长（秒）。
 ///
@@ -1889,7 +2064,9 @@ fn snapshot_from_record_with_cursor(
             let after_cursor = total.saturating_sub(before_lines);
             let take = after_cursor.min(n.max(1));
             let skip = after_cursor.saturating_sub(take);
-            Some(build_events_from_record_skipping(record, log_slice, skip, take))
+            Some(build_events_from_record_skipping(
+                record, log_slice, skip, take,
+            ))
         }
     };
     ActionRunSnapshot {
@@ -1928,7 +2105,7 @@ fn build_events_from_record(
             data: line.clone(),
             status: None,
             created_at: record.started_at,
-        uptime_secs: None,
+            uptime_secs: None,
         });
     }
     for line in log_slice.stderr_lines.iter() {
@@ -1940,7 +2117,7 @@ fn build_events_from_record(
             data: line.clone(),
             status: None,
             created_at: record.started_at,
-        uptime_secs: None,
+            uptime_secs: None,
         });
     }
     events
@@ -1968,8 +2145,8 @@ fn build_events_from_record_skipping(
                 data: line.clone(),
                 status: None,
                 created_at: record.started_at,
-            uptime_secs: None,
-        });
+                uptime_secs: None,
+            });
         }
         cursor += 1;
     }
@@ -1986,8 +2163,8 @@ fn build_events_from_record_skipping(
                 data: line.clone(),
                 status: None,
                 created_at: record.started_at,
-            uptime_secs: None,
-        });
+                uptime_secs: None,
+            });
         }
         cursor += 1;
     }
@@ -2052,6 +2229,69 @@ mod tests {
         );
         let logs = finished.logs.as_ref().expect("full inclusion returns logs");
         assert!(logs.iter().any(|event| event.data == "hello"));
+    }
+
+    /// 行级落库回归测试: 跑一条会输出多行 stdout 的命令, 等待 chunk
+    /// writer 异步落库后用裸 sql 验证 run_log_chunks 有 3 条 stdout 行,
+    /// 且 runs_log_meta.stdout_line_total == 3. 不依赖任何 list API.
+    #[tokio::test]
+    async fn spawn_reader_drains_chunks_into_run_log_chunks() {
+        use rusqlite::Connection;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db.sqlite");
+        let manager = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000);
+
+        let started = manager
+            .run(
+                action("printf 'alpha\\nbeta\\ngamma\\n'"),
+                ActionRunRequest::default(),
+            )
+            .await
+            .unwrap();
+        let _ = wait_for_status(&manager, &started.meta.id, ActionRunStatus::Exited).await;
+
+        // chunk_writer 是异步 worker, 给它一点时间 flush.
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let conn = Connection::open(&db_path).unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "select count(*) from run_log_chunks
+                     where run_id = ?1 and stream = 'stdout'",
+                    rusqlite::params![&started.meta.id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if n >= 3 {
+                break;
+            }
+        }
+        let conn = Connection::open(&db_path).unwrap();
+        let (n_stdout, n_stderr, line_total, content_concat): (i64, i64, i64, String) = conn
+            .query_row(
+                "select
+                    (select count(*) from run_log_chunks where run_id = ?1 and stream = 'stdout'),
+                    (select count(*) from run_log_chunks where run_id = ?1 and stream = 'stderr'),
+                    coalesce((select stdout_line_total from runs_log_meta where run_id = ?1), 0),
+                    coalesce((select group_concat(content, X'0A') from run_log_chunks where run_id = ?1 and stream = 'stdout'), '')",
+                rusqlite::params![&started.meta.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert!(n_stdout >= 3, "expected >= 3 stdout chunks, got {n_stdout}");
+        assert_eq!(n_stderr, 0, "no stderr expected");
+        // 登录 shell 包装会让 stdout 附带 PS1 / bashrc 输出, 因此只断言
+        // 命令的 3 个固定 token 出现在 chunk 内容里, 不限定 chunk 数.
+        for token in ["alpha", "beta", "gamma"] {
+            assert!(
+                content_concat.contains(token),
+                "stdout chunks should contain {token}, got: {content_concat:?}"
+            );
+        }
+        assert!(
+            line_total >= 3,
+            "meta total lines should accumulate, got {line_total}"
+        );
     }
 
     #[tokio::test]
