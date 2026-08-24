@@ -275,12 +275,27 @@ export function App() {
             break
           }
           case 'removed': {
-            // The run's in-memory record was released (terminal status +
-            // cleanup). Drop it from the cache so the UI no longer treats
-            // it as a live, in-progress run. The history dialog still has
-            // the persisted SQLite record if the user wants to inspect it.
+            // 后端在 run 进入终态后会 release_run_buffers + 从 in-memory
+            // map 删除, 同时广播本帧用于通知「该 run 不再是 live, 后端
+            // 不再推送它的 log 帧」。**不要**从这里把 run 从 cache 中
+            // filter 掉——否则 stop / 自然退出后 ActionCard 的 run prop
+            // 变成 undefined, UI 上「已停止」徽章还在但日志区彻底空白,
+            // 看起来像是「停止后日志被清空」(其实是 run 整个被踢出 UI)。
+            // 改为只把 status 标记为事件携带的终态, 保留此前累积的 logs。
+            // 后续如果用户清空 / 重新运行, 会按既有的 `op_logs_cleared` /
+            // `created` 帧继续更新 cache, 不需要 invalidate 重拉。
             if (!runId) return
-            writeAll((list) => list.filter((run) => run.id !== runId))
+            writeAll((list) =>
+              list.map((run) =>
+                run.id === runId
+                  ? {
+                      ...run,
+                      status:
+                        (event.status as ActionRun['status'] | undefined) ?? run.status,
+                    }
+                  : run,
+              ),
+            )
             break
           }
           case 'op_stop_requested': {

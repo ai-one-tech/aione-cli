@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import ArrowDownToLine from 'lucide-react/dist/esm/icons/arrow-down-to-line'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
 import Play from 'lucide-react/dist/esm/icons/play'
@@ -51,10 +51,30 @@ export function ActionLogsDialog({
   // "appended live rows" (preserve scrollTop so the sticky-bottom UX
   // keeps the user pinned to the latest output).
   const tailGrew = liveLogs.length
+  // clear-logs 完成后父组件清空 cache 中的 run.logs, 此 effect 侦测到
+  // 「同 runId 下 logs 从非空变为空」时自增 clearEpoch, 让 useLogPagination
+  // 立即丢弃 prepended olderLogs / cursor / hasMore, 让 UI 与清空后的
+  // run_log_chunks 表保持一致, 无需刷新页面。runId 切换走 hook 自身的
+  // reset 分支。
+  const [clearEpoch, setClearEpoch] = useState(0)
+  const prevLiveLogsLengthRef = useRef(liveLogs.length)
+  const prevRunIdRef = useRef<string | null | undefined>(run?.id ?? null)
+  useEffect(() => {
+    if (
+      run?.id === prevRunIdRef.current &&
+      prevLiveLogsLengthRef.current > 0 &&
+      liveLogs.length === 0
+    ) {
+      setClearEpoch((e) => e + 1)
+    }
+    prevLiveLogsLengthRef.current = liveLogs.length
+    prevRunIdRef.current = run?.id ?? null
+  }, [run?.id, liveLogs.length])
   const { olderLogs, loadingMore, hasMore, attach: attachLogPagination } = useLogPagination({
     runId: run?.id ?? null,
     pageSize,
     tailGrew,
+    resetKey: clearEpoch,
   })
   const logs: ActionRunEvent[] = olderLogs.length > 0
     ? [...olderLogs, ...liveLogs.slice(-pageSize)]

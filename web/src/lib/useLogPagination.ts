@@ -42,6 +42,7 @@ export function useLogPagination({
   tailGrew,
   topThresholdPx = 32,
   signal,
+  resetKey = 0,
 }: {
   runId: string | null | undefined
   pageSize: number
@@ -54,6 +55,16 @@ export function useLogPagination({
   tailGrew: number
   topThresholdPx?: number
   signal?: AbortSignal
+  /**
+   * Bump this whenever the caller wants to forcibly drop every prepended
+   * older-log row (e.g. right after a successful `clear-logs` mutation so
+   * the UI matches the now-empty `run_log_chunks` table without waiting
+   * for a full page reload). The hook reacts identically to a `runId`
+   * change — wiping `olderLogs`, the line cursor, the `hasMore` flag, and
+   * the scroll anchor baseline — but leaves `runId` alone so React keeps
+   * the same component instance mounted.
+   */
+  resetKey?: number
 }) {
   const [olderLogs, setOlderLogs] = useState<LogEvent[]>([])
   const [loadingMore, setLoadingMore] = useState(false)
@@ -84,7 +95,7 @@ export function useLogPagination({
     // prepend. Without this, swapping runId would compute a giant delta
     // from the old container's height and visibly jump the viewport.
     lastHeightRef.current = 0
-  }, [runId])
+  }, [runId, resetKey])
 
   const loadOlder = useCallback(async () => {
     if (!runId) return
