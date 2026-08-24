@@ -19,6 +19,26 @@ const EXAMPLE_SQL =
 
 const MAX_CELL_CHARS = 200
 
+const LAST_SQL_STORAGE_KEY = 'aione-cli.local-tools.last-sql'
+
+function loadLastSql(): string {
+  if (typeof window === 'undefined') return ''
+  try {
+    return window.localStorage.getItem(LAST_SQL_STORAGE_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function saveLastSql(value: string): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(LAST_SQL_STORAGE_KEY, value)
+  } catch {
+    // 忽略存储失败（隐私模式、配额超限等），不影响执行流程。
+  }
+}
+
 /**
  * 本地工具 → SQL 执行：只读 SELECT/WITH 查询 aione 数据库，
  * 结果用 Table 组件渲染。SQL 校验由后端完成（双层：正则白名单 +
@@ -26,13 +46,19 @@ const MAX_CELL_CHARS = 200
  */
 export function SqlQueryTool() {
   const { t } = useI18n()
-  const [sql, setSql] = useState('')
+  const [sql, setSql] = useState<string>(() => loadLastSql())
   const [running, setRunning] = useState(false)
   const [result, setResult] = useState<SqlQueryResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => () => abortRef.current?.abort(), [])
+
+  // 任何对 SQL 输入框的编辑都实时同步到本地存储，
+  // 下次打开 SQL 执行工具时会自动回填最后一次输入的内容。
+  useEffect(() => {
+    saveLastSql(sql)
+  }, [sql])
 
   const execute = useCallback(async () => {
     const trimmed = sql.trim()

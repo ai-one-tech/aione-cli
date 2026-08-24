@@ -19,6 +19,30 @@ import {
 } from '../../lib/api'
 import { SqlQueryTool } from './SqlQueryTool'
 
+const LAST_ACTIVE_TOOL_STORAGE_KEY = 'aione-cli.local-tools.active-id'
+
+function loadLastActiveToolId(): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.localStorage.getItem(LAST_ACTIVE_TOOL_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+function saveLastActiveToolId(id: string | null): void {
+  if (typeof window === 'undefined') return
+  try {
+    if (id === null) {
+      window.localStorage.removeItem(LAST_ACTIVE_TOOL_STORAGE_KEY)
+    } else {
+      window.localStorage.setItem(LAST_ACTIVE_TOOL_STORAGE_KEY, id)
+    }
+  } catch {
+    // 忽略存储失败（隐私模式、配额超限等），不影响选中行为。
+  }
+}
+
 /**
  * "Coding Tools → 本地工具" 面板。
  *
@@ -30,17 +54,26 @@ export function LocalToolsPanel() {
   const { t } = useI18n()
   const [tools, setTools] = useState<LocalToolDescriptor[]>([])
   const [loadFailed, setLoadFailed] = useState(false)
-  const [activeId, setActiveId] = useState<string | null>(null)
+  const [activeId, setActiveId] = useState<string | null>(() => loadLastActiveToolId())
 
+  // activeId 变化时同步写入本地存储，并刷新工具列表。
+  // （新持久化逻辑 + 既有 listLocalTools 调用合并到同一个 effect，避免两次触发。）
   useEffect(() => {
+    saveLastActiveToolId(activeId)
     const ctrl = new AbortController()
     listLocalTools(ctrl.signal)
       .then((items) => {
         setTools(items)
         setLoadFailed(false)
-        if (items.length > 0 && activeId === null) {
-          setActiveId(items[0].id)
-        }
+        if (items.length === 0) return
+        // 如果之前保存过 id 且仍在列表中，沿用用户上次的选中；
+        // 否则（首次访问 / 保存的 id 已下线）回退到第一个工具。
+        setActiveId((prev) => {
+          if (prev !== null && items.some((tool) => tool.id === prev)) {
+            return prev
+          }
+          return items[0].id
+        })
       })
       .catch(() => setLoadFailed(true))
     return () => ctrl.abort()
