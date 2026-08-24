@@ -125,22 +125,41 @@ export function useLogPagination({
         `/api/action-runs/${encodeURIComponent(runId)}/logs?${params.toString()}`,
         { signal },
       )
-      // 后端按 (created_at, seq) 全局升序, 先 stderr 再 stdout. 这里把
-      // 两个数组拼接成单一时序流 —— 跟之前的实现保持一致.
+      // 后端把全局 (created_at, seq) 升序的行按 stream 分桶到 stdout_lines
+      // / stderr_lines —— 两桶各自升序, 但桶与桶之间没有全局时序保证.
+      // 这里先合成统一 LogEvent 流, 再按 (created_at, seq) 全局升序排,
+      // 这样 fetched[0] 才是真正的"本次最早一行", 推进 beforeCreatedAt
+      // 时不会跳过更早的 stdout (反之亦然).
       const fetched: LogEvent[] = [
         ...slice.stderr_lines.map((line) => ({
           kind: 'log',
           stream: 'stderr',
           data: line.data,
           created_at: line.created_at,
+          seq: line.seq,
         })),
         ...slice.stdout_lines.map((line) => ({
           kind: 'log',
           stream: 'stdout',
           data: line.data,
           created_at: line.created_at,
+          seq: line.seq,
         })),
       ]
+      fetched.sort((a, b) => {
+        // RFC3339 字符串字典序与时间序并不严格等价 —— 整数秒 "..03+00:00" 的
+        // '+' (0x2B) 比小数秒 ".7" 的 '.' (0x2E) 更小, 一旦后端出现过 nanos=0
+        // 的行 (整数秒, 无小数部分), 字典序会把"更晚一秒"的行排到"更早一行"
+        // 之前, 游标 fetched[0]?.created_at 会取到偏晚的时间戳, 早期行永久
+        // 丢失. Date.parse 把字符串统一归一到 UTC 毫秒数, 跨时区 / 跨小数秒
+        // 位数都安全; 解析失败时退化到 seq 兜底保持稳定次序.
+        const ta = Date.parse(a.created_at)
+        const tb = Date.parse(b.created_at)
+        if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) {
+          return ta - tb
+        }
+        return a.seq - b.seq
+      })
       setOlderLogs((prev) => {
         const seen = new Set<string>()
         const merged: LogEvent[] = []
@@ -154,11 +173,24 @@ export function useLogPagination({
           seen.add(key)
           merged.push(event)
         }
+        // olderLogs 在 UI 上位于 liveLogs 之前, 必须保持全局时序, 否则
+        // 多次 prepend 之间会产生"老-新-老-新"错位. 排序键稳定 (created_at
+        // + seq), 重复跑不会抖动.
+        merged.sort((a, b) => {
+          // 见外层 fetched.sort 同款注释: 必须用 Date.parse 解析成毫秒数,
+          // 不能直接字典序比 RFC3339 字符串, 否则整数秒 vs 小数秒会倒挂.
+          const ta = Date.parse(a.created_at)
+          const tb = Date.parse(b.created_at)
+          if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) {
+            return ta - tb
+          }
+          return a.seq - b.seq
+        })
         return merged
       })
       // 推进游标: 用本次拉到所有行 (按 created_at 升序) 的最早一行
       // created_at —— 这样下一轮请求拿到比"本次最早"还要早的行, 物理
-      // 上不会跟本次有重叠.
+      // 上不会跟本次有重叠. fetched 已全局排序, fetched[0] 即全局最早.
       const earliest = fetched[0]?.created_at
       if (earliest) setBeforeCreatedAt(earliest)
       // 方案 B (PR 3): 直接用后端 has_more 判定, 不再用 fetched.length 推断.
@@ -238,6 +270,9 @@ type LogEvent = {
   stream: string
   data: string
   created_at: string
+  // 后端 RunLogLine.seq —— 用来在同一 created_at 内做稳定排序, 避免相邻
+  // 秒内的多行 fetch 后顺序抖动.
+  seq: number
 }
 
 /**

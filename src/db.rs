@@ -2369,6 +2369,97 @@ mod tests {
         assert!(!p4.has_more);
     }
 
+    /// stdout / stderr 交错写入时, 拉到的整页里"最早的 stdout 行"可能比
+    /// "最早的 stderr 行"更老 —— 后端按 (created_at, seq) 升序扫描后分桶
+    /// 到 stdout_lines / stderr_lines, 这两桶各自升序, 但桶间无全局时序
+    /// 保证. 前端 useLogPagination 之前误用 stderr_lines[0] 作 before_created_at
+    /// 游标, 会在第二轮请求里用 SQL `created_at < ts` 跳过更早的 stdout 行,
+    /// 表现为"往上滚没那么多日志 / 早期行永久丢失".
+    #[test]
+    fn load_run_logs_interleaved_streams_pagination_keeps_global_order() {
+        let (_dir, db) = test_db();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        seed_run(&db, &run_id, "demo", 0);
+
+        // 交错 4 个 chunk: stdout@ts01, stderr@ts02, stdout@ts03, stderr@ts04.
+        // 最早的 stdout 是 ts01, 最早的 stderr 是 ts02 —— 全局最早是 ts01.
+        let cases: &[(&str, i64, &str, &str)] = &[
+            ("stdout", 0, "2024-01-01T00:00:01+00:00", "s1\n"),
+            ("stderr", 0, "2024-01-01T00:00:02+00:00", "e1\n"),
+            ("stdout", 1, "2024-01-01T00:00:03+00:00", "s2\n"),
+            ("stderr", 1, "2024-01-01T00:00:04+00:00", "e2\n"),
+        ];
+        for (stream, seq, ts, content) in cases {
+            db.append_run_log_chunk(&run_id, stream, *seq, content, 1, content.len() as i64, ts)
+                .unwrap();
+        }
+
+        // 第一页: 全量读, 断言 stdout_lines 与 stderr_lines 各自按 ts 升序,
+        // 即便后端按 (created_at, seq) 全局扫过再分桶 —— 这两个桶内部必须
+        // 仍然保持 ts 升序, 前端按 created_at 合并后才能拿到正确的全局流.
+        let p1 = db.load_run_logs(&run_id, None, 100).unwrap();
+        assert_eq!(p1.total_lines, 4);
+        assert_eq!(
+            p1.stdout_lines
+                .iter()
+                .map(|l| (l.created_at.as_str(), l.data.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("2024-01-01T00:00:01+00:00", "s1"),
+                ("2024-01-01T00:00:03+00:00", "s2"),
+            ]
+        );
+        assert_eq!(
+            p1.stderr_lines
+                .iter()
+                .map(|l| (l.created_at.as_str(), l.data.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("2024-01-01T00:00:02+00:00", "e1"),
+                ("2024-01-01T00:00:04+00:00", "e2"),
+            ]
+        );
+
+        // 关键断言 (前端 bug 的根因): 全局最早一行是 stdout(ts01), 不是
+        // stderr(ts02). 前端必须按 created_at 全局取 min, 不能用任一桶的 [0].
+        let global_min_created_at = p1
+            .stdout_lines
+            .iter()
+            .chain(p1.stderr_lines.iter())
+            .map(|l| l.created_at.as_str())
+            .min()
+            .unwrap();
+        assert_eq!(global_min_created_at, "2024-01-01T00:00:01+00:00");
+
+        // 第二页: 用 global_min_created_at 作游标取下一片, 必须能拉到比它
+        // 更早的行 —— 我们的样本里没有更早, 但保证"游标 = 全局最早"时
+        // 返回的 slice 非空 (这里 ts01 是最早, 严格小于 ts01 应返回空).
+        // 顺便验证"游标 = stderr 最早 (错误取值)"会跳过 stdout(ts01) 行,
+        // 即 p1.stdout_lines[0] 在游标 = ts02 时不再出现 —— 这正是前端
+        // 错误取值后导致早期 stdout 永久丢失的根因.
+        let p2_correct = db
+            .load_run_logs(&run_id, Some("2024-01-01T00:00:01+00:00"), 100)
+            .unwrap();
+        assert_eq!(p2_correct.total_lines, 0);
+        assert!(p2_correct.stdout_lines.is_empty());
+        assert!(p2_correct.stderr_lines.is_empty());
+
+        // 错误用法: 用 stderr 桶的 earliest (ts02) 作游标, stdout(ts01) 行
+        // 被 SQL `created_at < ts02` 跳过. 这条路径不应被前端再走到 —— 但
+        // 我们在测试里固化下来, 任何人未来重构 `load_run_logs` 时都能一眼
+        // 看到这个分桶/游标契约.
+        let p2_wrong_cursor = db
+            .load_run_logs(&run_id, Some("2024-01-01T00:00:02+00:00"), 100)
+            .unwrap();
+        assert_eq!(p2_wrong_cursor.total_lines, 1);
+        assert!(
+            p2_wrong_cursor.stdout_lines.is_empty(),
+            "stdout@ts01 应被 before_created_at=ts02 严格小于过滤掉 —— 这就是前端用 stderr 桶 earliest 误当游标时丢失的行"
+        );
+        assert_eq!(p2_wrong_cursor.stderr_lines.len(), 1);
+        assert_eq!(p2_wrong_cursor.stderr_lines[0].data, "e1");
+    }
+
     #[test]
     fn clear_run_logs_v2_removes_chunks_and_meta() {
         let (_dir, db) = test_db();
