@@ -283,19 +283,28 @@ async fn serve(
                 tracing::warn!(error = %err, "action run rehydrate failed");
             }
         }
-        match state.inner.db.reconcile_running_runs(grace_secs) {
-            Ok(ids) if !ids.is_empty() => {
-                tracing::info!(
-                    count = ids.len(),
-                    grace_secs,
-                    "reconciled orphan action runs to abandoned"
-                );
-            }
-            Ok(_) => {
-                tracing::debug!("startup orphan reconciler found no stale running rows");
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "startup orphan reconciler failed");
+        // `rehydrate()` already reconciles every `running` row (PID-alive
+        // reattach + grace fallback for PID-less rows) when `runs_detached`
+        // is on. Running the old time-only reconciler unconditionally right
+        // after would re-sweep the rows `rehydrate()` just reattached as
+        // alive and immediately flip them back to `abandoned`, since its
+        // cutoff (`now - grace_secs`) matches any `started_at` in the past.
+        // Only fall back to it when `rehydrate()` didn't run at all.
+        if !runs_detached {
+            match state.inner.db.reconcile_running_runs(grace_secs) {
+                Ok(ids) if !ids.is_empty() => {
+                    tracing::info!(
+                        count = ids.len(),
+                        grace_secs,
+                        "reconciled orphan action runs to abandoned"
+                    );
+                }
+                Ok(_) => {
+                    tracing::debug!("startup orphan reconciler found no stale running rows");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "startup orphan reconciler failed");
+                }
             }
         }
     }

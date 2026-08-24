@@ -885,24 +885,28 @@ impl Database {
         Ok(())
     }
 
-    /// 加载指定 run 的日志分片. 按写入时序 (created_at, seq) 全局升序
-    /// 读取该 run 的 chunks, 然后按 `before_created_at` 严格小于 + limit
-    /// 切片. `before_created_at` 是可选的"上界游标" —— 严格小于比较保证
-    /// "已通过 WS 实时推送看到的行" (前端用 liveLogs.created_at 当作游标
-    /// 传入) 不会在历史分页里被重复返回。
+    /// 加载指定 run 的日志分片. `before_created_at` 是可选的"上界游标" ——
+    /// 严格小于比较保证"已通过 WS 实时推送看到的行" (前端用
+    /// liveLogs.created_at 当作游标传入) 不会在历史分页里被重复返回。
     ///
-    /// - `before_created_at`: Some 时只返回 created_at 严格小于它的行;
-    ///   None 时从头开始 (即返回该 run 的最早历史).
+    /// - `before_created_at`: Some 时, 取 created_at 严格小于它的行里
+    ///   **最靠近游标** 的一页 (即紧挨着调用方已经看到的内容往前翻一页),
+    ///   而不是该 run 最早的一页 —— 否则长时间运行的 run 每次向上滚动
+    ///   都会跳回到日志开头, 而不是紧接着当前可见内容往前翻. 为此按
+    ///   (created_at, seq) 降序取够 chunk_rows_limit 个 chunk 后再倒序
+    ///   拼回时间正序, 取尾部 limit 行 (离游标最近的一批).
+    ///   None 时从头开始 (即返回该 run 的最早历史) —— 用于 liveLogs 还
+    ///   是空的边界情况 (还没收到任何实时行, 没有"已看到的内容"可对齐).
     /// - `limit`: 最多取 M 行 (>=1).
     ///
     /// SQL 用 chunk-level limit (chunk_rows_limit = max(limit*4, 200))
     /// 防止超大 run 全部 chunks 都拉进内存 —— 仅读够拼出 limit 行的
-    /// 早期 chunks 即可. 行级 created_at 取 chunk 的 created_at, 同
-    /// chunk 内多行共享.
+    /// chunks 即可. 行级 created_at 取 chunk 的 created_at, 同 chunk
+    /// 内多行共享.
     ///
     /// 返回的 `total_lines` 来自 `runs_log_meta` 累计; `has_more` 在
-    /// "实际拉到的 chunks 数量达到 chunk_rows_limit" 时为 true (意味着
-    /// 还存在更早的 chunks).
+    /// "实际拉到的 chunks 数量达到 chunk_rows_limit" 或"窗口内剩余行数
+    /// 超过本页 limit" 时为 true (意味着游标以下还有更早的行没返回).
     pub fn load_run_logs(
         &self,
         run_id: &str,
@@ -933,9 +937,10 @@ impl Database {
         // 也只是得到一个错值. 这里用 saturating 限制上限到 i64::MAX 范围内.
         let chunk_rows_limit = (limit_clamped as i64).saturating_mul(4).max(200);
 
-        // (stream, seq, content, created_at) 全局按 (created_at, seq)
-        // 升序, 拉 limit*4 个 chunks 就够拼出 limit 行. 同 chunk 多行
-        // 时 (典型的批量输出) 行级 created_at 与 chunk created_at 相同.
+        // 有游标时 (Some) 需要"离游标最近的一页", 所以按 (created_at, seq)
+        // **降序** 拉 chunk_rows_limit 个 chunk (离游标最近的先来), 之后
+        // 在内存里 reverse 回时间正序. 没有游标时 (None) 语义是"从头开始",
+        // 保持原来的升序 + 直接截头.
         // 用单独定义的 row 解析函数 + match 分支, 避免两条 query_map 调
         // 用各自的匿名 closure 被推导成不同类型.
         fn parse_chunk_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, String, String)> {
@@ -950,11 +955,12 @@ impl Database {
         // SQL 文本 —— query_map 借用的 Statement 必须在循环期间持续存活, 而
         // if let/match 分支里 prepare 会让 Statement 在分支结束时 drop, 借
         // 用失效. 所以 prepare 写在 match 外面, 只在 match 里挑 SQL.
+        let has_cursor = before_created_at.is_some();
         let sql = match before_created_at {
             Some(_) => {
                 "select stream, seq, content, created_at from run_log_chunks
                  where run_id = ?1 and created_at < ?2
-                 order by created_at asc, seq asc
+                 order by created_at desc, seq desc
                  limit ?3"
             }
             None => {
@@ -973,15 +979,22 @@ impl Database {
             None => stmt.query_map(params![run_id, chunk_rows_limit], parse_chunk_row)?,
         };
 
-        // 一次扫描拼成 (created_at, stream, seq, line) 流. 行级时序
-        // 由 (created_at, seq) 决定 —— chunk 级 LIMIT 截断不会让分片内
-        // 的行失序. MappedRows::next() 返回 Result<T, _>, 通过 take +
-        // filter_map 跳过任何 Err 来模拟 while-let-Ok.
-        let mut all_lines: Vec<(String, i64, &'static str, String)> = Vec::new();
-        let mut chunk_count = 0usize;
+        // 一次扫描拼成 chunk 行流 (仍是 SQL 返回的顺序: 有游标时降序, 无
+        // 游标时升序). MappedRows::next() 返回 Result<T, _>, 通过 take
+        // 消费掉整个游标来模拟 while-let-Ok, 出错直接 `?` 冒泡.
+        let mut chunk_rows: Vec<(String, i64, String, String)> = Vec::new();
         for row_result in (&mut stmt).take(usize::MAX) {
-            let (stream, seq, content, created_at) = row_result?;
-            chunk_count += 1;
+            chunk_rows.push(row_result?);
+        }
+        let chunk_count = chunk_rows.len();
+        // 有游标时 SQL 是降序 (离游标最近的 chunk 排最前), reverse 回
+        // 时间正序, 这样下面展开出的 all_lines 才是"该 run 全局升序"的
+        // 一段连续窗口, 而不是把离游标最近的内容拼到最前面.
+        if has_cursor {
+            chunk_rows.reverse();
+        }
+        let mut all_lines: Vec<(String, i64, &'static str, String)> = Vec::new();
+        for (stream, seq, content, created_at) in chunk_rows {
             let stream_ref: &'static str = match stream.as_str() {
                 "stdout" => "stdout",
                 _ => "stderr",
@@ -993,9 +1006,15 @@ impl Database {
 
         let total_built = all_lines.len();
         let take = total_built.min(limit_clamped);
+        // 无游标 (从头读): 取窗口最前面的 `take` 行 (最早历史).
+        // 有游标 (向上翻页): 取窗口最靠后的 `take` 行 —— 即离游标最近的
+        // 一页, 而不是这个 chunk_rows_limit 窗口里最早的一页. 否则 pageSize
+        // 远小于窗口总行数时, 翻页会一直卡在窗口最早的一小段, 永远碰不到
+        // 紧挨游标的内容.
+        let start = if has_cursor { total_built - take } else { 0 };
         let mut stdout_lines: Vec<RunLogLine> = Vec::new();
         let mut stderr_lines: Vec<RunLogLine> = Vec::new();
-        for (created_at, seq, stream, line) in all_lines.into_iter().take(take) {
+        for (created_at, seq, stream, line) in all_lines.into_iter().skip(start).take(take) {
             let entry = RunLogLine { seq, created_at, data: line };
             match stream {
                 "stdout" => stdout_lines.push(entry),
@@ -1003,10 +1022,12 @@ impl Database {
             }
         }
         // has_more: 当拉到 chunk_rows_limit 个 chunks 时, 还可能存在更早
-        // chunks (即更早 created_at 的行). 此时 has_more=true. 行级 limit 截
-        // 断不计入 has_more —— 用户拉到的"刚好 limit 行"也可能代表全部历史
-        // (只是最后一页恰好填填时).
-        let has_more = chunk_count as i64 >= chunk_rows_limit;
+        // chunks (即更早 created_at 的行), 此时 has_more=true. 有游标时
+        // 还要额外判断: 即便 chunk 数没有触及 chunk_rows_limit (即游标以下
+        // 的 chunks 已经读全了), 但这批 chunks 展开出的行数超过本页 limit
+        // 时, 窗口里离游标更远的那部分行还没返回, 同样需要 has_more=true.
+        let has_more = chunk_count as i64 >= chunk_rows_limit
+            || (has_cursor && total_built > take);
         Ok(RunLogSlice {
             run_id: run_id.to_string(),
             total_lines: total,
@@ -2561,6 +2582,47 @@ mod tests {
         );
         assert_eq!(p2_wrong_cursor.stderr_lines.len(), 1);
         assert_eq!(p2_wrong_cursor.stderr_lines[0].data, "e1");
+    }
+
+    /// 长时间运行的 run (例如 `ping`) 里, chunk 数量远超一页 (`limit`) 时,
+    /// 向上翻页必须返回"紧挨着游标"的那一页, 而不是该 run 最早的一页 ——
+    /// 否则用户在活跃日志里往上滚一下, 视图会直接跳回到几十分钟前的
+    /// 日志开头, 复现的正是线上"before_created_at 参数取值不对"的现象.
+    #[test]
+    fn load_run_logs_pages_near_cursor_not_from_run_start() {
+        let (_dir, db) = test_db();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        seed_run(&db, &run_id, "demo", 0);
+
+        // 20 个 stdout chunk, 每个 1 行, created_at 从 ts=1 递增到 ts=20.
+        for i in 1..=20i64 {
+            let ts = format!("2024-01-01T00:00:{i:02}+00:00");
+            db.append_run_log_chunk(&run_id, "stdout", i, &format!("line{i}\n"), 1, 6, &ts)
+                .unwrap();
+        }
+
+        // 游标 = ts=20 (模拟"实时 tail 里已看到的最早一行"), limit=5:
+        // 应该拿到紧挨游标的 ts=15..19 (离游标最近的一页), 而不是该 run
+        // 最早的 ts=1..5.
+        let page = db
+            .load_run_logs(&run_id, Some("2024-01-01T00:00:20+00:00"), 5)
+            .unwrap();
+        assert_eq!(
+            page.stdout_lines.iter().map(|l| l.data.as_str()).collect::<Vec<_>>(),
+            vec!["line15", "line16", "line17", "line18", "line19"],
+        );
+        assert!(page.has_more, "游标以下还有 ts=1..14 的 14 行没返回");
+
+        // 继续向上翻一页: 游标推进到刚拿到的最早一行 (ts=15), 应该紧接着
+        // 拿到 ts=10..14, 依旧连续, 不应该再跳回 run 开头.
+        let page2 = db
+            .load_run_logs(&run_id, Some("2024-01-01T00:00:15+00:00"), 5)
+            .unwrap();
+        assert_eq!(
+            page2.stdout_lines.iter().map(|l| l.data.as_str()).collect::<Vec<_>>(),
+            vec!["line10", "line11", "line12", "line13", "line14"],
+        );
+        assert!(page2.has_more);
     }
 
     #[test]
