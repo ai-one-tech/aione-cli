@@ -8,7 +8,7 @@ import Settings from 'lucide-react/dist/esm/icons/settings'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open'
 import { ToastStack } from './components/ToastStack'
 import { Button } from './components/ui/button'
-import { SseStatusIndicator } from './components/SseStatusIndicator'
+import { RealtimeStatusIndicator } from './components/RealtimeStatusIndicator'
 import { Input } from './components/ui/input'
 import { TabsList, TabsTrigger } from './components/ui/tabs'
 import { ActionFormDialog } from './features/actions/ActionFormDialog'
@@ -1637,7 +1637,7 @@ export function App() {
             </TabsTrigger>
           </TabsList>
           <div className="flex items-center gap-2">
-            <SseStatusIndicator
+            <RealtimeStatusIndicator
               okLabel={t('realtime.connectionOk')}
               degradedLabel={t('realtime.connectionDegraded')}
             />

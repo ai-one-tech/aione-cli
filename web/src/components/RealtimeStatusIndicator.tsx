@@ -27,12 +27,12 @@ function stateTone(state: RealtimeConnectionState): 'success' | 'warning' | 'dan
 
 /**
  * Compact dot-and-popover indicator for the single `/api/realtime`
- * WebSocket. Renders a green dot while `state === 'open'`, red otherwise.
+ * WebSocket connection. Renders a green dot while `state === 'open'`, red otherwise.
  * Clicking the dot opens a popover with: endpoint URL (copyable), subscribed
  * topics, connected-at / uptime, and reconnect count + manual reconnect
  * button.
  */
-export function SseStatusIndicator({
+export function RealtimeStatusIndicator({
   okLabel,
   degradedLabel,
 }: {

@@ -149,7 +149,7 @@ curl -X POST http://127.0.0.1:37891/api/probe/ingest \
 
 - **Querying**:
   - MCP (public, no authentication): `probe_event_query` (filter by `app_id`/`session_id`/`type`/`level`/`since`/`until`/keyword `q`), `probe_app_list`, `probe_session_list`. Tool descriptions use the "Coding Tools" wording, not "probe".
-  - REST (authenticated, same as the rest of `/api/*`): `GET /api/probe/events`, `GET /api/probe/events/:id`, `GET /api/probe/apps`, `GET /api/probe/sessions`, `GET /api/probe/events/stream` (SSE realtime push).
+  - REST (authenticated, same as the rest of `/api/*`): `GET /api/probe/events`, `GET /api/probe/events/:id`, `GET /api/probe/apps`, `GET /api/probe/sessions`. Realtime push goes through the unified WebSocket endpoint `/api/realtime` (subscribe to topic `probe_events`), see the API overview below.
   - The "Coding Tools" tab in the web console offers a filterable (app/session/level) list view with event detail.
 - **Retention**: Coding Tools events are cleaned up automatically after a configurable number of days (default 14), adjustable from the web console's Settings dialog (`settings.probe_retention_days` in the config file).
 
@@ -384,7 +384,7 @@ Common APIs include:
 - `GET /api/probe/events/{id}`
 - `GET /api/probe/apps`
 - `GET /api/probe/sessions`
-- `GET /api/probe/events/stream` — SSE realtime push
+- `GET /api/realtime` — unified WebSocket realtime push endpoint; carries snapshot + delta frames for all topics (`action_runs`, `pm2_processes`, `term_grid_actions`, `runs`, `probe_events`)
 - `POST /mcp` — MCP JSON-RPC 2.0 endpoint, see [MCP Interface](#mcp-interface)
 
 ## FAQ

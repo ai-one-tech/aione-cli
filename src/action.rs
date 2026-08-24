@@ -113,10 +113,10 @@ pub struct ActionRunManager {
     terminal_log_list_lines: Arc<AtomicUsize>,
     db: Database,
     /// Global event bus: every state change sent to a per-run `sender` is also
-    /// mirrored here so SSE handlers can subscribe to *all* runs at once.
+    /// mirrored here so realtime subscribers can subscribe to *all* runs at once.
     all_sender: broadcast::Sender<ActionRunEvent>,
-    /// Optional sender for the runs-history SSE stream. Tests that don't need
-    /// this bus pass `None` (or use the existing 2-arg constructor).
+    /// Optional sender for the runs-history realtime stream. Tests that don't
+    /// need this bus pass `None` (or use the existing 2-arg constructor).
     runs_sender: Option<broadcast::Sender<crate::runs_event::RunsEvent>>,
     credentials: Arc<RwLock<Option<crate::credentials::CredentialsFile>>>,
     /// Coalescing window for the per-run flush loop. Each running run gets
@@ -415,9 +415,9 @@ impl ActionRunManager {
     /// Subscribe to status/log events from **every** action run managed by this
     /// `ActionRunManager`. The first call to `subscribe_all` after a fresh
     /// `broadcast::channel` always yields lag-free events from the moment the
-    /// receiver exists; the SSE handler is expected to grab the receiver
+    /// receiver exists; the realtime handler is expected to grab the receiver
     /// *before* pushing its `snapshot` frame.
-    #[allow(dead_code)] // Wired into the global SSE handler in Phase 1b (task #2).
+    #[allow(dead_code)] // Wired into the global realtime handler (`/api/realtime` topic action_runs).
     pub fn subscribe_all(&self) -> broadcast::Receiver<ActionRunEvent> {
         self.all_sender.subscribe()
     }
@@ -637,8 +637,9 @@ impl ActionRunManager {
             .await
             .insert(action_id_for_active, run_id.clone());
 
-        // Let every open `/api/action-runs/stream` SSE see the new run
-        // immediately instead of waiting up to 5s for the next heartbeat.
+        // Let every open `/api/realtime` subscriber (topic: action_runs)
+        // see the new run immediately instead of waiting up to 5s for the
+        // next heartbeat.
         push_created_event(&run).await;
 
         let manager = self.clone();
@@ -1203,7 +1204,7 @@ where
     tokio::spawn(async move {
         // 跨重启存活：每行除了写内存缓冲，还要追写到 log_file。
         // 文件路径在 spawn 时已经算好并落库；这里只负责写。
-        // 写失败仅记 warning，不影响内存缓冲与前端 SSE 推送。
+        // 写失败仅记 warning，不影响内存缓冲与实时推送。
         let mut file = match tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1224,8 +1225,8 @@ where
                         // Skip empty lines: tokio's `BufReader::lines()`
                         // returns `Ok(Some(""))` whenever it sees a stray
                         // `\n`, `\r`, or `\r\n` boundary with nothing in
-                        // between. Forwarding such an event to the SSE bus
-                        // would render as a phantom `[stdout]` line with no
+                        // between. Forwarding such an event to the realtime
+                        // bus would render as a phantom `[stdout]` line with no
                         // payload on the frontend. Skipping here also keeps
                         // the in-memory stdout/stderr buffers and the SQLite
                         // `runs.stdout` / `runs.stderr` columns free of empty
@@ -1386,9 +1387,9 @@ fn spawn_waiter(
 /// 1. 周期性 `is_alive(pid)`（默认 250ms）探测 detached 子进程；
 /// 2. 进程退出时调用 `finish_run`（exit_code=-1, stopped=false），
 ///    写 SQLite 并从 `runs` map 移除，让前端收到 `failed` 终态；
-/// 3. tail 日志文件、把新增行作为 SSE 事件推给前端订阅者。
+/// 3. tail 日志文件、把新增行作为实时事件推给前端订阅者。
 ///
-/// 第 3 条的精确实现（行级 cursor、stdout/stderr 前缀解析、SSE
+/// 第 3 条的精确实现（行级 cursor、stdout/stderr 前缀解析、实时
 /// broadcast）将在任务 5.1 / 5.2 阶段补齐；本函数先把骨架立起来，
 /// 保证 rehydrate 之后的 run 能被 stop、被观察为 `running`。
 fn spawn_reattach_watcher(
@@ -1465,7 +1466,7 @@ async fn replay_log_file(
 
 /// Drop the per-run stdout/stderr string buffers and the bounded log
 /// `VecDeque`. Called from `spawn_waiter` after the run has been persisted
-/// to SQLite and the SSE terminal event has been broadcast. Keeping the
+/// to SQLite and the terminal event has been broadcast. Keeping the
 /// `meta` `RwLock` alive is fine — it's just a handful of small strings.
 async fn release_run_buffers(run: &Arc<ManagedActionRun>) {
     run.stdout.lock().await.clear();
@@ -1771,8 +1772,8 @@ async fn flush_run(run: &Arc<ManagedActionRun>, db: &Database) -> bool {
 }
 
 /// Lifecycle control events broadcast on the global `all_sender` so that
-/// any SSE subscriber (`/api/action-runs/stream`) sees the run appear or
-/// disappear in real time, not only after the next 5s heartbeat. We piggy-
+/// any `/api/realtime` subscriber (topic: action_runs) sees the run appear
+/// or disappear in real time, not only after the next 5s heartbeat. We piggy-
 /// back on the existing `ActionRunEvent` envelope so the frontend can use
 /// the same `switch (kind)` dispatch it already has for `status` / `log` /
 /// `running_tick` — the per-event payload fields below carry just enough
@@ -2543,8 +2544,8 @@ mod tests {
             5000,
         );
 
-        // Subscribe *before* running anything; per spec-delta, the SSE handler
-        // must grab the receiver prior to emitting its snapshot frame to avoid
+        // Subscribe *before* running anything; per spec-delta, the realtime
+        // handler must grab the receiver prior to emitting its snapshot frame to avoid
         // missing events that fire during the snapshot window.
         let mut all_rx = manager.subscribe_all();
 
@@ -2810,7 +2811,7 @@ mod tests {
 
         // `wait_for_status` returns once `get` reports a terminal status, but
         // `spawn_waiter` releases the in-memory entry slightly later (after
-        // the SQLite `finish_run` write and the SSE terminal event). Poll a
+        // the SQLite `finish_run` write and the terminal event). Poll a
         // few more times so we observe the steady state rather than racing
         // the cleanup task.
         let mut released = false;
