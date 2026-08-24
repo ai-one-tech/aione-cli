@@ -103,17 +103,23 @@ export function ActionLogsDialog({
     stickToBottomRef.current = true
     const frame = requestAnimationFrame(() => {
       scrollElementToBottom(logRef.current)
-      attachLogPagination(logRef.current)
     })
     return () => cancelAnimationFrame(frame)
-    // We intentionally omit `attachLogPagination` from the deps: it gets a
-    // fresh reference on every render (its useCallback depends on the
-    // pagination cursor), which would re-run this effect on every SSE
-    // delta and churn the scroll listener. The hook itself detaches the
-    // previous listener before adding a new one, so re-attaching to the
-    // same DOM node is safe if it ever does happen.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, run?.id])
+
+  // 单独用一个 effect 绑定/重绑滚动监听 —— `attachLogPagination` 在
+  // `beforeCreatedAt` 游标推进后会拿到新的引用 (它的 useCallback 依赖
+  // 分页游标), 必须让这个 effect 跟着重跑, 否则 DOM 上绑的 onScroll 闭包
+  // 永远是"打开 Dialog 那一刻"的 loadOlder, 之后每次滚动触发的都是同一个
+  // 过期游标 —— 翻页请求永远带着同一个 before_created_at, 翻不到更早的
+  // 历史。之前把这一步和上面的"强制贴底"合并成一个 effect、又特意把
+  // attachLogPagination 排除出 deps 来避免这个重绑, 就是这里卡住的根因。
+  // `attach` 自身用 boundElementRef/boundListenerRef 保证了重复调用时先
+  // 卸载旧监听器再挂新的, 所以这里放心让它随游标一起重绑。
+  useEffect(() => {
+    if (!open) return
+    attachLogPagination(logRef.current)
+  }, [open, attachLogPagination])
 
   // 新日志追加时: 只有用户当前仍贴在底部才自动滚到底,
   // 否则保持原 viewport 不动, 让用户能继续阅读历史。

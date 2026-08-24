@@ -97,18 +97,29 @@ export function useLogPagination({
   // compares this against the previous value to know whether the height
   // change came from olderLogs or the live tail.
   const lastTailGrewRef = useRef(0)
+  // `initialBeforeCreatedAt` 是父组件按 liveLogs 当前最小 created_at 算出
+  // 来的 —— 对一个还在跑的 run, liveLogs 是被裁到 logLineLimit 的滑动窗口
+  // (见 App.tsx 'log' 分支的 next.slice), 每来一条新行, 最老的一行就被挤
+  // 出窗口, 于是这个值每次都会往后漂移. 用 ref 存它, 只在 effect 里读取
+  // "触发这次 reset 时刻" 的值, 不把它放进 deps —— 否则每次 liveLogs 窗口
+  // 一滑动, 这个 effect 就跟着重跑, 把已经翻到更早历史的 beforeCreatedAt
+  // 和 olderLogs 全部冲掉, 表现为"游标只跟着当前时间漂移, 越滚越新, 翻不
+  // 到更早的历史".
+  const initialBeforeCreatedAtRef = useRef(initialBeforeCreatedAt)
+  initialBeforeCreatedAtRef.current = initialBeforeCreatedAt
 
   useEffect(() => {
     setOlderLogs([])
     setError(null)
     setHasMore(true)
-    setBeforeCreatedAt(initialBeforeCreatedAt ?? null)
+    setBeforeCreatedAt(initialBeforeCreatedAtRef.current ?? null)
     loadingRef.current = false
     // Reset the anchor baseline so the next render isn't treated as a
     // prepend. Without this, swapping runId would compute a giant delta
     // from the old container's height and visibly jump the viewport.
     lastHeightRef.current = 0
-  }, [runId, resetKey, initialBeforeCreatedAt])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runId, resetKey])
 
   const loadOlder = useCallback(async () => {
     if (!runId) return
@@ -160,19 +171,14 @@ export function useLogPagination({
         }
         return a.seq - b.seq
       })
+      // 推进游标: 直接取"本次 API 返回数据"排序后的第一条 (即本次响应里
+      // 最早的一行) 的 created_at 作为下一页的 before_created_at. 这样每
+      // 请求一次游标就往更早推进一次, 不会因为翻到最早历史后 merged[0]
+      // 固定不动而卡住、重复请求同一个 before_created_at. fetched 已在上
+      // 面按 (created_at, seq) 全局升序排过, 所以 fetched[0] 就是本次最早行.
+      const nextCursor = fetched[0]?.created_at
       setOlderLogs((prev) => {
-        const seen = new Set<string>()
-        const merged: LogEvent[] = []
-        for (const event of [...fetched, ...prev]) {
-          // 去重 key 用 created_at + stream + data —— 即便两行 data
-          // 相同但 created_at 不同, 视为不同行; 同时也兼容历史分页
-          // (created_at 存在) 与实时 SSE (created_at 存在) 在同一个
-          // seen set 里正确去重.
-          const key = `${event.created_at}-${event.stream}-${event.data}`
-          if (seen.has(key)) continue
-          seen.add(key)
-          merged.push(event)
-        }
+        const merged: LogEvent[] = [...fetched, ...prev]
         // olderLogs 在 UI 上位于 liveLogs 之前, 必须保持全局时序, 否则
         // 多次 prepend 之间会产生"老-新-老-新"错位. 排序键稳定 (created_at
         // + seq), 重复跑不会抖动.
@@ -188,11 +194,9 @@ export function useLogPagination({
         })
         return merged
       })
-      // 推进游标: 用本次拉到所有行 (按 created_at 升序) 的最早一行
-      // created_at —— 这样下一轮请求拿到比"本次最早"还要早的行, 物理
-      // 上不会跟本次有重叠. fetched 已全局排序, fetched[0] 即全局最早.
-      const earliest = fetched[0]?.created_at
-      if (earliest) setBeforeCreatedAt(earliest)
+      // 只有本次确实拿到数据才推进游标; fetched 为空时保持原游标不动
+      // (通常此时 has_more 也为 false, 分页自然停止).
+      if (nextCursor) setBeforeCreatedAt(nextCursor)
       // 方案 B (PR 3): 直接用后端 has_more 判定, 不再用 fetched.length 推断.
       // 这避免了 "最后一片恰好等于 pageSize" 时误判 hasMore=false 的问题.
       setHasMore(slice.has_more)
