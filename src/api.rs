@@ -1117,9 +1117,13 @@ async fn run_term_grid_action(
 
 #[derive(Debug, Deserialize, Default)]
 struct ActionRunLogsQuery {
-    /// 跳过前 N 行. 默认 0 = 从头读.
+    /// 严格小于此 rfc3339 时间戳的行才返回. None = 从头读 (返回最早历史).
+    /// 前端用 liveLogs 里的最小 created_at 当初值, 严格小于比较保证"已通过
+    /// WS 实时推送看到的行" 不会在历史分页里被重复返回. WS 帧 created_at
+    /// 与 SQLite 落库 created_at 共用同一份字面量 (见 spawn_reader), 即便
+    /// 落库发生在 WS 推送前几微秒, 也不会因时钟误差出现漏掉或重复.
     #[serde(default)]
-    offset: Option<usize>,
+    before_created_at: Option<String>,
     /// 取 M 行. 默认 200, 上限 5000 防止单次响应过大.
     #[serde(default)]
     limit: Option<usize>,
@@ -1277,22 +1281,32 @@ async fn clear_action_run_logs(
 /// run, 也支持运行中 run (运行中 run 的 chunks 在 spawn_reader 阶段已
 /// 增量落库, 这里读到的是当前已持久化的快照).
 ///
+/// 方案 B (PR 5): 分页接口.
+/// `GET /api/action-runs/:id/logs?before_created_at=X&limit=M`.
+/// 直接走 `Database::load_run_logs` (按 created_at 全局时序切片),
+/// 不经过 ActionRunManager, 因为日志分页是"读 DB"语义, 不需要走
+/// 运行中的内存逻辑. 既支持已结束 run, 也支持运行中 run (运行中
+/// run 的 chunks 在 spawn_reader 阶段已增量落库, 这里读到的是
+/// 当前已持久化的快照).
+/// `` `
+/// `before_created_at` 是上界游标 —— 严格小于比较保证前端用
+/// liveLogs.created_at 推进时不会重复拉已收到 WS 帧的行.
+/// None = 从头读 (返回该 run 的最早历史).
+///
 /// 返回结构与前端 `useLogPagination` 协议对齐:
 ///   - `total_lines`: 该 run 总行数 (来自 runs_log_meta)
-///   - `offset` / `limit`: echo
 ///   - `has_more`: 是否还有更早历史
-///   - `events` 字段缺失 — 实际字段为 stdout_lines / stderr_lines
+///   - `stdout_lines` / `stderr_lines`: 每项是 RunLogLine (含 seq, created_at, data)
 async fn action_run_logs(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<ActionRunLogsQuery>,
 ) -> Result<Json<crate::db::RunLogSlice>, ApiError> {
-    let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(200).clamp(1, 5000);
     let slice = state
         .inner
         .db
-        .load_run_logs(&id, offset, limit)
+        .load_run_logs(&id, query.before_created_at.as_deref(), limit)
         .map_err(ApiError::from)?;
     Ok(Json(slice))
 }

@@ -815,8 +815,6 @@ impl ActionRunManager {
         let empty_slice = crate::db::RunLogSlice {
             run_id: String::new(),
             total_lines: 0,
-            offset: 0,
-            limit: 0,
             has_more: false,
             stdout_lines: Vec::new(),
             stderr_lines: Vec::new(),
@@ -986,7 +984,7 @@ impl ActionRunManager {
             LogInclusion::Full => usize::MAX,
             LogInclusion::Tail(n) => n.max(1) + before_lines,
         };
-        let log_slice = self.db.load_run_logs(run_id, 0, limit.max(1))?;
+        let log_slice = self.db.load_run_logs(run_id, None, limit.max(1))?;
         Ok(snapshot_from_record_with_cursor(
             &record,
             inclusion,
@@ -1076,7 +1074,7 @@ impl ActionRunManager {
             // 已经能拿到这个 snapshot（status 为终端态、logs 为空），所以
             // 这里不需要额外推 op_logs_cleared 帧。
             let record = on_disk.expect("checked above");
-            let log_slice = self.db.load_run_logs(&record.id, 0, 1)?;
+            let log_slice = self.db.load_run_logs(&record.id, None, 1)?;
             Ok(snapshot_from_record(
                 &record,
                 LogInclusion::Full,
@@ -1266,11 +1264,19 @@ where
                         &run.seq_stderr
                     };
                     let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                    // created_at 在一处计算后同时塞给 ChunkItem 与 push_event,
+                    // 保证落库字符串与 WS 帧 created_at 完全一致 —— 前端拿
+                    // liveLogs 里的最小 created_at 当 before_created_at 时,
+                    // SQL 严格小于比较不会把这一行又返回一次 (避免 WS 推送与
+                    // SQLite 落库之间几微秒的时钟偏差造成重复拉取; 也避免
+                    // 靠 stream+data 内容去重失效时把重复行渲染出来).
+                    let created_at_string = Utc::now().to_rfc3339();
                     let item = ChunkItem {
                         run_id: run_id_for_chunk.clone(),
                         stream,
                         seq,
                         content: line.clone(),
+                        created_at: created_at_string.clone(),
                     };
                     if manager.chunk_sender.try_send(item).is_err() {
                         // 通道满: 退化为同步 spawn_blocking 写, 仍走 r2d2 阻塞池,
@@ -1280,6 +1286,7 @@ where
                         let run_id = run_id_for_chunk.clone();
                         let fallback_line = line.clone();
                         let fallback_stream = stream;
+                        let fallback_created_at = created_at_string.clone();
                         tokio::task::spawn_blocking(move || {
                             let line_count =
                                 fallback_line.bytes().filter(|b| *b == b'\n').count() as i64;
@@ -1291,13 +1298,17 @@ where
                                 &fallback_line,
                                 line_count,
                                 byte_size,
+                                &fallback_created_at,
                             ) {
                                 tracing::warn!(run_id = %run_id, error = %err, "fallback append_run_log_chunk failed");
                             }
                         });
                     }
                     manager.ensure_flush_loop(&run);
-                    push_event(&run, stream, line, None).await;
+                    let created_at_dt: DateTime<Utc> = DateTime::parse_from_rfc3339(&created_at_string)
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    push_event_with_created_at(&run, stream, line, None, created_at_dt).await;
                 }
                 Ok(None) => break,
                 Err(err) => {
@@ -1622,6 +1633,10 @@ struct ChunkItem {
     stream: &'static str,
     seq: i64,
     content: String,
+    /// rfc3339 时间戳, 与同行的 ActionRunEvent.created_at 共用同一份字面量,
+    /// 保证前端用 liveLogs.created_at 当 before_created_at 游标时不会因为
+    /// WS 推送与 SQLite 落库时刻的微小偏差把同一行又重复拉回来。
+    created_at: String,
 }
 
 #[cfg(test)]
@@ -1646,8 +1661,8 @@ fn ensure_chunk_writer(db: Database) -> mpsc::Sender<ChunkItem> {
     let (tx, mut rx) = mpsc::channel::<ChunkItem>(CHUNK_CHANNEL_CAPACITY);
     tokio::spawn(async move {
         // batch: 按 run_id+stream 分桶累积, 满 N 行或超时则 flush.
-        let mut bucket_stdout: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-        let mut bucket_stderr: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        let mut bucket_stdout: HashMap<String, Vec<(i64, String, String)>> = HashMap::new();
+        let mut bucket_stderr: HashMap<String, Vec<(i64, String, String)>> = HashMap::new();
         let mut interval = tokio::time::interval(Duration::from_millis(CHUNK_BATCH_INTERVAL_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // 跳过立即触发的 tick.
@@ -1663,7 +1678,7 @@ fn ensure_chunk_writer(db: Database) -> mpsc::Sender<ChunkItem> {
                                 &mut bucket_stderr
                             };
                             let entry = bucket.entry(item.run_id).or_insert_with(Vec::new);
-                            entry.push((item.seq, item.content));
+                            entry.push((item.seq, item.content, item.created_at));
                             // 任一桶满即触发 flush; 避免单 run 暴涨占用整个 worker.
                             if entry.len() >= CHUNK_BATCH_LINES {
                                 flush_chunk_buckets(
@@ -1693,8 +1708,8 @@ fn ensure_chunk_writer(db: Database) -> mpsc::Sender<ChunkItem> {
 
 async fn flush_chunk_buckets(
     db: &Database,
-    stdout_buckets: &mut HashMap<String, Vec<(i64, String)>>,
-    stderr_buckets: &mut HashMap<String, Vec<(i64, String)>>,
+    stdout_buckets: &mut HashMap<String, Vec<(i64, String, String)>>,
+    stderr_buckets: &mut HashMap<String, Vec<(i64, String, String)>>,
 ) {
     if stdout_buckets.is_empty() && stderr_buckets.is_empty() {
         return;
@@ -1702,30 +1717,42 @@ async fn flush_chunk_buckets(
     // 一次性把两边的 (run_id, stream, seq, content) 列表打包丢到
     // blocking pool, 减少 r2d2 借连接次数. seq 已经由 reader 端
     // fetch_add 单调分配, 直接走 Database::append_run_log_chunk 累加.
-    let mut stdout_jobs: Vec<(String, Vec<(i64, String)>)> =
+    let mut stdout_jobs: Vec<(String, Vec<(i64, String, String)>)> =
         stdout_buckets.drain().map(|(k, v)| (k, v)).collect();
-    let mut stderr_jobs: Vec<(String, Vec<(i64, String)>)> =
+    let mut stderr_jobs: Vec<(String, Vec<(i64, String, String)>)> =
         stderr_buckets.drain().map(|(k, v)| (k, v)).collect();
     let db = db.clone();
     let _ = tokio::task::spawn_blocking(move || {
         for (run_id, items) in stdout_jobs.drain(..) {
-            for (seq, content) in items {
+            for (seq, content, created_at) in items {
                 let line_count = content.bytes().filter(|b| *b == b'\n').count() as i64;
                 let byte_size = content.len();
-                if let Err(err) =
-                    db.append_run_log_chunk(&run_id, "stdout", seq, &content, line_count, byte_size)
-                {
+                if let Err(err) = db.append_run_log_chunk(
+                    &run_id,
+                    "stdout",
+                    seq,
+                    &content,
+                    line_count,
+                    byte_size,
+                    &created_at,
+                ) {
                     tracing::warn!(run_id = %run_id, error = %err, "append_run_log_chunk failed");
                 }
             }
         }
         for (run_id, items) in stderr_jobs.drain(..) {
-            for (seq, content) in items {
+            for (seq, content, created_at) in items {
                 let line_count = content.bytes().filter(|b| *b == b'\n').count() as i64;
                 let byte_size = content.len();
-                if let Err(err) =
-                    db.append_run_log_chunk(&run_id, "stderr", seq, &content, line_count, byte_size)
-                {
+                if let Err(err) = db.append_run_log_chunk(
+                    &run_id,
+                    "stderr",
+                    seq,
+                    &content,
+                    line_count,
+                    byte_size,
+                    &created_at,
+                ) {
                     tracing::warn!(run_id = %run_id, error = %err, "append_run_log_chunk failed");
                 }
             }
@@ -1876,6 +1903,20 @@ async fn push_event(
     data: String,
     status: Option<ActionRunStatus>,
 ) {
+    push_event_with_created_at(run, stream, data, status, Utc::now()).await
+}
+
+/// 与 `push_event` 行为一致, 但允许调用方显式传入 created_at.
+/// 主要用于 `spawn_reader`: WS 帧与 run_log_chunks 共用同一个字符串,
+/// 前端拿 liveLogs.created_at 当 before_created_at 游标时不会因为
+/// 几微秒的写入时差把同一行又重复拉回来。
+async fn push_event_with_created_at(
+    run: &Arc<ManagedActionRun>,
+    stream: &str,
+    data: String,
+    status: Option<ActionRunStatus>,
+    created_at: DateTime<Utc>,
+) {
     let meta = run.meta.read().await;
     // Truncate the per-line payload if it exceeds the configured cap. Without
     // this a single pathological stdout line (e.g. a Protobuf `Debug` dump) can
@@ -1889,7 +1930,7 @@ async fn push_event(
         stream: stream.to_string(),
         data,
         status,
-        created_at: Utc::now(),
+        created_at,
         uptime_secs: compute_uptime_secs(&meta),
     };
     drop(meta);
@@ -2098,30 +2139,35 @@ fn build_events_from_record(
     let mut events: Vec<ActionRunEvent> =
         Vec::with_capacity(log_slice.stdout_lines.len() + log_slice.stderr_lines.len());
     for line in log_slice.stdout_lines.iter() {
-        events.push(ActionRunEvent {
-            run_id: record.id.clone(),
-            action_id: record.command_id.clone(),
-            kind: "log".to_string(),
-            stream: "stdout".to_string(),
-            data: line.clone(),
-            status: None,
-            created_at: record.started_at,
-            uptime_secs: None,
-        });
+        events.push(build_event_from_line(record, "stdout", line));
     }
     for line in log_slice.stderr_lines.iter() {
-        events.push(ActionRunEvent {
-            run_id: record.id.clone(),
-            action_id: record.command_id.clone(),
-            kind: "log".to_string(),
-            stream: "stderr".to_string(),
-            data: line.clone(),
-            status: None,
-            created_at: record.started_at,
-            uptime_secs: None,
-        });
+        events.push(build_event_from_line(record, "stderr", line));
     }
     events
+}
+
+/// 把 RunLogLine 翻成 ActionRunEvent, created_at 用行真实写入时间戳
+/// (不再硬编码 record.started_at — 否则 useLogPagination 拿不到分页游标).
+/// record 仅用来填 run_id / action_id 两个 id 字段.
+fn build_event_from_line(
+    record: &crate::db::RunRecord,
+    stream: &'static str,
+    line: &crate::db::RunLogLine,
+) -> ActionRunEvent {
+    let created_at = chrono::DateTime::parse_from_rfc3339(&line.created_at)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .unwrap_or(record.started_at);
+    ActionRunEvent {
+        run_id: record.id.clone(),
+        action_id: record.command_id.clone(),
+        kind: "log".to_string(),
+        stream: stream.to_string(),
+        data: line.data.clone(),
+        status: None,
+        created_at,
+        uptime_secs: None,
+    }
 }
 
 fn build_events_from_record_skipping(
@@ -2138,16 +2184,7 @@ fn build_events_from_record_skipping(
             break;
         }
         if cursor >= skip {
-            events.push(ActionRunEvent {
-                run_id: record.id.clone(),
-                action_id: record.command_id.clone(),
-                kind: "log".to_string(),
-                stream: "stdout".to_string(),
-                data: line.clone(),
-                status: None,
-                created_at: record.started_at,
-                uptime_secs: None,
-            });
+            events.push(build_event_from_line(record, "stdout", line));
         }
         cursor += 1;
     }
@@ -2156,16 +2193,7 @@ fn build_events_from_record_skipping(
             break;
         }
         if cursor >= skip {
-            events.push(ActionRunEvent {
-                run_id: record.id.clone(),
-                action_id: record.command_id.clone(),
-                kind: "log".to_string(),
-                stream: "stderr".to_string(),
-                data: line.clone(),
-                status: None,
-                created_at: record.started_at,
-                uptime_secs: None,
-            });
+            events.push(build_event_from_line(record, "stderr", line));
         }
         cursor += 1;
     }

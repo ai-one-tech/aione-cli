@@ -42,6 +42,7 @@ export function useLogPagination({
   tailGrew,
   topThresholdPx = 32,
   signal,
+  initialBeforeCreatedAt,
   resetKey = 0,
 }: {
   runId: string | null | undefined
@@ -56,13 +57,21 @@ export function useLogPagination({
   topThresholdPx?: number
   signal?: AbortSignal
   /**
+   * 方案 B (PR 5): 上界游标初值 —— 即 liveLogs 里的最小 created_at.
+   * 取自父组件实时持有的 `run.logs[]` (WS 推过来的真实行写入时刻).
+   * 严格小于比较保证历史分页第一页跳过"已通过 WS 实时推送看到的行",
+   * 即便分页第一行与 WS 最新一行 data 完全相同 (例如重复 icmp_seq)
+   * 也不会再被拉到. None = 还没拿到任何 live 行, 退化到从最早历史读.
+   */
+  initialBeforeCreatedAt?: string | null
+  /**
    * Bump this whenever the caller wants to forcibly drop every prepended
    * older-log row (e.g. right after a successful `clear-logs` mutation so
    * the UI matches the now-empty `run_log_chunks` table without waiting
    * for a full page reload). The hook reacts identically to a `runId`
-   * change — wiping `olderLogs`, the line cursor, the `hasMore` flag, and
-   * the scroll anchor baseline — but leaves `runId` alone so React keeps
-   * the same component instance mounted.
+   * change — wiping `olderLogs`, the `beforeCreatedAt` cursor, the
+   * `hasMore` flag, and the scroll anchor baseline — but leaves `runId`
+   * alone so React keeps the same component instance mounted.
    */
   resetKey?: number
 }) {
@@ -71,10 +80,14 @@ export function useLogPagination({
   const [error, setError] = useState<string | null>(null)
   const [hasMore, setHasMore] = useState(true)
 
-  // The `lines` cursor tracks the number of stdout+stderr rows already
-  // shown above the live tail. Backend slices everything above this
-  // offset, so the cursor monotonically grows as the user scrolls up.
-  const [linesCursor, setLinesCursor] = useState(0)
+  // 方案 B (PR 5): 上界游标 —— 后端按 created_at 严格小于这个值的行往下
+  // 切片. 初次进入时由父组件传入 liveLogs 最小 created_at (因为 WS 帧
+  // 与 SQLite 落库共用同一份字符串字面量, 这是"用户已看到的最早一行"的
+  // 物理上限). 后续每次 loadOlder 成功后用 fetched 第一行的 created_at
+  // 推进. None 时退化到从最早历史读.
+  const [beforeCreatedAt, setBeforeCreatedAt] = useState<string | null>(
+    initialBeforeCreatedAt ?? null,
+  )
   const loadingRef = useRef(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
   // Stores the scrollHeight observed on the previous render so we can
@@ -89,13 +102,13 @@ export function useLogPagination({
     setOlderLogs([])
     setError(null)
     setHasMore(true)
-    setLinesCursor(0)
+    setBeforeCreatedAt(initialBeforeCreatedAt ?? null)
     loadingRef.current = false
     // Reset the anchor baseline so the next render isn't treated as a
     // prepend. Without this, swapping runId would compute a giant delta
     // from the old container's height and visibly jump the viewport.
     lastHeightRef.current = 0
-  }, [runId, resetKey])
+  }, [runId, resetKey, initialBeforeCreatedAt])
 
   const loadOlder = useCallback(async () => {
     if (!runId) return
@@ -106,32 +119,36 @@ export function useLogPagination({
     setError(null)
     try {
       const params = new URLSearchParams()
-      params.set('offset', String(linesCursor))
+      if (beforeCreatedAt) params.set('before_created_at', beforeCreatedAt)
       params.set('limit', String(pageSize))
       const slice = await api<RunLogSlice>(
         `/api/action-runs/${encodeURIComponent(runId)}/logs?${params.toString()}`,
         { signal },
       )
-      // 后端按 stream asc (stderr 在前) 返回, 这里把两个数组拼成
-      // 单一时序事件流 — stderr 先, stdout 后. 跟历史顺序一致.
+      // 后端按 (created_at, seq) 全局升序, 先 stderr 再 stdout. 这里把
+      // 两个数组拼接成单一时序流 —— 跟之前的实现保持一致.
       const fetched: LogEvent[] = [
-        ...slice.stderr_lines.map((data) => ({
+        ...slice.stderr_lines.map((line) => ({
           kind: 'log',
           stream: 'stderr',
-          data,
-          created_at: '',
+          data: line.data,
+          created_at: line.created_at,
         })),
-        ...slice.stdout_lines.map((data) => ({
+        ...slice.stdout_lines.map((line) => ({
           kind: 'log',
           stream: 'stdout',
-          data,
-          created_at: '',
+          data: line.data,
+          created_at: line.created_at,
         })),
       ]
       setOlderLogs((prev) => {
         const seen = new Set<string>()
         const merged: LogEvent[] = []
         for (const event of [...fetched, ...prev]) {
+          // 去重 key 用 created_at + stream + data —— 即便两行 data
+          // 相同但 created_at 不同, 视为不同行; 同时也兼容历史分页
+          // (created_at 存在) 与实时 SSE (created_at 存在) 在同一个
+          // seen set 里正确去重.
           const key = `${event.created_at}-${event.stream}-${event.data}`
           if (seen.has(key)) continue
           seen.add(key)
@@ -139,7 +156,11 @@ export function useLogPagination({
         }
         return merged
       })
-      setLinesCursor((prev) => prev + fetched.length)
+      // 推进游标: 用本次拉到所有行 (按 created_at 升序) 的最早一行
+      // created_at —— 这样下一轮请求拿到比"本次最早"还要早的行, 物理
+      // 上不会跟本次有重叠.
+      const earliest = fetched[0]?.created_at
+      if (earliest) setBeforeCreatedAt(earliest)
       // 方案 B (PR 3): 直接用后端 has_more 判定, 不再用 fetched.length 推断.
       // 这避免了 "最后一片恰好等于 pageSize" 时误判 hasMore=false 的问题.
       setHasMore(slice.has_more)
@@ -150,7 +171,7 @@ export function useLogPagination({
       loadingRef.current = false
       setLoadingMore(false)
     }
-  }, [runId, pageSize, linesCursor, hasMore, signal])
+  }, [runId, pageSize, beforeCreatedAt, hasMore, signal])
 
   // Track the currently-attached element + listener so we can detach
   // before swapping to a new one. Without this, re-running the parent
@@ -176,13 +197,17 @@ export function useLogPagination({
       const onScroll = (event: Event) => {
         const target = event.currentTarget as HTMLDivElement
         if (target.scrollTop <= topThresholdPx) {
+          // 走 ref 调用,保证拿到最新的 loadOlder (beforeCreatedAt 闭包是最新的).
           void loadOlder()
         }
       }
       element.addEventListener('scroll', onScroll, { passive: true })
       boundListenerRef.current = onScroll
     },
-    [loadOlder, topThresholdPx],
+    // 仅依赖 topThresholdPx. loadOlder 通过 ref 调用,所以这个 callback
+    // 引用稳定,父组件可以放心把它从 effect deps 里 omit,避免每次新日志
+    // 进来都重跑 attach 副作用。
+    [topThresholdPx, loadOlder],
   )
 
   // After older rows are prepended the container's scrollHeight grows by
@@ -216,16 +241,22 @@ type LogEvent = {
 }
 
 /**
- * 方案 B (PR 3): `RunLogSlice` 与后端 `Database::load_run_logs` 返回结构
- * 1:1 对齐. 实际 HTTP 字段是 snake_case (Rust 直接 Serialize), 这里按
- * JSON 协议写出.
+ * 方案 B (PR 5): 历史分页用 `before_created_at` 作上界游标 (rfc3339
+ * 字符串, 严格小于比较). 后端返回每行带 created_at + seq, 前端拿
+ * 最早一行的 created_at 推进游标 —— 严格小于比较保证 WS 已经推送过
+ * 来的行不会在历史分页里被重复返回 (WS 帧与 SQLite 落库共用同一份
+ * created_at 字面量, 见 spawn_reader).
  */
+type RunLogLine = {
+  seq: number
+  created_at: string
+  data: string
+}
+
 type RunLogSlice = {
   run_id: string
   total_lines: number
-  offset: number
-  limit: number
   has_more: boolean
-  stdout_lines: string[]
-  stderr_lines: string[]
+  stdout_lines: RunLogLine[]
+  stderr_lines: RunLogLine[]
 }

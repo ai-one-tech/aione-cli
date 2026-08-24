@@ -64,7 +64,7 @@ export function ActionCard({
   /** 是否已开启自启动。开启时在卡片标题左侧显示「自动启动」徽章。 */
   autoStart?: boolean
 }) {
-  const { language, t } = useI18n()
+  const { t } = useI18n()
   const status = run?.status ?? 'not_run'
   const isRunning = status === 'running'
   // stopping 是一个用户已点 stop 但子进程尚未真正退出的中间态：停止按钮
@@ -98,10 +98,19 @@ export function ActionCard({
     prevLiveLogsLengthRef.current = liveLogs.length
     prevRunIdRef.current = run?.id ?? null
   }, [run?.id, liveLogs.length])
+  // 方案 B (PR 5): 把 liveLogs 中最小的 created_at 作为 before_created_at
+  // 游标初值 —— 严格小于比较保证历史分页跳过"已通过 WS 实时推送看到的行".
+  const initialBeforeCreatedAt = liveLogs.length > 0
+    ? liveLogs.reduce(
+        (acc, ev) => (acc && acc < ev.created_at ? acc : ev.created_at),
+        liveLogs[0].created_at,
+      )
+    : null
   const { olderLogs, loadingMore, hasMore, attach: attachLogPagination } = useLogPagination({
     runId: run?.id ?? null,
     pageSize,
     tailGrew,
+    initialBeforeCreatedAt,
     resetKey: clearEpoch,
   })
   // Compose the visible list: older prepended rows (chronologically
@@ -343,7 +352,6 @@ export function ActionCard({
               key={`${event.created_at}-${index}`}
               className={event.stream === 'stderr' ? 'text-rose-400' : event.kind === 'status' ? 'text-amber-300' : 'text-slate-300'}
             >
-              <span className="text-slate-600">{new Date(event.created_at).toLocaleTimeString(language)} </span>
               <span className="text-slate-500">[{event.stream}] </span>
               {stripAnsi(event.data)}
             </div>

@@ -6,7 +6,7 @@ import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
 import Square from 'lucide-react/dist/esm/icons/square'
 import { Dialog } from '../../components/ui/dialog'
 import { Button } from '../../components/ui/button'
-import { scrollElementToBottom, stripAnsi } from '../../lib/logs'
+import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import { useLogPagination } from '../../lib/useLogPagination'
 import type { ActionDefinition, ActionRun, ActionRunEvent } from '../../types'
 import { useI18n } from '../../i18n'
@@ -42,8 +42,11 @@ export function ActionLogsDialog({
   onScrollToBottom: () => void
   onClearLogs: () => void
 }) {
-  const { language, t } = useI18n()
+  const { t } = useI18n()
   const logRef = useRef<HTMLDivElement | null>(null)
+  // 当用户向上滚动查看历史日志时, 暂停自动置底; 仅在贴底时才跟随新输出。
+  // 默认 true 让首次打开 Dialog 时滚到底部, 之后由 onScroll 实时更新。
+  const stickToBottomRef = useRef(true)
   const liveLogs = run?.logs ?? []
   const pageSize = Math.max(1, logLineLimit)
   // Bump every time a new live-tail row is appended so the pagination
@@ -70,10 +73,21 @@ export function ActionLogsDialog({
     prevLiveLogsLengthRef.current = liveLogs.length
     prevRunIdRef.current = run?.id ?? null
   }, [run?.id, liveLogs.length])
+  // 方案 B (PR 5): 把 liveLogs 中最小的 created_at 作为 before_created_at
+  // 游标初值 —— WS 帧与 SQLite 落库共用同一份字面量 (见 spawn_reader),
+  // 严格小于比较保证历史分页第一页跳过"已通过 WS 实时推送看到的行",
+  // 即便 icmp_seq 重复输出 stream+data 各异也不再有"重复行"。
+  const initialBeforeCreatedAt = liveLogs.length > 0
+    ? liveLogs.reduce(
+        (acc, ev) => (acc && acc < ev.created_at ? acc : ev.created_at),
+        liveLogs[0].created_at,
+      )
+    : null
   const { olderLogs, loadingMore, hasMore, attach: attachLogPagination } = useLogPagination({
     runId: run?.id ?? null,
     pageSize,
     tailGrew,
+    initialBeforeCreatedAt,
     resetKey: clearEpoch,
   })
   const logs: ActionRunEvent[] = olderLogs.length > 0
@@ -85,6 +99,8 @@ export function ActionLogsDialog({
 
   useLayoutEffect(() => {
     if (!open) return
+    // 打开 / 切换 run 时强制贴底, 并把 sticky 标记复位为 true。
+    stickToBottomRef.current = true
     const frame = requestAnimationFrame(() => {
       scrollElementToBottom(logRef.current)
       attachLogPagination(logRef.current)
@@ -97,7 +113,18 @@ export function ActionLogsDialog({
     // previous listener before adding a new one, so re-attaching to the
     // same DOM node is safe if it ever does happen.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, run?.id, run?.logs?.length])
+  }, [open, run?.id])
+
+  // 新日志追加时: 只有用户当前仍贴在底部才自动滚到底,
+  // 否则保持原 viewport 不动, 让用户能继续阅读历史。
+  useLayoutEffect(() => {
+    if (!open) return
+    if (!stickToBottomRef.current) return
+    const frame = requestAnimationFrame(() => {
+      scrollElementToBottom(logRef.current)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [open, run?.logs?.length])
 
   return (
     <Dialog
@@ -169,7 +196,13 @@ export function ActionLogsDialog({
             <Eraser className="h-4 w-4" />
           </Button>
         </div>
-        <div ref={logRef} className="h-[65vh] overflow-auto rounded-md border border-border bg-slate-950 p-4 font-mono text-xs">
+        <div
+          ref={logRef}
+          onScroll={(event) => {
+            stickToBottomRef.current = isScrolledToBottom(event.currentTarget)
+          }}
+          className="h-[65vh] overflow-auto rounded-md border border-border bg-slate-950 p-4 font-mono text-xs"
+        >
           {olderLogs.length > 0 || loadingMore ? (
             <div className="mb-2 text-muted-foreground/80">
               {loadingMore
@@ -185,7 +218,6 @@ export function ActionLogsDialog({
                 key={`${event.created_at}-${index}`}
                 className={event.stream === 'stderr' ? 'whitespace-pre-wrap text-rose-400' : event.kind === 'status' ? 'whitespace-pre-wrap text-amber-400' : 'whitespace-pre-wrap text-slate-300'}
               >
-                <span className="text-muted-foreground/50">{new Date(event.created_at).toLocaleTimeString(language)} </span>
                 <span className="text-muted-foreground/80">[{event.stream}] </span>
                 {stripAnsi(event.data)}
               </div>
