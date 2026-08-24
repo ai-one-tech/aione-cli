@@ -6,18 +6,19 @@ import { api } from './api'
  * to lazily load older log history when the user scrolls near the top of
  * the container.
  *
- * The backend paginates via the `before_lines` query parameter on
- * `GET /api/action-runs/:id`: it skips the trailing `before_lines` rows
- * and returns the next `log_lines` events. The frontend tracks the
- * "total lines already shown above the live tail" in `olderLogs.length`
- * and reuses it as the cursor on each subsequent fetch.
+ * 方案 B (PR 3): 后端协议切换为 `GET /api/action-runs/:id/logs?offset=N&limit=M`,
+ * 直接读 `run_log_chunks` 表, 不再走 `runs.stdout/stderr` 装全文的旧路径.
+ * 响应包含 `total_lines` / `has_more` 字段, 前端用 `has_more` 直接判定是否
+ * 还有更早历史, 不再用"fetched.length < pageSize"推断.
+ *
+ * `offset` 语义: 跳过前 N 行. 第一次拉取传 0, 后续每次把 `olderLogs.length`
+ * 累加到 cursor. 因为 chunks 子表保证时序, cursor 单调递增不会乱序.
  *
  * Returning values:
  * - `olderLogs`: events fetched beyond the parent's `initialLogs` tail.
  *   Prepend these in front of the parent list to keep chronological order.
  * - `loadingMore` / `error`: spinner / retry affordances.
- * - `hasMore`: false once the backend returns fewer events than asked,
- *   or an empty page.
+ * - `hasMore`: 后端响应里的 `has_more` 字段. false 时不再请求下一页.
  * - `attach`: ref callback bound to the scrollable container. It wires up
  *   a passive scroll listener that fires `loadOlder()` whenever the user
  *   scrolls within `topThresholdPx` of the container's top edge.
@@ -94,19 +95,31 @@ export function useLogPagination({
     setError(null)
     try {
       const params = new URLSearchParams()
-      params.set('log_lines', String(pageSize))
-      params.set('before_lines', String(linesCursor))
-      const snapshot = await api<LogSnapshot>(
-        `/api/action-runs/${encodeURIComponent(runId)}?${params.toString()}`,
+      params.set('offset', String(linesCursor))
+      params.set('limit', String(pageSize))
+      const slice = await api<RunLogSlice>(
+        `/api/action-runs/${encodeURIComponent(runId)}/logs?${params.toString()}`,
         { signal },
       )
-      const fetched = snapshot.logs ?? []
+      // 后端按 stream asc (stderr 在前) 返回, 这里把两个数组拼成
+      // 单一时序事件流 — stderr 先, stdout 后. 跟历史顺序一致.
+      const fetched: LogEvent[] = [
+        ...slice.stderr_lines.map((data) => ({
+          kind: 'log',
+          stream: 'stderr',
+          data,
+          created_at: '',
+        })),
+        ...slice.stdout_lines.map((data) => ({
+          kind: 'log',
+          stream: 'stdout',
+          data,
+          created_at: '',
+        })),
+      ]
       setOlderLogs((prev) => {
         const seen = new Set<string>()
         const merged: LogEvent[] = []
-        // fetched is in chronological order; prepend it in front of `prev`
-        // so the final list is still chronological when the caller splices
-        // it onto the live tail.
         for (const event of [...fetched, ...prev]) {
           const key = `${event.created_at}-${event.stream}-${event.data}`
           if (seen.has(key)) continue
@@ -116,9 +129,9 @@ export function useLogPagination({
         return merged
       })
       setLinesCursor((prev) => prev + fetched.length)
-      if (fetched.length < pageSize) {
-        setHasMore(false)
-      }
+      // 方案 B (PR 3): 直接用后端 has_more 判定, 不再用 fetched.length 推断.
+      // 这避免了 "最后一片恰好等于 pageSize" 时误判 hasMore=false 的问题.
+      setHasMore(slice.has_more)
     } catch (err) {
       if ((err as { name?: string }).name === 'AbortError') return
       setError((err as Error).message ?? 'failed to load older logs')
@@ -185,16 +198,23 @@ export function useLogPagination({
 }
 
 type LogEvent = {
-  run_id?: string
-  action_id?: string
   kind: string
   stream: string
   data: string
-  status?: string
   created_at: string
 }
 
-type LogSnapshot = {
-  meta: unknown
-  logs: LogEvent[] | null
+/**
+ * 方案 B (PR 3): `RunLogSlice` 与后端 `Database::load_run_logs` 返回结构
+ * 1:1 对齐. 实际 HTTP 字段是 snake_case (Rust 直接 Serialize), 这里按
+ * JSON 协议写出.
+ */
+type RunLogSlice = {
+  run_id: string
+  total_lines: number
+  offset: number
+  limit: number
+  has_more: boolean
+  stdout_lines: string[]
+  stderr_lines: string[]
 }

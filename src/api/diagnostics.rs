@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::api::AppState;
 use axum::extract::{Query, State};
 use axum::Json;
-use crate::api::AppState;
 
 /// Per-task tick statistics surfaced by `/api/diagnostics/background`.
 /// Fields are deliberately flat so JSON consumers can pick what they need.
@@ -245,8 +245,6 @@ pub struct HistorySnapshot {
 // sample" to compute usage).
 // -------------------------------------------------------------------------
 
-
-
 static CPU_PREV: OnceLock<std::sync::Mutex<Option<(Instant, f64)>>> = OnceLock::new();
 
 fn cpu_prev_cell() -> &'static std::sync::Mutex<Option<(Instant, f64)>> {
@@ -469,8 +467,7 @@ fn read_memory_maps_top_n(rss_total: u64, limit: usize) -> Vec<MemoryMapEntry> {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
-    let mut aggregate: std::collections::HashMap<String, u64> =
-        std::collections::HashMap::new();
+    let mut aggregate: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut truncated_bytes: u64 = 0;
     let mut total_seen: usize = 0;
     for line in content.lines() {
@@ -503,8 +500,7 @@ fn read_memory_maps_top_n(rss_total: u64, limit: usize) -> Vec<MemoryMapEntry> {
         .map(|(label, bytes)| MemoryMapEntry {
             label,
             bytes,
-            percent_of_rss: ((bytes as f64 / rss_for_pct as f64) * 100.0 * 100.0).round()
-                / 100.0,
+            percent_of_rss: ((bytes as f64 / rss_for_pct as f64) * 100.0 * 100.0).round() / 100.0,
         })
         .collect()
 }
@@ -539,10 +535,7 @@ pub async fn snapshot_handler(State(state): State<AppState>) -> Json<Diagnostics
     let cpu = CpuInfo {
         usage_percent: collect_cpu_usage().unwrap_or(0.0),
         usage_method: "sample".to_string(),
-        total_secs: process
-            .cpu_user_secs
-            .unwrap_or(0.0)
-            + process.cpu_system_secs.unwrap_or(0.0),
+        total_secs: process.cpu_user_secs.unwrap_or(0.0) + process.cpu_system_secs.unwrap_or(0.0),
     };
     let tokio_info = collect_tokio();
     let mut background_heartbeats = std::collections::BTreeMap::new();
@@ -574,7 +567,10 @@ pub async fn history_handler(
 ) -> Json<HistorySnapshot> {
     let (interval_secs, capacity) = {
         let cfg = state.inner.config.read().await;
-        (cfg.settings.sample_interval_secs, cfg.settings.history_capacity)
+        (
+            cfg.settings.sample_interval_secs,
+            cfg.settings.history_capacity,
+        )
     };
     let buffer = state.inner.sampler.read().unwrap();
     let samples = buffer.since(params.since_unix_ms.unwrap_or(0), params.limit.unwrap_or(0));

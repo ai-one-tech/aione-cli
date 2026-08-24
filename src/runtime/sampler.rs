@@ -12,7 +12,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-
 /// One row in `/api/diagnostics/history.samples`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sample {

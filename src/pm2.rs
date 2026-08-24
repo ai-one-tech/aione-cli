@@ -139,10 +139,13 @@ impl Pm2Manager {
     }
 
     async fn run_jlist(&self) -> anyhow::Result<Vec<Pm2Process>> {
-        let output = tokio::time::timeout(PM2_COMMAND_TIMEOUT, Command::new("pm2").arg("jlist").output())
-            .await
-            .map_err(|_| anyhow!("pm2 jlist timed out after {:?}", PM2_COMMAND_TIMEOUT))?
-            .context("running pm2 jlist")?;
+        let output = tokio::time::timeout(
+            PM2_COMMAND_TIMEOUT,
+            Command::new("pm2").arg("jlist").output(),
+        )
+        .await
+        .map_err(|_| anyhow!("pm2 jlist timed out after {:?}", PM2_COMMAND_TIMEOUT))?
+        .context("running pm2 jlist")?;
         ensure_success("pm2 jlist", &output)?;
         parse_jlist(&String::from_utf8_lossy(&output.stdout))
     }
@@ -222,10 +225,13 @@ impl Pm2Manager {
     }
 
     async fn run_jlist_static() -> anyhow::Result<Vec<Pm2Process>> {
-        let output = tokio::time::timeout(PM2_COMMAND_TIMEOUT, Command::new("pm2").arg("jlist").output())
-            .await
-            .map_err(|_| anyhow!("pm2 jlist timed out after {:?}", PM2_COMMAND_TIMEOUT))?
-            .context("running pm2 jlist")?;
+        let output = tokio::time::timeout(
+            PM2_COMMAND_TIMEOUT,
+            Command::new("pm2").arg("jlist").output(),
+        )
+        .await
+        .map_err(|_| anyhow!("pm2 jlist timed out after {:?}", PM2_COMMAND_TIMEOUT))?
+        .context("running pm2 jlist")?;
         ensure_success("pm2 jlist", &output)?;
         parse_jlist(&String::from_utf8_lossy(&output.stdout))
     }

@@ -138,10 +138,7 @@ fn is_block_scalar_marker(value: &str) -> bool {
     // YAML block-scalar indicators we care about: `>`, `>-`, `>+`, `|`, `|-`, `|+`.
     // Any combination of a leading `>` or `|` followed by an optional `-`/`+` chomp
     // indicator starts a block scalar.
-    matches!(
-        value,
-        ">" | ">-" | ">+" | "|" | "|-" | "|+"
-    )
+    matches!(value, ">" | ">-" | ">+" | "|" | "|-" | "|+")
 }
 
 fn squash_whitespace(s: &str) -> String {
@@ -184,7 +181,10 @@ mod tests {
     fn parses_folded_description() {
         let body = "---\nname: folded\ndescription: >\n  first line\n  second line\n---\n";
         let s = skill(body);
-        assert_eq!(frontmatter_description(&s).as_deref(), Some("first line second line"));
+        assert_eq!(
+            frontmatter_description(&s).as_deref(),
+            Some("first line second line")
+        );
     }
 
     #[test]

@@ -34,12 +34,18 @@ pub struct ToolDescriptor {
 /// 注意：列表是写死的（不是从配置文件读），这样前端可以直接以固定
 /// 文案显示。后续新增工具时同步在这里 push 一项即可。
 pub fn list_tools() -> Vec<ToolDescriptor> {
-    vec![ToolDescriptor {
-        id: "local-ports".to_string(),
-        name: "本地端口".to_string(),
-        description: "正在监听的 TCP/UDP 端口与对应进程"
-            .to_string(),
-    }]
+    vec![
+        ToolDescriptor {
+            id: "local-ports".to_string(),
+            name: "本地端口".to_string(),
+            description: "正在监听的 TCP/UDP 端口与对应进程".to_string(),
+        },
+        ToolDescriptor {
+            id: "sql-query".to_string(),
+            name: "SQL 执行".to_string(),
+            description: "在 aione 数据库上执行只读 SELECT 查询".to_string(),
+        },
+    ]
 }
 
 /// 监听端口信息。
@@ -161,7 +167,9 @@ async fn collect_listening_ports() -> Result<Vec<RawListeningEntry>> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 async fn collect_listening_ports() -> Result<Vec<RawListeningEntry>> {
-    Err(anyhow!("local-ports tool is not supported on this platform"))
+    Err(anyhow!(
+        "local-ports tool is not supported on this platform"
+    ))
 }
 
 // ---------------- Linux ----------------
@@ -221,10 +229,7 @@ fn parse_ss_listening(stdout: &str) -> Vec<RawListeningEntry> {
 fn extract_pid_from_users_column(col: &str) -> Option<u32> {
     let after = col.strip_prefix("users:((\"")?;
     let pid_part = after.split(',').find(|p| p.starts_with("pid="))?;
-    pid_part
-        .trim_start_matches("pid=")
-        .parse::<u32>()
-        .ok()
+    pid_part.trim_start_matches("pid=").parse::<u32>().ok()
 }
 
 // ---------------- macOS ----------------
@@ -442,6 +447,20 @@ pub async fn stop_process(pid: u32, req: StopProcessRequest) -> Result<StopProce
         "发送 SIGTERM 失败：通常是权限不足，进程由其他用户/服务托管，或已退出。"
     };
     Err(anyhow!(reason))
+}
+
+/// SQL 查询请求体（与前端 SqlQueryRequest 对应）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct SqlQueryRequest {
+    pub sql: String,
+}
+
+/// 执行只读 SQL 查询。直接复用 `Database::query_select`。
+pub async fn run_sql_query(
+    db: crate::db::Database,
+    req: SqlQueryRequest,
+) -> Result<crate::db::SqlQueryResult> {
+    db.query_select(&req.sql)
 }
 
 fn build_stop_note(signal: Signal, force: bool) -> String {

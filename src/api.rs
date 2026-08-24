@@ -275,12 +275,12 @@ impl AppState {
         let runs = crate::runs_event::RunsManager::new();
         let action_runs = ActionRunManager::with_runs_sender(
             db.clone(),
-            crate::action::LogRetention {
-                lines: config.settings.terminal_log_lines,
-                bytes_per_line: config.settings.terminal_log_bytes_per_line,
-                bytes_per_run: config.settings.terminal_log_bytes_per_run,
-                list_lines: config.settings.terminal_log_list_lines,
-            },
+            crate::action::LogRetention::with_chunk_defaults(
+                config.settings.terminal_log_lines,
+                config.settings.terminal_log_bytes_per_line,
+                config.settings.terminal_log_bytes_per_run,
+                config.settings.terminal_log_list_lines,
+            ),
             runs.sender_clone(),
         );
         // 跨重启存活：把 home 目录下的 `runs/` 子目录作为 detached 子进程的
@@ -411,7 +411,7 @@ pub fn router(state: AppState) -> Router {
             "/api/action-runs/:id/clear-logs",
             post(clear_action_run_logs),
         )
-        .route("/api/action-runs/:id/events", get(action_run_events))
+        .route("/api/action-runs/:id/logs", get(action_run_logs))
         .route(
             "/api/pm2/processes",
             get(list_pm2_processes).post(create_pm2_process),
@@ -432,7 +432,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id/send", post(send_session_command))
         .route("/api/sessions/:id/env", post(set_session_env))
-        .route("/api/sessions/:id/events", get(session_events))
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/probe/events", get(list_probe_events))
         .route("/api/probe/events/:id", get(get_probe_event))
@@ -451,6 +450,7 @@ pub fn router(state: AppState) -> Router {
             "/api/tools/local-ports/processes/:pid/stop",
             post(stop_listening_process_handler),
         )
+        .route("/api/tools/sql-query", post(run_sql_query_handler))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let cors = CorsLayer::new()
@@ -791,12 +791,12 @@ async fn update_settings(
     state
         .inner
         .action_runs
-        .update_log_settings(crate::action::LogRetention {
-            lines: settings.terminal_log_lines,
-            bytes_per_line: settings.terminal_log_bytes_per_line,
-            bytes_per_run: settings.terminal_log_bytes_per_run,
-            list_lines: settings.terminal_log_list_lines,
-        })
+        .update_log_settings(crate::action::LogRetention::with_chunk_defaults(
+            settings.terminal_log_lines,
+            settings.terminal_log_bytes_per_line,
+            settings.terminal_log_bytes_per_run,
+            settings.terminal_log_list_lines,
+        ))
         .await;
     Ok(Json(settings))
 }
@@ -1116,6 +1116,16 @@ async fn run_term_grid_action(
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct ActionRunLogsQuery {
+    /// 跳过前 N 行. 默认 0 = 从头读.
+    #[serde(default)]
+    offset: Option<usize>,
+    /// 取 M 行. 默认 200, 上限 5000 防止单次响应过大.
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct ListActionRunsQuery {
     /// Controls how many log events are embedded in each snapshot.
     /// `"none"` (list default) omits `logs` entirely; `"summary"` returns at
@@ -1261,6 +1271,32 @@ async fn clear_action_run_logs(
     Ok(Json(state.inner.action_runs.clear_logs(&id).await?))
 }
 
+/// 方案 B (PR 3): 分页接口. `GET /api/action-runs/:id/logs?offset=N&limit=M`.
+/// 直接走 `Database::load_run_logs` (OFFSET/LIMIT), 不经过 ActionRunManager,
+/// 因为日志分页是"读 DB"语义, 不需要走运行中的内存逻辑. 既支持已结束
+/// run, 也支持运行中 run (运行中 run 的 chunks 在 spawn_reader 阶段已
+/// 增量落库, 这里读到的是当前已持久化的快照).
+///
+/// 返回结构与前端 `useLogPagination` 协议对齐:
+///   - `total_lines`: 该 run 总行数 (来自 runs_log_meta)
+///   - `offset` / `limit`: echo
+///   - `has_more`: 是否还有更早历史
+///   - `events` 字段缺失 — 实际字段为 stdout_lines / stderr_lines
+async fn action_run_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ActionRunLogsQuery>,
+) -> Result<Json<crate::db::RunLogSlice>, ApiError> {
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(200).clamp(1, 5000);
+    let slice = state
+        .inner
+        .db
+        .load_run_logs(&id, offset, limit)
+        .map_err(ApiError::from)?;
+    Ok(Json(slice))
+}
+
 async fn restart_action_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1311,39 +1347,6 @@ async fn restart_action_run(
             .action_runs
             .run(action, ActionRunRequest::default())
             .await?,
-    ))
-}
-
-async fn action_run_events(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, ApiError> {
-    let mut rx = state.inner.action_runs.subscribe(&id).await?;
-    let stream = async_stream::stream! {
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let terminal = event
-                        .status
-                        .as_ref()
-                        .is_some_and(crate::action::ActionRunStatus::is_terminal);
-                    let sse_event = Event::default()
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                    if terminal {
-                        break;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Ok(Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
     ))
 }
 
@@ -1562,37 +1565,12 @@ async fn delete_session(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn session_events(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, ApiError> {
-    let mut rx = state.inner.sessions.subscribe(&id).await?;
-    let stream = async_stream::stream! {
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let sse_event = Event::default()
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Ok(Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    ))
-}
-
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     message: String,
 }
+
 
 impl ApiError {
     fn not_found(message: &str) -> Self {
@@ -2056,5 +2034,15 @@ async fn stop_listening_process_handler(
             tracing::warn!(pid, error = %err, "failed to stop process");
             Err(err.into())
         }
+    }
+}
+
+async fn run_sql_query_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::tools::SqlQueryRequest>,
+) -> Result<Json<crate::db::SqlQueryResult>, ApiError> {
+    match crate::tools::run_sql_query(state.inner.db.clone(), req).await {
+        Ok(result) => Ok(Json(result)),
+        Err(err) => Err(err.into()),
     }
 }

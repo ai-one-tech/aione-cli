@@ -70,8 +70,7 @@ mod tests {
 
     #[test]
     fn resolve_unknown_user_is_rejected() {
-        let err = resolve_user("definitely-not-a-real-user-aione-cli-test")
-            .unwrap_err();
+        let err = resolve_user("definitely-not-a-real-user-aione-cli-test").unwrap_err();
         assert!(err.to_string().contains("not found"));
     }
 

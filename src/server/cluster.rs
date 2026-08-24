@@ -42,7 +42,7 @@ impl WorkerHandle {
     #[allow(dead_code)]
     pub fn pid(&self) -> u32 {
         self.child.id()
-    }  // rustc 1.95+: Child::id() returns u32 directly
+    } // rustc 1.95+: Child::id() returns u32 directly
 }
 
 /// Fork `count` worker processes. Each child is launched with the given
@@ -189,7 +189,8 @@ pub fn wait_with_termination(handles: &mut Vec<WorkerHandle>, grace_secs: u64) -
     if killed > 0 {
         tracing::warn!(
             killed,
-            grace_secs, "workers did not exit within grace window; SIGKILL applied"
+            grace_secs,
+            "workers did not exit within grace window; SIGKILL applied"
         );
     }
     Ok(killed)

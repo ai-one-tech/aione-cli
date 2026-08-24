@@ -73,7 +73,11 @@ async fn pm2_snapshot_value(state: &AppState) -> Value {
 }
 
 async fn probe_snapshot_value(state: &AppState) -> Value {
-    match state.inner.probe.query(&ProbeEventFilter::default(), 100, 0) {
+    match state
+        .inner
+        .probe
+        .query(&ProbeEventFilter::default(), 100, 0)
+    {
         Ok(v) => serde_json::to_value(v).unwrap_or(Value::Null),
         Err(err) => {
             tracing::warn!(error = %err, "realtime probe snapshot failed");
@@ -117,7 +121,10 @@ async fn realtime_connection(socket: WebSocket, state: AppState) {
         (topic::PM2_PROCESSES, pm2_snapshot),
         (topic::PROBE_EVENTS, probe_snapshot),
     ] {
-        if send_frame(&mut tx, "snapshot", topic, &value).await.is_err() {
+        if send_frame(&mut tx, "snapshot", topic, &value)
+            .await
+            .is_err()
+        {
             return;
         }
     }

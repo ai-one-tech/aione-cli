@@ -140,3 +140,19 @@ export function stopListeningProcess(pid: number, force: boolean) {
     },
   )
 }
+
+export type SqlQueryResult = {
+  columns: string[]
+  rows: Array<Array<string | number | boolean | null>>
+  row_count: number
+  truncated: boolean
+  elapsed_ms: number
+}
+
+export function runSqlQuery(sql: string, signal?: AbortSignal) {
+  return api<SqlQueryResult>('/api/tools/sql-query', {
+    method: 'POST',
+    body: JSON.stringify({ sql }),
+    signal,
+  })
+}

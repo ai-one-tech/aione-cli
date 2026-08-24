@@ -180,7 +180,11 @@ async fn tool_action_list(state: &AppState, args: Value) -> anyhow::Result<Value
     let actions: Vec<_> = config
         .commands
         .iter()
-        .filter(|cmd| args.group.as_ref().map_or(true, |group| &cmd.group == group))
+        .filter(|cmd| {
+            args.group
+                .as_ref()
+                .map_or(true, |group| &cmd.group == group)
+        })
         .cloned()
         .collect();
     Ok(serde_json::to_value(actions)?)
@@ -190,8 +194,8 @@ async fn tool_action_create(state: &AppState, args: Value) -> anyhow::Result<Val
     let req: ActionDefinitionRequest =
         serde_json::from_value(args).context("invalid action_create arguments")?;
     let mut config = state.inner.config.write().await;
-    let action =
-        api::action_from_request(req, &config, None).map_err(|err| anyhow!(err.message().to_string()))?;
+    let action = api::action_from_request(req, &config, None)
+        .map_err(|err| anyhow!(err.message().to_string()))?;
     config.commands.push(action.clone());
     config::save_config(&state.inner.paths.config, &config)?;
     Ok(serde_json::to_value(action)?)
@@ -209,7 +213,8 @@ struct ActionRunArgs {
 }
 
 async fn tool_action_run(state: &AppState, args: Value) -> anyhow::Result<Value> {
-    let args: ActionRunArgs = serde_json::from_value(args).context("invalid action_run arguments")?;
+    let args: ActionRunArgs =
+        serde_json::from_value(args).context("invalid action_run arguments")?;
     let action = {
         let config = state.inner.config.read().await;
         config
@@ -266,7 +271,8 @@ struct RunIdArgs {
 }
 
 async fn tool_action_run_stop(state: &AppState, args: Value) -> anyhow::Result<Value> {
-    let args: RunIdArgs = serde_json::from_value(args).context("invalid action_run_stop arguments")?;
+    let args: RunIdArgs =
+        serde_json::from_value(args).context("invalid action_run_stop arguments")?;
     let snapshot = state.inner.action_runs.stop(&args.run_id).await?;
     Ok(serde_json::to_value(snapshot)?)
 }
@@ -300,7 +306,12 @@ async fn tool_action_run_restart(state: &AppState, args: Value) -> anyhow::Resul
     }
     let action = {
         let config = state.inner.config.read().await;
-        if let Some(action) = config.commands.iter().find(|cmd| cmd.id == action_id).cloned() {
+        if let Some(action) = config
+            .commands
+            .iter()
+            .find(|cmd| cmd.id == action_id)
+            .cloned()
+        {
             action
         } else {
             state
@@ -843,7 +854,10 @@ mod tests {
 
     fn tool_text(resp: &JsonRpcResponse) -> Value {
         let result = resp.result.clone().expect("expected tools/call result");
-        assert_eq!(result["isError"], false, "tool call reported an error: {result}");
+        assert_eq!(
+            result["isError"], false,
+            "tool call reported an error: {result}"
+        );
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 
@@ -917,7 +931,10 @@ mod tests {
             "probe_app_list",
             "probe_session_list",
         ] {
-            assert!(names.contains(&expected.to_string()), "missing tool {expected}");
+            assert!(
+                names.contains(&expected.to_string()),
+                "missing tool {expected}"
+            );
         }
     }
 
@@ -952,13 +969,21 @@ mod tests {
 
         let create_resp = dispatch(
             &state,
-            call_request(1, "action_create", json!({ "name": "Sleep", "command": "sleep 5" })),
+            call_request(
+                1,
+                "action_create",
+                json!({ "name": "Sleep", "command": "sleep 5" }),
+            ),
         )
         .await;
         let action = tool_text(&create_resp);
         let action_id = action["id"].as_str().unwrap().to_string();
 
-        let run_resp = dispatch(&state, call_request(2, "action_run", json!({ "id": action_id }))).await;
+        let run_resp = dispatch(
+            &state,
+            call_request(2, "action_run", json!({ "id": action_id })),
+        )
+        .await;
         let run = tool_text(&run_resp);
         let run_id = run["id"].as_str().unwrap().to_string();
         assert_eq!(run["status"], "running");

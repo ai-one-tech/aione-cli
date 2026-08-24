@@ -41,6 +41,7 @@ import { probeEventMatchesSearch } from './lib/probe'
 import { useRealtimeTopic } from './lib/useRealtime'
 import {
   ACTION_RUNS_QUERY_KEY,
+  applyUptime,
   appendCreatedRunToCache,
   insertOptimisticRunningRun,
   upsertRunByIdInCache,
@@ -227,6 +228,22 @@ export function App() {
         switch (kind) {
           case 'status':
             // 生命周期变更 — 失效对应 scope，让 React Query 自动重拉。
+            // 同时把状态 / uptime_secs 合并进 cache,避免依赖下次 snapshot 才能
+            // 反映最新的 running 秒数（旧实现：status 帧从不携带 uptime，前端靠
+            // snapshot 才能刷新"已运行 X",本次改造后服务端 push_event 会把当下
+            // 秒数写进事件帧）。
+            if (runId) {
+              writeAll((list) =>
+                list.map((run) => {
+                  if (run.id !== runId) return run
+                  const next: ActionRun = {
+                    ...run,
+                    status: (event.status as ActionRun["status"]) ?? run.status,
+                  }
+                  return applyUptime(next, event)
+                }),
+              )
+            }
             void queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
             break
           case 'log': {
@@ -240,9 +257,10 @@ export function App() {
               list.map((run) => {
                 if (run.id !== runId) return run
                 const next = (run.logs ?? []).concat(event)
-                return next.length > cap
+                const withLogs = next.length > cap
                   ? { ...run, logs: next.slice(next.length - cap) }
                   : { ...run, logs: next }
+                return applyUptime(withLogs, event)
               }),
             )
             break
@@ -678,6 +696,60 @@ export function App() {
       runsScopeIds.length > 0,
   })
   const runs = runsQuery.data ?? emptyRuns
+
+  // 切到 actions / term-grid:* 面板时,对当前 scope 下所有"cache 中 status=running"
+  // 的 run 重新拉一次 /api/action-runs/:id,确保 ActionCard 拿到最新的 uptime_secs。
+  //
+  // 触发场景:
+  // - 用户切到 pm2 / probe 等不需要 ActionCard 的面板 → 待一会儿 →
+  //   切回 actions / term-grid:* 面板。
+  // - 子进程在切走期间没有产生新 stdout/stderr,WS 也不会推送 log 帧,
+  //   cache 中的 run.uptime_secs 一直是切走前的旧值;ActionCard 重新挂载
+  //   后 baseUptime 是旧值,本地 setInterval 只能从旧值起跳,显示就比真实
+  //   时间慢几秒甚至几分钟。
+  //
+  // 排除场景:
+  // - 首次挂载(activePanel 初值是 'actions',但 useRef.current 是 null,
+  //   不触发),让首次数据流仍走 runsQuery 自己的 fetch 路径;
+  // - 从 term-grid:linkA 切到 term-grid:linkB(activePanel 字符串变化,会触发,
+  //   此时需要刷新新 link 下的 running run)。
+  const prevPanelForRefreshRef = useRef<ActivePanel | null>(null)
+  useEffect(() => {
+    const panel = activePanel
+    const prev = prevPanelForRefreshRef.current
+    prevPanelForRefreshRef.current = panel
+    if (prev === null) return // 首次挂载
+    if (panel === prev) return // 同一面板(useEffect 自身不触发,但保险)
+    const needsRefresh = panel === 'actions' || panel.startsWith('term-grid:')
+    if (!needsRefresh) return
+    // 从当前 React Query cache 中读取 running run 列表;不在 effect 里用 `runs`
+    // 作依赖,因为我们只需要"切换那一刻"的快照,后续 runs 变化不应再触发刷新
+    // (那会陷入每条 WS log 都 refetch 的循环)。
+    const cachedRuns =
+      queryClient.getQueryData<ActionRun[]>(runsQueryKeyValue) ?? []
+    const runningRunIds = cachedRuns
+      .filter((run) => run.status === 'running')
+      .map((run) => run.id)
+    if (runningRunIds.length === 0) return
+    let cancelled = false
+    void (async () => {
+      const results = await Promise.allSettled(
+        runningRunIds.map((id) =>
+          api<ActionRun>(`/api/action-runs/${encodeURIComponent(id)}?include_logs=none`),
+        ),
+      )
+      if (cancelled) return
+      for (const result of results) {
+        if (result.status !== 'fulfilled') continue
+        upsertRunByIdInCache(queryClient, result.value, [runsQueryKeyValue])
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在 activePanel
+    // 字符串变化时触发;queryClient / runsQueryKeyValue 是稳定引用,忽略即可。
+  }, [activePanel, queryClient, runsQueryKeyValue])
   const [selectedStatuses, setSelectedStatuses] = useState<ActionStatusFilter[]>([])
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null)

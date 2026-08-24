@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import type { MutableRefObject } from 'react'
 import ArrowDownToLine from 'lucide-react/dist/esm/icons/arrow-down-to-line'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
@@ -89,18 +90,34 @@ export function ActionCard({
   const logs: ActionRunEvent[] = olderLogs.length > 0
     ? [...olderLogs, ...liveLogs.slice(-pageSize)]
     : liveLogs.slice(-pageSize)
-  // 服务端在 snapshot / 每 5s heartbeat 帧里实时计算 uptime_secs，前端直接
-  // 读取展示，避免本地 setInterval 驱动重渲染。
-  const runningForLabel = isRunning && typeof run?.uptime_secs === 'number'  // 只在真正 running 时显示已运行秒数；stopping 下隐藏
-    ? t('action.runningFor', {
-        duration: formatDuration(run.uptime_secs * 1000, {
-          days: t('action.duration.days'),
-          hours: t('action.duration.hours'),
-          minutes: t('action.duration.minutes'),
-          seconds: t('action.duration.seconds'),
-        }),
-      })
-    : null
+  // 服务端在 snapshot / heartbeat / log / status 帧里都携带当下 uptime_secs
+  // （见 src/action.rs::compute_uptime_secs，push_event / push_op_event /
+  // push_created_event 共用）；同时 ActionCard 本地起一个 1s setInterval
+  // 在服务端推送间隔里继续走表，避免静默 run、切换 tab 等场景下出现
+  // "卡在首帧秒数不动"的问题。
+  const baseUptime = run?.uptime_secs
+  const [tickSecs, setTickSecs] = useState(0)
+  // 服务端推来的 uptime_secs 变化时（snapshot / log / status 任意帧），
+  // 把本地累加起点归零，确保"baseUptime + tickSecs"始终等于真实时长。
+  useEffect(() => {
+    setTickSecs(0)
+  }, [baseUptime])
+  useEffect(() => {
+    if (!isRunning) return
+    const id = window.setInterval(() => setTickSecs((s) => s + 1), 1000)
+    return () => window.clearInterval(id)
+  }, [isRunning])
+  const runningForLabel =
+    isRunning && typeof baseUptime === 'number'
+      ? t('action.runningFor', {
+          duration: formatDuration((baseUptime + tickSecs) * 1000, {
+            days: t('action.duration.days'),
+            hours: t('action.duration.hours'),
+            minutes: t('action.duration.minutes'),
+            seconds: t('action.duration.seconds'),
+          }),
+        })
+      : null
 
   return (
     <Card className="relative flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>

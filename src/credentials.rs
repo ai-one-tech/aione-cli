@@ -143,9 +143,8 @@ impl CredentialsFile {
             .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
         let mut perms = fs::metadata(path)?.permissions();
         perms.set_mode(0o600);
-        fs::set_permissions(path, perms).with_context(|| {
-            format!("setting 0600 permissions on {}", path.display())
-        })?;
+        fs::set_permissions(path, perms)
+            .with_context(|| format!("setting 0600 permissions on {}", path.display()))?;
         Ok(())
     }
 
@@ -469,11 +468,7 @@ mod tests {
     fn validate_mixes_new_and_existing() {
         let mut existing = HashSet::new();
         existing.insert("a".to_string());
-        validate_credentials(
-            &[cred("a", "u1", ""), cred("b", "u2", "p")],
-            &existing,
-        )
-        .unwrap();
+        validate_credentials(&[cred("a", "u1", ""), cred("b", "u2", "p")], &existing).unwrap();
     }
 
     #[test]

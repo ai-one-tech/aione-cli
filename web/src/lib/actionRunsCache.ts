@@ -1,5 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query'
-import type { ActionDefinition, ActionRun } from '../types'
+import type { ActionDefinition, ActionRun, ActionRunEvent } from '../types'
 import { allRunsQueryKey, runsQueryKey, scopeForActionId, type RunsScope } from './queryScopes'
 
 /**
@@ -154,6 +154,30 @@ export function appendCreatedRunToCache(
     )
     return [...withoutPlaceholders, newRun]
   })
+}
+
+/**
+ * 把事件帧里携带的 `uptime_secs`（如果有）合并到现有 run 上。
+ *
+ * 后端 `push_event` / `push_op_event` / `push_created_event` 共用
+ * `compute_uptime_secs`：run 当前是 Running 时返回 Some(elapsed)，
+ * 其它状态（Stopping / Exited / Failed / Stopped / Abandoned）返回 None。
+ * 后端靠 `skip_serializing_if = "Option::is_none"` 把 None 字段从 JSON
+ * 里省略掉，前端对应表现是 `event.uptime_secs === undefined`。
+ *
+ * 因此：
+ * - `event.uptime_secs === number` → 用它覆盖 cache 中的最新已知秒数
+ *   （包括 status 帧：running 期间触发的 status 切换仍会带值）；
+ * - `event.uptime_secs === undefined` → 原样返回 run，**不**覆盖，
+ *   避免终态帧把 cache 的"上一秒最新已知秒数"误清掉。
+ *
+ * 调用方把它跟其它字段更新（logs append / status 覆盖）合并到同一次
+ * `setQueryData` 调用里，避免对同一 key 多次写入造成多余渲染。
+ */
+export function applyUptime(run: ActionRun, event: ActionRunEvent): ActionRun {
+  return typeof event.uptime_secs === 'number'
+    ? { ...run, uptime_secs: event.uptime_secs }
+    : run
 }
 
 /**

@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::Context;
@@ -138,6 +138,46 @@ create table if not exists auto_start_entries (
     primary key (target_kind, target_id)
 );
 create index if not exists idx_auto_start_enabled on auto_start_entries(enabled);
+
+-- ----------------------------------------------------------------------------
+-- 日志拆分存储 (PR 1 / 方案 B)
+-- ----------------------------------------------------------------------------
+-- `run_log_chunks` 是新日志存储表: 把单条 run 的 stdout/stderr 按字节阈值
+-- (默认 64KB / chunk) 切成小块顺序写入, (run_id, stream, seq) 是唯一主键.
+-- 写入路径 (后续 PR) 不再每 ≤1s 整段替换 runs.stdout/stderr (dev server
+-- 100MB 日志会让单次 UPDATE 拖垮 SQLite WAL), 改为每个 chunk 一次小写入,
+-- 受 chunk_bytes 阈值控制. 老库中可能没有这个表, create table if not exists
+-- 保证幂等.
+--
+-- `runs_log_meta` 是轻量元信息表: 累计行数/字节数 + 最后 N 行 tail. tail
+-- 字段用于 list 接口秒显示末尾片段, 避免 list 也得 JOIN chunks 才能展示.
+-- 单 run 一行, primary key 直接复用 run_id.
+--
+-- 注意: 这一对表的写入/读取在后续 PR 才会接入, 本次 PR 仅创建 schema 不挂
+-- 调用. 老库 (带 runs.stdout/stderr) 在 PR 4 才会做 DROP COLUMN 迁移, 中间
+-- 三个 PR 维持双写以保证读路径不受影响.
+create table if not exists run_log_chunks (
+    run_id     text not null,
+    stream     text not null,        -- 'stdout' | 'stderr'
+    seq        integer not null,     -- 单调递增, 0..N, 每个 run+stream 独立计数
+    content    text not null,        -- 该 chunk 完整文本 (trim 行尾换行)
+    line_count integer not null,     -- content 中的有效行数
+    byte_size  integer not null,     -- content 的字节数
+    created_at text not null,
+    primary key (run_id, stream, seq)
+);
+create index if not exists idx_run_log_chunks_run on run_log_chunks(run_id);
+
+create table if not exists runs_log_meta (
+    run_id            text primary key,
+    stdout_line_total integer not null default 0,
+    stderr_line_total integer not null default 0,
+    stdout_byte_total integer not null default 0,
+    stderr_byte_total integer not null default 0,
+    stdout_tail       text not null default '',  -- 最后 N 行 (供 list 接口秒显示)
+    stderr_tail       text not null default '',
+    updated_at        text not null default ''
+);
 "#;
 
 /// Build the SQLite connection pool. WAL is enabled per-connection
@@ -160,6 +200,10 @@ fn build_pool(path: &Path) -> anyhow::Result<DbPool> {
 }
 
 #[derive(Debug, Clone, Serialize)]
+/// 方案 B (PR 4) 起不再持有 stdout/stderr 字段. 末尾片段由
+/// `runs_log_meta.stdout_tail/stderr_tail` 提供 (list/get 接口已经走
+/// LEFT JOIN 拿到 tail), 完整日志走 `run_log_chunks` + `Database::load_run_logs`.
+/// 这两个字段冗余且会让 SQLite 单行膨胀, 一并删除.
 pub struct RunRecord {
     pub id: String,
     pub command_id: String,
@@ -167,8 +211,6 @@ pub struct RunRecord {
     pub group: Option<String>,
     pub rendered_command: String,
     pub cwd: Option<String>,
-    pub stdout: String,
-    pub stderr: String,
     pub status: i32,
     pub state: String,
     pub created_at: DateTime<Utc>,
@@ -198,6 +240,71 @@ pub struct RunningRunHandle {
     pub started_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SqlQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub row_count: usize,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+}
+
+/// 分页接口 `GET /api/action-runs/:id/logs?offset=N&limit=M` 的返回结构.
+/// 后端按 (stream, seq) 顺序把 `run_log_chunks` 拼成全局行列表, 然后按
+/// offset/limit 切片. `total_lines` 来自 `runs_log_meta` 的累计行数,
+/// 供前端判断是否还有更早历史 (`has_more == total > offset + limit`).
+#[derive(Debug, Clone, Serialize)]
+pub struct RunLogSlice {
+    pub run_id: String,
+    pub total_lines: i64,
+    pub offset: usize,
+    pub limit: usize,
+    pub has_more: bool,
+    pub stdout_lines: Vec<String>,
+    pub stderr_lines: Vec<String>,
+}
+
+const SQL_MAX_LEN: usize = 10 * 1024;
+const SQL_MAX_ROWS: usize = 1000;
+
+/// Reject any SQL statement that isn't a read-only SELECT/WITH query.
+/// This is a best-effort textual filter; we additionally turn on
+/// `PRAGMA query_only` so sqlite itself rejects writes even if a
+/// statement slips through.
+fn validate_select_sql(sql: &str) -> anyhow::Result<()> {
+    let s = sql.trim();
+    if s.is_empty() {
+        anyhow::bail!("SQL is empty");
+    }
+    if s.len() > SQL_MAX_LEN {
+        anyhow::bail!("SQL is too long (max {SQL_MAX_LEN} bytes)");
+    }
+    let head_re = regex::Regex::new(r"(?is)^\s*(?:--[^\n]*\n|/\*[^*]*\*/\s*)*(select|with)\b")
+        .expect("valid regex");
+    if !head_re.is_match(s) {
+        anyhow::bail!("only SELECT / WITH queries are allowed");
+    }
+    let banned_re = regex::Regex::new(
+        r"(?i)\b(insert|update|delete|drop|attach|detach|replace|create|alter|pragma|vacuum|reindex|begin|commit|rollback|savepoint|release)\b",
+    )
+    .expect("valid regex");
+    if banned_re.is_match(s) {
+        anyhow::bail!("only SELECT / WITH queries are allowed");
+    }
+    Ok(())
+}
+
+fn sql_value_to_json(v: rusqlite::types::Value) -> serde_json::Value {
+    use rusqlite::types::Value as V;
+    match v {
+        V::Null => serde_json::Value::Null,
+        V::Integer(i) => serde_json::json!(i),
+        V::Real(f) => serde_json::json!(f),
+        V::Text(t) => serde_json::Value::String(t),
+        V::Blob(b) => serde_json::Value::String(format!("<blob {} bytes>", b.len())),
+    }
+}
+
 impl Database {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -208,6 +315,50 @@ impl Database {
         };
         db.migrate()?;
         Ok(db)
+    }
+
+    /// Run a read-only SELECT query against the aione database and
+    /// return rows + columns for the SQL tool UI. Refuses any
+    /// statement that isn't a SELECT/WITH (with both a textual
+    /// filter and `PRAGMA query_only`).
+    pub fn query_select(&self, sql: &str) -> anyhow::Result<SqlQueryResult> {
+        validate_select_sql(sql)?;
+
+        let conn = self.conn()?;
+        // Belt and suspenders: even if a statement bypasses the
+        // textual filter, sqlite will refuse to execute writes.
+        conn.pragma_update(None, "query_only", "ON")?;
+
+        let started = std::time::Instant::now();
+        let mut stmt = conn.prepare(sql)?;
+        let column_count = stmt.column_count();
+        let columns: Vec<String> = (0..column_count)
+            .map(|i| stmt.column_name(i).unwrap_or("").to_string())
+            .collect();
+
+        let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+        let mut truncated = false;
+        let mut row_iter = stmt.query([])?;
+        while let Some(row) = row_iter.next()? {
+            if rows.len() >= SQL_MAX_ROWS {
+                truncated = true;
+                break;
+            }
+            let mut values = Vec::with_capacity(column_count);
+            for i in 0..column_count {
+                let v: rusqlite::types::Value = row.get(i)?;
+                values.push(sql_value_to_json(v));
+            }
+            rows.push(values);
+        }
+
+        Ok(SqlQueryResult {
+            columns,
+            row_count: rows.len(),
+            rows,
+            truncated,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
     }
 
     /// Acquire a pooled connection. Callers should `?` the error and not
@@ -228,6 +379,11 @@ impl Database {
         // 期望存在的索引名，缺哪个补哪个，并打印 info 日志，便于
         // 运维确认启动期已经为 `runs` 表补齐索引。
         self.ensure_indexes(&conn)?;
+        // 方案 B (PR 4): 老库兼容. 检测到 runs.stdout / runs.stderr 列还在则
+        // DROP 掉, 之后 list / get 的 SELECT / INSERT 不再带这两列. rusqlite
+        // 0.31 捆绑的 SQLite ≥ 3.45, 原生支持 ALTER TABLE DROP COLUMN, 无需走
+        // 12-step 重建表. 失败仅记 warning 不阻断启动, 旧路径仍能跑 (虽然冗余).
+        self.drop_runs_legacy_log_columns(&conn)?;
         self.ensure_runs_column(&conn, "state", "text not null default 'exited'")?;
         self.ensure_runs_column(&conn, "action_name", "text")?;
         self.ensure_runs_column(&conn, "group_name", "text")?;
@@ -323,18 +479,48 @@ impl Database {
         Ok(())
     }
 
+    /// 方案 B (PR 4): 把方案 A 之前的 `runs.stdout` / `runs.stderr` 两列 DROP 掉.
+    /// 老库 (PR 1 之前) 还保留这两列, 而且很可能塞了数十 MB 的文本 (Vite dev
+    /// server 之类), DROP 之后单行大小立即恢复正常. 启动期 migrate 调用一次,
+    /// 幂等: 已 DROP 的库返回 false, 跳过 SQL.
+    fn drop_runs_legacy_log_columns(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(runs)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        for col in ["stdout", "stderr"] {
+            if columns.iter().any(|c| c == col) {
+                tracing::info!(
+                    column = col,
+                    "dropping legacy runs.{col} column (PR 4 migration)"
+                );
+                // ALTER TABLE ... DROP COLUMN 在 SQLite ≥ 3.35 原生支持.
+                // 老版本 SQLite 会报语法错误, 这里降级为 warning 不阻断启动.
+                if let Err(err) = conn.execute(&format!("alter table runs drop column {col}"), []) {
+                    tracing::warn!(
+                        column = col,
+                        error = %err,
+                        "DROP COLUMN failed (likely SQLite < 3.35); legacy column retained"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn insert_run(&self, run: &RunResponse) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn()?;
+        // 方案 B (PR 4): insert 时不再写 stdout / stderr 列, 只占位空字符串.
+        // DROP COLUMN 迁移跑完后这两列消失, 这里就不带列名了.
         conn.execute(
-            "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, parsed, created_at, started_at, finished_at, updated_at) values (?1, ?2, null, null, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10, ?10)",
+            "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, status, state, parsed, created_at, started_at, finished_at, updated_at) values (?1, ?2, null, null, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?8)",
             params![
                 run.id,
                 run.command_id,
                 run.rendered_command,
                 run.cwd.as_ref().map(|p| p.display().to_string()),
-                run.stdout,
-                run.stderr,
                 run.status,
                 if run.status == 0 { "exited" } else { "failed" },
                 serde_json::to_string(&run.parsed)?,
@@ -357,8 +543,9 @@ impl Database {
     ) -> anyhow::Result<()> {
         let timestamp = started_at.to_rfc3339();
         let conn = self.conn()?;
+        // PR 4: 不再写 stdout/stderr 列.
         conn.execute(
-            "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, parsed, created_at, started_at, finished_at, updated_at, user_username) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running', ?10, ?11, ?11, null, ?11, ?12)",
+            "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, status, state, parsed, created_at, started_at, finished_at, updated_at, user_username) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?9, ?9, null, ?9, ?10)",
             params![
                 run.id,
                 run.command_id,
@@ -366,8 +553,6 @@ impl Database {
                 group,
                 run.rendered_command,
                 run.cwd.as_ref().map(|p| p.display().to_string()),
-                run.stdout,
-                run.stderr,
                 run.status,
                 serde_json::to_string(&run.parsed)?,
                 timestamp,
@@ -377,41 +562,370 @@ impl Database {
         Ok(())
     }
 
-    pub fn update_run_output(
+    // ===== 日志拆分存储 (PR 1 / 方案 B) =====
+    //
+    // 下面这一组函数把 stdout/stderr 从 `runs` 表搬到独立的 `run_log_chunks`
+    // 表, 按 (run_id, stream, seq) 切块存储; 元信息 (累计行数 / 字节数 /
+    // 最后 N 行 tail) 走 `runs_log_meta` 单行表.
+    //
+    // PR 4 起旧的 `update_run_output` / `clear_run_logs` 函数彻底删除,
+    // 写入侧只有 `append_run_log_chunk` (单 chunk INSERT) + `set_run_log_tail`
+    // (tail 写入) + `finish_run` (不带 stdout/stderr 列的 terminal 行).
+
+    /// 写入单个日志 chunk. `stream` 仅接受 "stdout" / "stderr", 其它值
+    /// 直接返回错误, 避免脏数据进入 `(run_id, stream, seq)` 主键空间.
+    /// meta 表通过 `INSERT ... ON CONFLICT DO UPDATE` 累加计数; 该函数
+    /// 是 `spawn_blocking` 的目标, 内部用事务保证 chunk 行与 meta 行的
+    /// 一致性, 即便中途 panic 也不会出现"有 chunk 无 meta"或反之.
+    ///
+    /// `on conflict do update` 兜底: rehydrate 场景下重新追写同一 seq
+    /// 的 chunk 时, 该 SQL 不会失败, 而是覆盖已有内容, 避免主键冲突.
+    ///
+    /// PR 4 方案 B 起生产路径切到 `replace_run_output` 整段刷盘,
+    /// 此处逐 chunk 追加 API 当前无生产调用点 (仅测试用),
+    /// 方法保留作为未来 spawn_reader 增量落库的备选路径.
+    #[allow(dead_code)]
+    pub fn append_run_log_chunk(
         &self,
-        id: &str,
-        stdout: &str,
-        stderr: &str,
-        parsed: &Value,
+        run_id: &str,
+        stream: &str,
+        seq: i64,
+        content: &str,
+        line_count: i64,
+        byte_size: usize,
     ) -> anyhow::Result<()> {
+        if stream != "stdout" && stream != "stderr" {
+            anyhow::bail!(
+                "append_run_log_chunk: stream must be 'stdout' or 'stderr', got {stream:?}"
+            );
+        }
         let conn = self.conn()?;
-        conn.execute(
-            "update runs set stdout = ?2, stderr = ?3, parsed = ?4, updated_at = ?5 where id = ?1",
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "insert into run_log_chunks(run_id, stream, seq, content, line_count, byte_size, created_at)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             on conflict(run_id, stream, seq) do update set
+                 content = excluded.content,
+                 line_count = excluded.line_count,
+                 byte_size = excluded.byte_size,
+                 created_at = excluded.created_at",
             params![
-                id,
-                stdout,
-                stderr,
-                serde_json::to_string(parsed)?,
+                run_id,
+                stream,
+                seq,
+                content,
+                line_count,
+                byte_size as i64,
                 Utc::now().to_rfc3339(),
             ],
         )?;
+        // meta 行: stream 选择性累加. 一次 SQL 同时处理 stdout / stderr 两条分支,
+        // 避免在 Rust 里 if-else 分两次拼接. on conflict 时通过已存值 + 增量更新
+        // 实现 "累加" 而非 "覆盖".
+        tx.execute(
+            "insert into runs_log_meta(
+                 run_id,
+                 stdout_line_total, stderr_line_total,
+                 stdout_byte_total, stderr_byte_total,
+                 updated_at
+             ) values (
+                 ?1,
+                 case when ?2 = 'stdout' then ?3 else 0 end,
+                 case when ?2 = 'stderr' then ?3 else 0 end,
+                 case when ?2 = 'stdout' then ?4 else 0 end,
+                 case when ?2 = 'stderr' then ?4 else 0 end,
+                 ?5
+             )
+             on conflict(run_id) do update set
+                 stdout_line_total = runs_log_meta.stdout_line_total
+                     + case when ?2 = 'stdout' then ?3 else 0 end,
+                 stderr_line_total = runs_log_meta.stderr_line_total
+                     + case when ?2 = 'stderr' then ?3 else 0 end,
+                 stdout_byte_total = runs_log_meta.stdout_byte_total
+                     + case when ?2 = 'stdout' then ?4 else 0 end,
+                 stderr_byte_total = runs_log_meta.stderr_byte_total
+                     + case when ?2 = 'stderr' then ?4 else 0 end,
+                 updated_at = ?5",
+            params![
+                run_id,
+                stream,
+                line_count,
+                byte_size as i64,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// 把指定 run 的 stdout/stderr 全部清空，并刷新 updated_at。不修改
-    /// `state` / `status` / `parsed` 等其它列，因此正在运行的 run 也能
-    /// 调用：其内存缓冲区由 `ActionRunManager::clear_logs` 同步清空，
-    /// 下次 `update_run_output` / `finish_run` 落库时会覆盖此处的空值，
-    /// 不会影响后续的解析与持久化路径。
-    pub fn clear_run_logs(&self, id: &str) -> anyhow::Result<()> {
+    /// 清空单个 run 在新表里的全部日志: 删 `run_log_chunks` 行 + 删
+    /// `runs_log_meta` 行. 用事务保证两步要么都成功要么都不发生, 避免
+    /// 出现"meta 行还在但 chunks 行被删"的不一致状态. 不动 `runs`
+    /// 表本身, 因此正在运行的 run 调用后, 后续的 `append_run_log_chunk`
+    /// 会从 seq=0 重新开始累计.
+    pub fn clear_run_logs_v2(&self, run_id: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "delete from run_log_chunks where run_id = ?1",
+            params![run_id],
+        )?;
+        tx.execute(
+            "delete from runs_log_meta where run_id = ?1",
+            params![run_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 方案 B (PR 4): `update_run_output` 的替代路径. 把内存中累积的
+    /// 整段 stdout/stderr 按 `chunk_bytes` 阈值切块, 写入 `run_log_chunks`,
+    /// 并把末尾片段同步到 `runs_log_meta.tail` 供 list 接口秒显示.
+    ///
+    /// 与 `append_run_log_chunk` 的关键区别:
+    /// - `append_run_log_chunk` 按 `(run_id, stream, seq)` 累加, 适合
+    ///   spawn_reader 阶段逐块追加新数据;
+    /// - `replace_run_output` 是覆盖式写入, 对应旧 `update_run_output`
+    ///   整段重写语义, 适用于 flush_run 把内存缓冲一次刷盘的场景.
+    /// `clear_run_logs_v2` 先清掉旧 chunks, 再从头写入, 保证 seq 0..M
+    /// 始终代表"当前 flush 时刻"的完整内容.
+    pub fn replace_run_output(
+        &self,
+        run_id: &str,
+        stdout: &str,
+        stderr: &str,
+        tail_lines: usize,
+        chunk_bytes: usize,
+    ) -> anyhow::Result<()> {
+        let chunk_bytes = chunk_bytes.max(1);
+        let conn = self.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        // 旧 chunks 全部清除; meta 行保留 (尾片段等下覆盖).
+        tx.execute(
+            "delete from run_log_chunks where run_id = ?1",
+            params![run_id],
+        )?;
+        // 把 stdout / stderr 按字节阈值切块, 每块独立 INSERT. 行数按块内
+        // 换行字符数估算 (空字符串视作 0 行). 这样 list 路径通过
+        // `runs_log_meta` 累加的 total_lines 仍然准确.
+        for (stream, content) in [("stdout", stdout), ("stderr", stderr)] {
+            let bytes = content.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            let mut seq: i64 = 0;
+            let mut start = 0usize;
+            while start < bytes.len() {
+                let mut end = (start + chunk_bytes).min(bytes.len());
+                // 切到字符边界, 避免多字节 UTF-8 切坏.
+                while end < bytes.len() && !content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let slice = &content[start..end];
+                let line_count = slice.bytes().filter(|&b| b == b'\n').count() as i64;
+                tx.execute(
+                    "insert into run_log_chunks(run_id, stream, seq, content, line_count, byte_size, created_at)
+                     values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        run_id,
+                        stream,
+                        seq,
+                        slice,
+                        line_count,
+                        (end - start) as i64,
+                        Utc::now().to_rfc3339(),
+                    ],
+                )?;
+                seq += 1;
+                start = end;
+            }
+        }
+        // meta 行: 用累计值覆盖. line_total = 行数, byte_total = 字节数,
+        // tail = 末尾 `tail_lines` 行 (供 list 秒显示).
+        let stdout_line_total = stdout.bytes().filter(|&b| b == b'\n').count() as i64;
+        let stderr_line_total = stderr.bytes().filter(|&b| b == b'\n').count() as i64;
+        let stdout_tail = last_n_lines(stdout, tail_lines);
+        let stderr_tail = last_n_lines(stderr, tail_lines);
+        tx.execute(
+            "insert into runs_log_meta(
+                 run_id, stdout_line_total, stderr_line_total,
+                 stdout_byte_total, stderr_byte_total,
+                 stdout_tail, stderr_tail, updated_at
+             ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             on conflict(run_id) do update set
+                 stdout_line_total = excluded.stdout_line_total,
+                 stderr_line_total = excluded.stderr_line_total,
+                 stdout_byte_total = excluded.stdout_byte_total,
+                 stderr_byte_total = excluded.stderr_byte_total,
+                 stdout_tail = excluded.stdout_tail,
+                 stderr_tail = excluded.stderr_tail,
+                 updated_at = excluded.updated_at",
+            params![
+                run_id,
+                stdout_line_total,
+                stderr_line_total,
+                stdout.len() as i64,
+                stderr.len() as i64,
+                stdout_tail,
+                stderr_tail,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 加载指定 run 的日志分片. 按 `(stream asc, seq asc)` 顺序把该 run
+    /// 全部 chunks 拼成全局行列表, 然后按 offset..limit 切片. 因为只
+    /// 读单个 run, chunks 数量受 `chunk_bytes` 阈值约束 (默认 64KB),
+    /// 即便 100MB 日志也只有约 1500 chunks, 内存里拼装秒级完成; 大小
+    /// 真正失控时 (例如 chunk_bytes 被改成 1KB) 也可以加 LIMIT 截断
+    /// chunks 拉取数量, 留作后续优化.
+    ///
+    /// - `offset`: 跳过前 N 行 (0 = 从头读)
+    /// - `limit`: 取 M 行 (>=1)
+    ///
+    /// 返回的 `total_lines` 来自 `runs_log_meta` 累计; `has_more` 在
+    /// 切片下沿没到 `total_lines` 时为 true.
+    pub fn load_run_logs(
+        &self,
+        run_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> anyhow::Result<RunLogSlice> {
+        let conn = self.conn()?;
+        let total: i64 = conn
+            .query_row(
+                "select coalesce(stdout_line_total, 0) + coalesce(stderr_line_total, 0)
+                 from runs_log_meta where run_id = ?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if total <= 0 {
+            return Ok(RunLogSlice {
+                run_id: run_id.to_string(),
+                total_lines: 0,
+                offset,
+                limit,
+                has_more: false,
+                stdout_lines: Vec::new(),
+                stderr_lines: Vec::new(),
+            });
+        }
+        let total_usize = total as usize;
+        // offset 越界时夹到 [0, total]; limit 至少 1. 上界 (offset+limit)
+        // 的钳制放在读完 chunks 之后, 因为有效总行数取决于 chunks 实测.
+        let offset_clamped = offset.min(total_usize);
+        let limit_clamped = limit.max(1);
+
+        let mut stmt = conn.prepare(
+            "select stream, content from run_log_chunks
+             where run_id = ?1
+             order by stream asc, seq asc",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| {
+            let stream: String = row.get(0)?;
+            let content: String = row.get(1)?;
+            Ok((stream, content))
+        })?;
+
+        // 一次性把全部 chunks 拼成全局行列表 (stream, line). stream 用
+        // 静态字符串 &'static str 表示, 不需要再分配. 然后按 offset/end
+        // 切片, 把范围内的行按 stream 分桶输出. 内存占用 = 一个 run 的
+        // 全部 chunk 文本 (受 chunk_bytes 阈值约束).
+        let mut all_lines: Vec<(&'static str, String)> = Vec::new();
+        for row in rows {
+            let (stream, content) = row?;
+            let stream_ref: &'static str = match stream.as_str() {
+                "stdout" => "stdout",
+                _ => "stderr",
+            };
+            for line in content.lines() {
+                all_lines.push((stream_ref, line.to_string()));
+            }
+        }
+
+        let total_built = all_lines.len();
+        if total_built == 0 {
+            return Ok(RunLogSlice {
+                run_id: run_id.to_string(),
+                total_lines: total,
+                offset: offset_clamped,
+                limit: limit_clamped,
+                has_more: false,
+                stdout_lines: Vec::new(),
+                stderr_lines: Vec::new(),
+            });
+        }
+        // total 来自 meta 累加, all_lines.len() 来自 chunks 实测; 两者
+        // 应一致, 但兜底以 min 为准防止越界.
+        let effective_total = total_usize.min(total_built);
+        let offset_clamped = offset_clamped.min(effective_total);
+        let end_clamped = (offset_clamped + limit_clamped).min(effective_total);
+
+        let mut stdout_lines: Vec<String> = Vec::new();
+        let mut stderr_lines: Vec<String> = Vec::new();
+        for (stream, line) in all_lines.drain(offset_clamped..end_clamped) {
+            match stream {
+                "stdout" => stdout_lines.push(line),
+                _ => stderr_lines.push(line),
+            }
+        }
+        Ok(RunLogSlice {
+            run_id: run_id.to_string(),
+            total_lines: total,
+            offset: offset_clamped,
+            limit: limit_clamped,
+            has_more: end_clamped < effective_total,
+            stdout_lines,
+            stderr_lines,
+        })
+    }
+
+    /// 写入 / 覆盖 `runs_log_meta.tail` 字段. 在 run 结束时由
+    /// `finish_persist_run` 调用一次 — 把内存里 stdout / stderr 缓冲的
+    /// 最后 N 行写入 meta 行, 供 list 接口 `LEFT JOIN runs_log_meta` 时
+    /// 秒显示末尾片段, 不用再回放 `run_log_chunks`.
+    ///
+    /// 设计上 PR 3 才会在 list 路径真正切到读 tail 字段; PR 2 期间该
+    /// 函数被调用但消费侧暂未使用, 写入是冗余的 (但无害).
+    ///
+    /// PR 4 方案 B 起生产路径 (`replace_run_output` / `finish_run`) 直接
+    /// 写入 `runs_log_meta.tail`, 此处独立 tail 写入 API 当前无生产调用点
+    /// (仅测试用), 方法保留为 PR 3 list 路径切换时的兜底入口.
+    #[allow(dead_code)]
+    pub fn set_run_log_tail(
+        &self,
+        run_id: &str,
+        stdout_tail: &str,
+        stderr_tail: &str,
+    ) -> anyhow::Result<()> {
         let conn = self.conn()?;
         conn.execute(
-            "update runs set stdout = '', stderr = '', updated_at = ?2 where id = ?1",
-            params![id, Utc::now().to_rfc3339()],
+            "insert into runs_log_meta(
+                 run_id, stdout_line_total, stderr_line_total,
+                 stdout_byte_total, stderr_byte_total,
+                 stdout_tail, stderr_tail, updated_at
+             ) values (
+                 ?1, 0, 0, 0, 0, ?2, ?3, ?4
+             )
+             on conflict(run_id) do update set
+                 stdout_tail = excluded.stdout_tail,
+                 stderr_tail = excluded.stderr_tail,
+                 updated_at = excluded.updated_at",
+            params![run_id, stdout_tail, stderr_tail, Utc::now().to_rfc3339()],
         )?;
         Ok(())
     }
 
+    /// 方案 B (PR 4): finish_run 不再写 stdout / stderr 列. 终端行的
+    /// `stdout` / `stderr` 已经由 PR 2 阶段 `spawn_reader` 在 chunks 子表
+    /// 落库完毕, 元信息 `runs_log_meta.tail` 也已写入. 该函数只更新元
+    /// 数据 (status / state / parsed / finished_at), 不再触发整段 UPDATE,
+    /// 单次写入字节数大幅下降. `RunResponse` 仍保留 stdout/stderr 字段
+    /// 是因为动作执行期 spawn_waiter 在 spawn_reader 失败兜底时还会用
+    /// 这两个字段构造 (例如 read_to_end 走完的整段), 但这里不再持久化.
     pub fn finish_run(
         &self,
         run: &RunResponse,
@@ -421,11 +935,9 @@ impl Database {
         let timestamp = finished_at.to_rfc3339();
         let conn = self.conn()?;
         conn.execute(
-            "update runs set stdout = ?2, stderr = ?3, status = ?4, state = ?5, parsed = ?6, finished_at = ?7, updated_at = ?7 where id = ?1",
+            "update runs set status = ?2, state = ?3, parsed = ?4, finished_at = ?5, updated_at = ?5 where id = ?1",
             params![
                 run.id,
-                run.stdout,
-                run.stderr,
                 run.status,
                 state,
                 serde_json::to_string(&run.parsed)?,
@@ -494,10 +1006,12 @@ impl Database {
         &self,
         command_id: Option<&str>,
         limit: i64,
-        log_lines: usize,
+        // 方案 B (PR 3) 起 list 不再 trim — LEFT JOIN 后 stdout/stderr 已是
+        // runs_log_meta.tail (固定 N 行). 参数保留仅为 API 兼容, PR 4 清理.
+        _log_lines: usize,
     ) -> anyhow::Result<Vec<RunRecord>> {
         let command_ids: Option<Vec<String>> = None;
-        self.list_runs_filtered(command_id, command_ids.as_deref(), limit, log_lines)
+        self.list_runs_filtered(command_id, command_ids.as_deref(), limit, _log_lines)
     }
 
     pub fn list_runs_filtered(
@@ -505,11 +1019,14 @@ impl Database {
         command_id: Option<&str>,
         command_ids: Option<&[String]>,
         limit: i64,
-        log_lines: usize,
+        // 方案 B (PR 3) 起 list 不再 trim, 参数保留仅为 API 兼容.
+        _log_lines: usize,
     ) -> anyhow::Result<Vec<RunRecord>> {
         let conn = self.conn()?;
         let mut records = Vec::new();
-        let base_columns = "id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at, user_username";
+        // 方案 B (PR 4): 单表 SELECT, 不再 LEFT JOIN. 列顺序对应 map_run.
+        // 末尾片段由调用方按需通过 load_run_logs 拉取.
+        let base_columns = "r.id, r.command_id, r.action_name, r.group_name, r.rendered_command, r.cwd, r.status, r.state, r.created_at, r.started_at, r.finished_at, r.updated_at, r.user_username";
         if let Some(ids) = command_ids {
             if ids.is_empty() {
                 return Ok(records);
@@ -519,7 +1036,7 @@ impl Database {
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
-                "select {base} from runs where command_id in ({placeholders}) order by started_at desc limit ?{n}",
+                "select {base} from runs r                  where r.command_id in ({placeholders}) order by r.started_at desc limit ?{n}",
                 base = base_columns,
                 placeholders = placeholders,
                 n = ids.len() + 1,
@@ -528,33 +1045,30 @@ impl Database {
             let mut bound_params: Vec<&dyn rusqlite::ToSql> =
                 ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
             bound_params.push(&limit);
+            // 方案 B (PR 3): LEFT JOIN 后 stdout / stderr 已是 runs_log_meta.tail
+            // (固定 N 行, 默认 200), 不再 trim — list 接口调 log_lines=0 时若
+            // 走 trim 会把 tail 清空.
             let rows = stmt.query_map(rusqlite::params_from_iter(bound_params), map_run)?;
             for row in rows {
-                let mut record = row?;
-                record.trim_logs(log_lines);
-                records.push(record);
+                records.push(row?);
             }
         } else if let Some(command_id) = command_id {
             let mut stmt = conn.prepare(&format!(
-                "select {base} from runs where command_id = ?1 order by started_at desc limit ?2",
+                "select {base} from runs r                  where r.command_id = ?1 order by r.started_at desc limit ?2",
                 base = base_columns
             ))?;
             let rows = stmt.query_map(params![command_id, limit], map_run)?;
             for row in rows {
-                let mut record = row?;
-                record.trim_logs(log_lines);
-                records.push(record);
+                records.push(row?);
             }
         } else {
             let mut stmt = conn.prepare(&format!(
-                "select {base} from runs order by started_at desc limit ?1",
+                "select {base} from runs r                  order by r.started_at desc limit ?1",
                 base = base_columns
             ))?;
             let rows = stmt.query_map(params![limit], map_run)?;
             for row in rows {
-                let mut record = row?;
-                record.trim_logs(log_lines);
-                records.push(record);
+                records.push(row?);
             }
         }
         Ok(records)
@@ -566,7 +1080,9 @@ impl Database {
     /// retention sweep pruned it).
     pub fn get_run(&self, id: &str) -> anyhow::Result<Option<RunRecord>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare("select id, command_id, action_name, group_name, rendered_command, cwd, stdout, stderr, status, state, created_at, started_at, finished_at, updated_at, user_username from runs where id = ?1")?;
+        let mut stmt = conn.prepare(
+            "select r.id, r.command_id, r.action_name, r.group_name, r.rendered_command,                     r.cwd, r.status, r.state, r.created_at, r.started_at,                     r.finished_at, r.updated_at, r.user_username              from runs r where r.id = ?1",
+        )?;
         let mut rows = stmt.query_map(params![id], map_run)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
@@ -733,13 +1249,58 @@ impl Database {
     /// number of rows removed. Used by the periodic cleanup task in `main.rs`
     /// to bound the on-disk history that backs the `/api/runs` and
     /// `/api/action-runs` endpoints.
+    ///
+    /// 方案 B (PR 1) 之后, 完整日志存储在 `run_log_chunks` 表, 元信息在
+    /// `runs_log_meta` 表. 仅删 `runs` 会留下孤儿 (chunks/meta 行未被回收,
+    /// 长期占用磁盘). 这里把三张表的删除放进一个事务, 先收集待删 id, 再
+    /// 按 id 批量 DELETE chunks / meta, 最后 DELETE runs, 保证要么全删要么
+    /// 全不删 (崩溃恢复时下次重试也是一致状态).
     pub fn delete_runs_older_than(&self, days: u32) -> anyhow::Result<usize> {
         let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
         let conn = self.conn()?;
-        let deleted = conn.execute(
+        let tx = conn.unchecked_transaction()?;
+
+        // 1) 先收集要删的 run_id. 用事务里的语句, 避免与并发写入打架 —
+        //    即使中间有新的 INSERT, 也不会被这次清理误删 (cutoff 是固定值).
+        let mut stmt = tx.prepare(
+            "select id from runs where coalesce(finished_at, started_at, created_at) < ?1",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![cutoff], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        if ids.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
+
+        // 2) 批量 DELETE run_log_chunks. 用 `IN (?, ?, ...)` 走参数绑定避免
+        //    拼接 SQL 注入. 注意 ids 数量上限是 runs 表的总行数, 即便万级
+        //    SQLite 也撑得住; 真要更稳可以分批 999 一组 (SQLITE_MAX_VARIABLE_NUMBER
+        //    默认 32766), 这里先不优化.
+        let placeholders = std::iter::repeat("?")
+            .take(ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let chunks_sql = format!("delete from run_log_chunks where run_id in ({placeholders})");
+        let chunks_params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        tx.execute(&chunks_sql, rusqlite::params_from_iter(chunks_params))?;
+
+        // 3) 批量 DELETE runs_log_meta.
+        let meta_sql = format!("delete from runs_log_meta where run_id in ({placeholders})");
+        let meta_params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        tx.execute(&meta_sql, rusqlite::params_from_iter(meta_params))?;
+
+        // 4) DELETE runs (最后一步, 返回受影响行数).
+        let deleted = tx.execute(
             "delete from runs where coalesce(finished_at, started_at, created_at) < ?1",
             params![cutoff],
         )?;
+
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -907,12 +1468,21 @@ impl Database {
     }
 }
 
+/// 方案 B (PR 4): map_run 改为单表 `runs` 版本, 不再 LEFT JOIN.
+/// 末尾片段由调用方按需通过 `Database::load_run_logs` 拉取 (分页),
+/// RunRecord 只承载元信息 (id / command_id / action_name / exit_code /
+/// started_at 等). 这样 list / get 返回的 record 不再冗余带日志,
+/// 单行体积可控.
 fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
-    let created_at_str: String = row.get(10)?;
-    let started_at_str: String = row.get(11)?;
-    let finished_at_str: Option<String> = row.get(12)?;
-    let updated_at_str: String = row.get(13)?;
-    let user_username: Option<String> = row.get(14)?;
+    // 列顺序见 list_runs_filtered / get_run 的 SELECT. 老库 (DROP COLUMN 之前)
+    // 仍有 stdout / stderr 列, 但 migrate() 在打开 DB 时先做 DROP COLUMN,
+    // 之后 SELECT 拿到的就是新表结构, 列索引从这里开始是 PR 4 之后的稳定态.
+    let state: String = row.get(7)?;
+    let created_at_str: String = row.get(8)?;
+    let started_at_str: String = row.get(9)?;
+    let finished_at_str: Option<String> = row.get(10)?;
+    let updated_at_str: String = row.get(11)?;
+    let user_username: Option<String> = row.get(12)?;
     Ok(RunRecord {
         id: row.get(0)?,
         command_id: row.get(1)?,
@@ -920,10 +1490,8 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         group: row.get(3)?,
         rendered_command: row.get(4)?,
         cwd: row.get(5)?,
-        stdout: row.get(6)?,
-        stderr: row.get(7)?,
-        status: row.get(8)?,
-        state: row.get(9)?,
+        status: row.get(6)?,
+        state,
         created_at: parse_datetime(&created_at_str),
         started_at: parse_datetime(&started_at_str),
         finished_at: finished_at_str.map(|value| parse_datetime(&value)),
@@ -932,27 +1500,22 @@ fn map_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     })
 }
 
-impl RunRecord {
-    pub fn trim_logs(&mut self, log_lines: usize) {
-        if log_lines == 0 {
-            self.stdout.clear();
-            self.stderr.clear();
-            return;
-        }
-        self.stdout = take_last_lines(&self.stdout, log_lines);
-        self.stderr = take_last_lines(&self.stderr, log_lines);
-    }
-}
+// 方案 B (PR 4): trim_logs + take_last_lines 删除. RunRecord 不再带 stdout/stderr,
+// list/get 也已经不再 trim (PR 3 起就走 LEFT JOIN tail, 现在彻底单表).
 
-fn take_last_lines(output: &str, limit: usize) -> String {
-    let mut lines = VecDeque::with_capacity(limit.min(64));
-    for line in output.lines() {
-        if lines.len() == limit {
-            lines.pop_front();
-        }
-        lines.push_back(line);
+/// 取字符串末尾 N 行 (`\n` 分隔). 行数不足时返回原串; 末尾无换行
+/// 也按完整行处理. 用于 `replace_run_output` 的 tail 字段填充.
+fn last_n_lines(content: &str, n: usize) -> String {
+    if n == 0 || content.is_empty() {
+        return String::new();
     }
-    lines.into_iter().collect::<Vec<_>>().join("\n")
+    let mut lines: Vec<&str> = content.split('\n').collect();
+    // 末尾 split 出的空串 (源串以 \n 结尾) 直接丢弃.
+    if lines.last().map(|s| s.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join("\n")
 }
 
 fn parse_datetime(value: &str) -> DateTime<Utc> {
@@ -1152,6 +1715,167 @@ mod tests {
         assert_eq!(remaining[0].id, "recent-run");
     }
 
+    /// 方案 B (PR 4): RunRecord 不再持有 stdout/stderr 字段. 这里验证
+    /// list/get 仍然能正确返回元信息列 (id / command_id / action_name),
+    /// 且 runs_log_meta.tail 仍可独立通过 set_run_log_tail + 后续读取
+    /// 验证写入路径完整 (具体 tail 读取由 detail 接口走 load_run_logs).
+    #[test]
+    fn list_and_get_run_returns_meta_without_stdout_stderr() {
+        let (_dir, db) = test_db();
+        let now = Utc::now();
+        let started = now - chrono::Duration::seconds(10);
+        let mut run = sample_run_response();
+        run.id = "tail-run".into();
+        db.insert_started_run_for_user(&run, "demo", "tools", started, None)
+            .unwrap();
+        db.finish_run(&run, "exited", started).unwrap();
+
+        // tail 写入依然走独立路径, 不影响 runs 表.
+        db.set_run_log_tail(
+            "tail-run",
+            "tail-stdout-line-1\ntail-stdout-line-2\n",
+            "tail-stderr-line-1\n",
+        )
+        .unwrap();
+
+        let listed = db.list_runs(None, 10, 0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "tail-run");
+        assert_eq!(listed[0].command_id, "demo");
+        assert_eq!(listed[0].state, "exited");
+        // RunRecord 不再有 stdout/stderr 字段.
+        // 验证 runs_log_meta.tail 仍可单独读取.
+        let conn = db.conn().unwrap();
+        let (tail_out, tail_err): (String, String) = conn
+            .query_row(
+                "select stdout_tail, stderr_tail from runs_log_meta where run_id = ?1",
+                rusqlite::params!["tail-run"],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(tail_out, "tail-stdout-line-1\ntail-stdout-line-2\n");
+        assert_eq!(tail_err, "tail-stderr-line-1\n");
+
+        let fetched = db.get_run("tail-run").unwrap().expect("row exists");
+        assert_eq!(fetched.id, "tail-run");
+        assert_eq!(fetched.state, "exited");
+    }
+
+    /// 方案 B (PR 4): 老库 (无 runs_log_meta 行) 走 list_runs 也能正确返回.
+    /// 单表 SELECT, 不依赖 meta 行.
+    #[test]
+    fn list_runs_handles_run_without_meta() {
+        let (_dir, db) = test_db();
+        let now = Utc::now();
+        let started = now - chrono::Duration::seconds(10);
+        let mut run = sample_run_response();
+        run.id = "no-meta-run".into();
+        db.insert_started_run_for_user(&run, "demo", "tools", started, None)
+            .unwrap();
+        db.finish_run(&run, "exited", started).unwrap();
+        // 不写入 runs_log_meta — list 仍然能返回元信息.
+
+        let listed = db.list_runs(None, 10, 0).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "no-meta-run");
+        assert_eq!(listed[0].state, "exited");
+    }
+
+    /// 方案 B (PR 4): migrate() 在老库 (带 stdout/stderr 列) 启动时
+    /// 自动 DROP. 手工建一个 PR 1 之前 schema 的 runs 表 (带 stdout/stderr 列),
+    /// 跑 migrate, 验证两列被删. 注意不能用 `test_db()` 因为它会先跑 migrate.
+    #[test]
+    fn drop_runs_legacy_log_columns_drops_legacy_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.sqlite");
+        // 1) 用裸 rusqlite 建老库 schema, 不走 Database::open (它会自动 migrate).
+        use rusqlite::Connection;
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "create table runs (
+                id text primary key,
+                command_id text not null,
+                action_name text,
+                group_name text,
+                rendered_command text not null,
+                cwd text,
+                stdout text not null,
+                stderr text not null,
+                status integer not null,
+                state text not null default 'exited',
+                parsed text not null,
+                created_at text not null,
+                started_at text not null default '',
+                finished_at text,
+                updated_at text not null default ''
+             );
+             insert into runs (id, command_id, rendered_command, cwd, stdout, stderr,
+                              status, state, parsed, created_at, started_at,
+                              finished_at, updated_at)
+             values ('legacy-row', 'demo', 'echo demo', null,
+                     'old-stdout-content', 'old-stderr-content', 0, 'exited',
+                     '{}', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z',
+                     '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        // 验证老库确实带 stdout/stderr 列.
+        let cols_before: Vec<String> = conn
+            .prepare("pragma table_info(runs)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            cols_before.iter().any(|c| c == "stdout"),
+            "老库应有 stdout 列"
+        );
+        assert!(
+            cols_before.iter().any(|c| c == "stderr"),
+            "老库应有 stderr 列"
+        );
+        drop(conn);
+
+        // 2) 通过 Database::open 打开, 触发 migrate.
+        let db = Database::open(&db_path).unwrap();
+
+        // 3) 验证两列被 DROP.
+        let conn = db.conn().unwrap();
+        let cols_after: Vec<String> = conn
+            .prepare("pragma table_info(runs)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            !cols_after.iter().any(|c| c == "stdout"),
+            "stdout 列应被 DROP, 实际仍存在"
+        );
+        assert!(
+            !cols_after.iter().any(|c| c == "stderr"),
+            "stderr 列应被 DROP, 实际仍存在"
+        );
+        // 4) runs 行本身保留.
+        let row_count: i64 = conn
+            .query_row(
+                "select count(*) from runs where id = ?1",
+                rusqlite::params!["legacy-row"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(row_count, 1, "runs 行本身应保留");
+        // 5) 元数据列正常读取.
+        let cmd_id: String = conn
+            .query_row(
+                "select command_id from runs where id = ?1",
+                rusqlite::params!["legacy-row"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cmd_id, "demo");
+    }
+
     #[test]
     fn reconciles_running_runs_to_abandoned() {
         // Simulate the situation the service hits on a hard restart:
@@ -1175,7 +1899,10 @@ mod tests {
         // 通常会丢掉纳秒精度，所以这里用秒级窗口比对，避免伪 flaky。
         let finished = record.finished_at.expect("finished_at should be set");
         let delta = (finished - now).num_seconds().abs();
-        assert!(delta <= 1, "finished_at should match `now` within 1s, got delta={delta}");
+        assert!(
+            delta <= 1,
+            "finished_at should match `now` within 1s, got delta={delta}"
+        );
 
         // Grace>0 lets recently-started rows survive a brief restart.
         let fresh_started = now - chrono::Duration::seconds(1);
@@ -1285,5 +2012,303 @@ mod tests {
             status: 0,
             parsed: serde_json::json!({ "type": "raw", "text": "demo" }),
         }
+    }
+
+    // ===== 方案 B (PR 1) 新增函数单元测试 =====
+
+    /// 直接写一个老库风格的 runs 行, 不带 chunks/meta. 后续 PR 才会从
+    /// spawn_reader 写入, 这里手工造数据隔离测试 PR 1 的纯 DB 层逻辑.
+    fn seed_run(db: &Database, id: &str, command_id: &str, age_days: i64) {
+        let mut run = sample_run_response();
+        run.id = id.to_string();
+        run.command_id = command_id.to_string();
+        db.insert_run(&run).unwrap();
+        // 把 started_at / finished_at 调整到 N 天前, 用于 delete_runs_older_than 测试.
+        let stamp = (Utc::now() - chrono::Duration::days(age_days)).to_rfc3339();
+        db.conn()
+            .unwrap()
+            .execute(
+                "update runs set started_at = ?2, finished_at = ?2, created_at = ?2 where id = ?1",
+                params![id, stamp],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn append_run_log_chunk_inserts_and_accumulates_meta() {
+        let (_dir, db) = test_db();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        seed_run(&db, &run_id, "demo", 0);
+
+        // 写 3 个 stdout chunk, 2 个 stderr chunk. seq 与 line_count / byte_size
+        // 由调用方算好 (spawn_reader 端负责), 这里只验证 DB 层累加正确.
+        db.append_run_log_chunk(&run_id, "stdout", 0, "line1\nline2\n", 2, 12)
+            .unwrap();
+        db.append_run_log_chunk(&run_id, "stdout", 1, "line3\n", 1, 6)
+            .unwrap();
+        db.append_run_log_chunk(&run_id, "stdout", 2, "line4\nline5\n", 2, 12)
+            .unwrap();
+        db.append_run_log_chunk(&run_id, "stderr", 0, "err1\n", 1, 5)
+            .unwrap();
+        db.append_run_log_chunk(&run_id, "stderr", 1, "err2\nerr3\n", 2, 10)
+            .unwrap();
+
+        // meta 累加正确性: stdout 5 行 30 字节, stderr 3 行 15 字节.
+        let conn = db.conn().unwrap();
+        let (so, se, bo, be): (i64, i64, i64, i64) = conn
+            .query_row(
+                "select stdout_line_total, stderr_line_total,
+                        stdout_byte_total, stderr_byte_total
+                 from runs_log_meta where run_id = ?1",
+                params![&run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((so, se, bo, be), (5, 3, 30, 15));
+
+        // chunk 行数 = 5
+        let count: i64 = conn
+            .query_row(
+                "select count(*) from run_log_chunks where run_id = ?1",
+                params![&run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 5);
+    }
+
+    #[test]
+    fn append_run_log_chunk_rejects_bad_stream() {
+        let (_dir, db) = test_db();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        seed_run(&db, &run_id, "demo", 0);
+        // stream 不是 stdout/stderr 直接报错, 不写库.
+        let err = db
+            .append_run_log_chunk(&run_id, "bogus", 0, "x", 1, 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("stream must be"));
+        let count: i64 = db
+            .conn()
+            .unwrap()
+            .query_row(
+                "select count(*) from run_log_chunks where run_id = ?1",
+                params![&run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn append_run_log_chunk_overwrites_on_conflict() {
+        let (_dir, db) = test_db();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        seed_run(&db, &run_id, "demo", 0);
+        db.append_run_log_chunk(&run_id, "stdout", 0, "v1\n", 1, 3)
+            .unwrap();
+        // 同一 (run_id, stream, seq) 二次写入, 走 on conflict do update, 不报错且内容覆盖.
+        db.append_run_log_chunk(&run_id, "stdout", 0, "v2-longer\n", 1, 11)
+            .unwrap();
+        let conn = db.conn().unwrap();
+        let content: String = conn
+            .query_row(
+                "select content from run_log_chunks
+                 where run_id = ?1 and stream = 'stdout' and seq = 0",
+                params![&run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "v2-longer\n");
+        // meta 累加计数: 两次调用都 +1 行 +3/11 字节. 不区分覆盖, 仅累加.
+        let total: i64 = conn
+            .query_row(
+                "select stdout_byte_total from runs_log_meta where run_id = ?1",
+                params![&run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 14);
+    }
+
+    #[test]
+    fn load_run_logs_returns_empty_when_no_meta() {
+        let (_dir, db) = test_db();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let slice = db.load_run_logs(&run_id, 0, 100).unwrap();
+        assert_eq!(slice.total_lines, 0);
+        assert!(!slice.has_more);
+        assert!(slice.stdout_lines.is_empty());
+        assert!(slice.stderr_lines.is_empty());
+    }
+
+    #[test]
+    fn load_run_logs_paginates_by_offset_and_limit() {
+        let (_dir, db) = test_db();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        seed_run(&db, &run_id, "demo", 0);
+
+        // 写 4 个 chunk, 每个 chunk 2 行. 全局行序列:
+        //   stderr: err0, err1, err2, err3 (8 行)
+        //   stdout: out0, out1, out2, out3 (8 行)
+        // 注意 stream asc 排序 => stderr 在前.
+        for i in 0..4 {
+            db.append_run_log_chunk(&run_id, "stderr", i, &format!("err{i}\nerr{i}_b\n"), 2, 16)
+                .unwrap();
+            db.append_run_log_chunk(&run_id, "stdout", i, &format!("out{i}\nout{i}_b\n"), 2, 16)
+                .unwrap();
+        }
+
+        // 第一页: offset=0 limit=4 => 前 4 行 (全部 stderr, 每个 chunk 含 2 行)
+        let p1 = db.load_run_logs(&run_id, 0, 4).unwrap();
+        assert_eq!(p1.total_lines, 16);
+        assert!(p1.has_more);
+        assert_eq!(p1.stderr_lines, vec!["err0", "err0_b", "err1", "err1_b"]);
+        assert!(p1.stdout_lines.is_empty());
+
+        // 中间页: offset=8 limit=4 => 跳过 stderr 8 行后取 4 行, 全部 stdout 前 2 行
+        let p2 = db.load_run_logs(&run_id, 8, 4).unwrap();
+        assert_eq!(p2.stderr_lines, Vec::<String>::new());
+        assert_eq!(p2.stdout_lines, vec!["out0", "out0_b", "out1", "out1_b"]);
+        assert!(p2.has_more);
+
+        // 最后一页: offset=12 limit=10 => 取剩下的 4 行, has_more=false
+        let p3 = db.load_run_logs(&run_id, 12, 10).unwrap();
+        assert_eq!(p3.stdout_lines, vec!["out2", "out2_b", "out3", "out3_b"]);
+        assert!(!p3.has_more);
+
+        // 越界 offset 钳到 total
+        let p3 = db.load_run_logs(&run_id, 1000, 4).unwrap();
+        assert_eq!(p3.offset, 16);
+        assert!(!p3.has_more);
+        assert!(p3.stdout_lines.is_empty());
+        assert!(p3.stderr_lines.is_empty());
+    }
+
+    #[test]
+    fn clear_run_logs_v2_removes_chunks_and_meta() {
+        let (_dir, db) = test_db();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        seed_run(&db, &run_id, "demo", 0);
+        db.append_run_log_chunk(&run_id, "stdout", 0, "x\n", 1, 2)
+            .unwrap();
+        db.append_run_log_chunk(&run_id, "stderr", 0, "y\n", 1, 2)
+            .unwrap();
+
+        // 清空前后 sanity check
+        let conn = db.conn().unwrap();
+        let before: i64 = conn
+            .query_row(
+                "select count(*) from run_log_chunks where run_id = ?1",
+                params![&run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 2);
+
+        db.clear_run_logs_v2(&run_id).unwrap();
+
+        let after_chunks: i64 = conn
+            .query_row(
+                "select count(*) from run_log_chunks where run_id = ?1",
+                params![&run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let after_meta: i64 = conn
+            .query_row(
+                "select count(*) from runs_log_meta where run_id = ?1",
+                params![&run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_chunks, 0);
+        assert_eq!(after_meta, 0);
+        // runs 行本身不被 clear_run_logs_v2 删, 因为它属于 run 元数据, 由
+        // delete_runs_older_than 单独处理. 这里验证一下确实保留.
+        let runs_remaining: i64 = conn
+            .query_row(
+                "select count(*) from runs where id = ?1",
+                params![&run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runs_remaining, 1);
+    }
+
+    #[test]
+    fn delete_runs_older_than_cascades_to_chunks_and_meta() {
+        let (_dir, db) = test_db();
+        // 造两个老 run (10 天前) 和一个新 run (0 天前).
+        let old1 = uuid::Uuid::new_v4().to_string();
+        let old2 = uuid::Uuid::new_v4().to_string();
+        let fresh = uuid::Uuid::new_v4().to_string();
+        seed_run(&db, &old1, "demo", 10);
+        seed_run(&db, &old2, "demo", 10);
+        seed_run(&db, &fresh, "demo", 0);
+
+        // 每个老 run 各写一些 chunks / meta, 新 run 也写一些用于反证保留.
+        for id in [&old1, &old2, &fresh] {
+            db.append_run_log_chunk(id, "stdout", 0, "a\n", 1, 2)
+                .unwrap();
+            db.append_run_log_chunk(id, "stderr", 0, "b\n", 1, 2)
+                .unwrap();
+        }
+
+        let deleted = db.delete_runs_older_than(7).unwrap();
+        assert_eq!(deleted, 2, "应只删两个老 run");
+
+        let conn = db.conn().unwrap();
+        // 老 run 的 chunks / meta 必须全部清掉, 避免孤儿.
+        for id in [&old1, &old2] {
+            let n: i64 = conn
+                .query_row(
+                    "select count(*) from run_log_chunks where run_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "{id} chunks 应该被级联清空");
+            let n: i64 = conn
+                .query_row(
+                    "select count(*) from runs_log_meta where run_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "{id} meta 应该被级联清空");
+            let n: i64 = conn
+                .query_row(
+                    "select count(*) from runs where id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "{id} runs 行应被删");
+        }
+        // 新 run 完整保留.
+        let n: i64 = conn
+            .query_row(
+                "select count(*) from run_log_chunks where run_id = ?1",
+                params![&fresh],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 2);
+        let n: i64 = conn
+            .query_row(
+                "select count(*) from runs_log_meta where run_id = ?1",
+                params![&fresh],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        let n: i64 = conn
+            .query_row(
+                "select count(*) from runs where id = ?1",
+                params![&fresh],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
     }
 }

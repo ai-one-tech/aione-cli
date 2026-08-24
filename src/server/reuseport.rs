@@ -56,11 +56,7 @@ unsafe fn create_socket(addr: SocketAddr) -> io::Result<i32> {
     Ok(fd)
 }
 
-unsafe fn set_socket_option(
-    fd: i32,
-    level: libc::c_int,
-    optname: libc::c_int,
-) -> io::Result<()> {
+unsafe fn set_socket_option(fd: i32, level: libc::c_int, optname: libc::c_int) -> io::Result<()> {
     let optval: libc::c_int = 1;
     let rc = libc::setsockopt(
         fd,
@@ -152,4 +148,3 @@ unsafe fn bind_socket(fd: i32, addr: SocketAddr) -> io::Result<()> {
         }
     }
 }
-

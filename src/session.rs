@@ -24,7 +24,6 @@ pub struct ManagedSession {
     pub meta: RwLock<SessionMeta>,
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
-    sender: broadcast::Sender<SessionEvent>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,7 +106,6 @@ impl SessionManager {
             meta: RwLock::new(meta.clone()),
             stdin: Mutex::new(stdin),
             child: Mutex::new(child),
-            sender: sender.clone(),
         });
         spawn_reader(id.clone(), "stdout", stdout, sender.clone());
         spawn_reader(id.clone(), "stderr", stderr, sender.clone());
@@ -179,10 +177,6 @@ impl SessionManager {
         let _ = child.kill().await;
         self.db.delete_session(id)?;
         Ok(())
-    }
-
-    pub async fn subscribe(&self, id: &str) -> anyhow::Result<broadcast::Receiver<SessionEvent>> {
-        Ok(self.get(id).await?.sender.subscribe())
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Arc<ManagedSession>> {

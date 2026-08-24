@@ -83,6 +83,10 @@ export type ActionRunEvent = {
   data: string
   status?: ActionRunStatus
   created_at: string
+  /** 已运行秒数(已规范化:任意 kind 的事件帧都可能在 run 处于 running 状态时由服务端 push_event / push_op_event / push_created_event 共享的 compute_uptime_secs 填入,其它状态保持 undefined;后端 skip_serializing_if 会省略该字段)。
+   *  这样 ActionCard 拿到任意一条 running 期间的事件都能立刻把最新秒数同步进 cache。
+   */
+  uptime_secs?: number
 }
 
 export type ActionRun = {
@@ -104,6 +108,14 @@ export type ActionRun = {
   logs?: ActionRunEvent[]
 }
 
+/**
+ * 方案 B (PR 4): 后端 RunRecord 不再携带 stdout / stderr 字段,
+ * 前端 ActionHistoryDialog 也不再读 record.stdout/stderr. 详情日志
+ * 走 `/api/action-runs/:id/logs?offset=N&limit=M` (useLogPagination).
+ *
+ * 这里保留两个字段为可选 + `unknown` 占位, 仅用于兼容老版本后端响应
+ * (如果有缓存的 JSON 反序列化). 新代码不要再读这两个字段.
+ */
 export type ActionHistoryRecord = {
   id: string
   command_id: string
@@ -111,8 +123,10 @@ export type ActionHistoryRecord = {
   group?: string
   rendered_command: string
   cwd?: string
-  stdout: string
-  stderr: string
+  /** @deprecated 后端已删除字段, 仅保留类型占位. */
+  stdout?: unknown
+  /** @deprecated 后端已删除字段, 仅保留类型占位. */
+  stderr?: unknown
   status: number
   state: ActionRunStatus | string
   created_at: string

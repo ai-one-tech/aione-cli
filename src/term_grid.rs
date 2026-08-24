@@ -64,13 +64,6 @@ impl TermGridManager {
         manager
     }
 
-    /// Test-only constructor that does NOT spawn the reconcile loop.
-    #[cfg(test)]
-    pub fn without_reconcile(config: Arc<RwLock<AppConfig>>) -> Self {
-        let (sender, _) = broadcast::channel(1024);
-        Self { config, sender }
-    }
-
     #[allow(dead_code)] // Wired into the SSE handler in this task (Phase 3b).
     pub fn subscribe(&self) -> broadcast::Receiver<TermGridEvent> {
         self.sender.subscribe()

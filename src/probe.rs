@@ -1,8 +1,8 @@
-use std::sync::Arc;
 use anyhow::anyhow;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -127,7 +127,8 @@ impl ProbeEventManager {
     ) {
         let db = self.db.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs.max(1)));
+            let mut ticker =
+                tokio::time::interval(std::time::Duration::from_secs(interval_secs.max(1)));
             ticker.tick().await; // skip immediate fire
             loop {
                 let started = std::time::Instant::now();

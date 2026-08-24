@@ -17,6 +17,7 @@ import {
   listLocalTools,
   stopListeningProcess,
 } from '../../lib/api'
+import { SqlQueryTool } from './SqlQueryTool'
 
 /**
  * "Coding Tools → 本地工具" 面板。
@@ -101,6 +102,8 @@ export function LocalToolsPanel() {
           </div>
         ) : active.id === 'local-ports' ? (
           <LocalPortsTool />
+        ) : active.id === 'sql-query' ? (
+          <SqlQueryTool />
         ) : (
           <div className="flex items-center justify-center rounded-md border bg-card py-12">
             <p className="text-sm text-muted-foreground">
