@@ -7,7 +7,6 @@ mod db;
 mod env_file;
 mod log_tail;
 mod mcp;
-mod parser;
 mod pm2;
 mod probe;
 mod process;

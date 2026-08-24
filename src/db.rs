@@ -5,7 +5,7 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -693,7 +693,16 @@ impl Database {
             );
         }
         let conn = self.conn()?;
-        let tx = conn.unchecked_transaction()?;
+        // 用 `BEGIN IMMEDIATE` 而非默认的 DEFERRED：这个事务先 SELECT
+        // (`already_exists` 探测) 再 INSERT，如果用 DEFERRED，其他连接在
+        // 本连接 SELECT 之后、INSERT 之前提交了写入，本连接的读快照就会
+        // 过期，写入时立刻返回 `SQLITE_BUSY_SNAPSHOT`（表现为 "database
+        // is locked"）——这种 busy 不会被 `busy_timeout` 重试（重试也没用，
+        // 只有重开事务才能解决），因此高并发落库场景（如重启后 rehydrate
+        // 快速回放历史日志导致大量并发 fallback 写）下会立刻报错并丢行。
+        // IMMEDIATE 在事务开始时就抢写锁，冲突时是普通 `SQLITE_BUSY`，能
+        // 正常走 `busy_timeout` 的等待重试。
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         // `run_log_chunks` 的 upsert 本身是幂等的 (相同 seq 重复写只是覆盖成
         // 相同内容), 但 `runs_log_meta` 的行数/字节数是累加语义, 不能对同一个
         // (run_id, stream, seq) 重复计数——否则 rehydrate 阶段把整个日志文件
@@ -1455,7 +1464,10 @@ impl Database {
     pub fn delete_runs_older_than(&self, days: u32) -> anyhow::Result<usize> {
         let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
         let conn = self.conn()?;
-        let tx = conn.unchecked_transaction()?;
+        // 同 `append_run_log_chunk`：先 SELECT 再 DELETE，DEFERRED 事务下
+        // 快照过期会直接报 "database is locked" 且不会被 busy_timeout 重
+        // 试。IMMEDIATE 让冲突走正常的 busy 重试。
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
 
         // 1) 先收集要删的 run_id. 用事务里的语句, 避免与并发写入打架 —
         //    即使中间有新的 INSERT, 也不会被这次清理误删 (cutoff 是固定值).
