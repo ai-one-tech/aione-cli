@@ -393,6 +393,7 @@ impl Database {
         // 0.31 捆绑的 SQLite ≥ 3.45, 原生支持 ALTER TABLE DROP COLUMN, 无需走
         // 12-step 重建表. 失败仅记 warning 不阻断启动, 旧路径仍能跑 (虽然冗余).
         self.drop_runs_legacy_log_columns(&conn)?;
+        self.drop_runs_parsed_column(&conn)?;
         self.ensure_runs_column(&conn, "state", "text not null default 'exited'")?;
         self.ensure_runs_column(&conn, "action_name", "text")?;
         self.ensure_runs_column(&conn, "group_name", "text")?;
@@ -572,13 +573,37 @@ impl Database {
         Ok(())
     }
 
+    /// `runs.parsed` 是一个只写不读的死列（唯一携带它的 `RunResponse`
+    /// 只在无人调用的遗留 `/api/commands/:id/run` 上返回，真正被前端/MCP
+    /// 使用的 `RunRecord`/`ActionRunSnapshot` 都不带这个字段）。与
+    /// `drop_runs_legacy_log_columns` 同一套模式：老库真实存在这一列时
+    /// DROP 掉，新库因为 `MIGRATION_SQL` 仍然建出这一列（保留 DDL 作为
+    /// 历史快照，不单独改），也会在这里被立刻 DROP。
+    fn drop_runs_parsed_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(runs)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        if columns.iter().any(|c| c == "parsed") {
+            tracing::info!("dropping dead runs.parsed column");
+            if let Err(err) = conn.execute("alter table runs drop column parsed", []) {
+                tracing::warn!(
+                    error = %err,
+                    "DROP COLUMN failed (likely SQLite < 3.35); parsed column retained"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn insert_run(&self, run: &RunResponse) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn()?;
         // 方案 B (PR 4): insert 时不再写 stdout / stderr 列, 只占位空字符串.
         // DROP COLUMN 迁移跑完后这两列消失, 这里就不带列名了.
         conn.execute(
-            "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, status, state, parsed, created_at, started_at, finished_at, updated_at) values (?1, ?2, null, null, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?8)",
+            "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, status, state, created_at, started_at, finished_at, updated_at) values (?1, ?2, null, null, ?3, ?4, ?5, ?6, ?7, ?7, ?7, ?7)",
             params![
                 run.id,
                 run.command_id,
@@ -586,7 +611,6 @@ impl Database {
                 run.cwd.as_ref().map(|p| p.display().to_string()),
                 run.status,
                 if run.status == 0 { "exited" } else { "failed" },
-                serde_json::to_string(&run.parsed)?,
                 now,
             ],
         )?;
@@ -608,7 +632,7 @@ impl Database {
         let conn = self.conn()?;
         // PR 4: 不再写 stdout/stderr 列.
         conn.execute(
-            "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, status, state, parsed, created_at, started_at, finished_at, updated_at, user_username) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?9, ?9, null, ?9, ?10)",
+            "insert into runs (id, command_id, action_name, group_name, rendered_command, cwd, status, state, created_at, started_at, finished_at, updated_at, user_username) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?8, null, ?8, ?9)",
             params![
                 run.id,
                 run.command_id,
@@ -617,7 +641,6 @@ impl Database {
                 run.rendered_command,
                 run.cwd.as_ref().map(|p| p.display().to_string()),
                 run.status,
-                serde_json::to_string(&run.parsed)?,
                 timestamp,
                 user_username,
             ],
@@ -671,6 +694,17 @@ impl Database {
         }
         let conn = self.conn()?;
         let tx = conn.unchecked_transaction()?;
+        // `run_log_chunks` 的 upsert 本身是幂等的 (相同 seq 重复写只是覆盖成
+        // 相同内容), 但 `runs_log_meta` 的行数/字节数是累加语义, 不能对同一个
+        // (run_id, stream, seq) 重复计数——否则 rehydrate 阶段把整个日志文件
+        // 重新 drain 一遍 (为了统一新启动/重启后两条路径的 tail 逻辑) 会让
+        // meta 计数虚高。这里先探测这一行是不是全新插入, 只有全新插入时才
+        // 累加 meta, 已存在的行只覆盖 content。
+        let already_exists: bool = tx.query_row(
+            "select exists(select 1 from run_log_chunks where run_id = ?1 and stream = ?2 and seq = ?3)",
+            params![run_id, stream, seq],
+            |row| row.get(0),
+        )?;
         tx.execute(
             "insert into run_log_chunks(run_id, stream, seq, content, line_count, byte_size, created_at)
              values (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -689,41 +723,43 @@ impl Database {
                 created_at,
             ],
         )?;
-        // meta 行: stream 选择性累加. 一次 SQL 同时处理 stdout / stderr 两条分支,
-        // 避免在 Rust 里 if-else 分两次拼接. on conflict 时通过已存值 + 增量更新
-        // 实现 "累加" 而非 "覆盖".
-        tx.execute(
-            "insert into runs_log_meta(
-                 run_id,
-                 stdout_line_total, stderr_line_total,
-                 stdout_byte_total, stderr_byte_total,
-                 updated_at
-             ) values (
-                 ?1,
-                 case when ?2 = 'stdout' then ?3 else 0 end,
-                 case when ?2 = 'stderr' then ?3 else 0 end,
-                 case when ?2 = 'stdout' then ?4 else 0 end,
-                 case when ?2 = 'stderr' then ?4 else 0 end,
-                 ?5
-             )
-             on conflict(run_id) do update set
-                 stdout_line_total = runs_log_meta.stdout_line_total
-                     + case when ?2 = 'stdout' then ?3 else 0 end,
-                 stderr_line_total = runs_log_meta.stderr_line_total
-                     + case when ?2 = 'stderr' then ?3 else 0 end,
-                 stdout_byte_total = runs_log_meta.stdout_byte_total
-                     + case when ?2 = 'stdout' then ?4 else 0 end,
-                 stderr_byte_total = runs_log_meta.stderr_byte_total
-                     + case when ?2 = 'stderr' then ?4 else 0 end,
-                 updated_at = ?5",
-            params![
-                run_id,
-                stream,
-                line_count,
-                byte_size as i64,
-                Utc::now().to_rfc3339(),
-            ],
-        )?;
+        if !already_exists {
+            // meta 行: stream 选择性累加. 一次 SQL 同时处理 stdout / stderr 两条分支,
+            // 避免在 Rust 里 if-else 分两次拼接. on conflict 时通过已存值 + 增量更新
+            // 实现 "累加" 而非 "覆盖".
+            tx.execute(
+                "insert into runs_log_meta(
+                     run_id,
+                     stdout_line_total, stderr_line_total,
+                     stdout_byte_total, stderr_byte_total,
+                     updated_at
+                 ) values (
+                     ?1,
+                     case when ?2 = 'stdout' then ?3 else 0 end,
+                     case when ?2 = 'stderr' then ?3 else 0 end,
+                     case when ?2 = 'stdout' then ?4 else 0 end,
+                     case when ?2 = 'stderr' then ?4 else 0 end,
+                     ?5
+                 )
+                 on conflict(run_id) do update set
+                     stdout_line_total = runs_log_meta.stdout_line_total
+                         + case when ?2 = 'stdout' then ?3 else 0 end,
+                     stderr_line_total = runs_log_meta.stderr_line_total
+                         + case when ?2 = 'stderr' then ?3 else 0 end,
+                     stdout_byte_total = runs_log_meta.stdout_byte_total
+                         + case when ?2 = 'stdout' then ?4 else 0 end,
+                     stderr_byte_total = runs_log_meta.stderr_byte_total
+                         + case when ?2 = 'stderr' then ?4 else 0 end,
+                     updated_at = ?5",
+                params![
+                    run_id,
+                    stream,
+                    line_count,
+                    byte_size as i64,
+                    Utc::now().to_rfc3339(),
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1081,14 +1117,8 @@ impl Database {
         let timestamp = finished_at.to_rfc3339();
         let conn = self.conn()?;
         conn.execute(
-            "update runs set status = ?2, state = ?3, parsed = ?4, finished_at = ?5, updated_at = ?5 where id = ?1",
-            params![
-                run.id,
-                run.status,
-                state,
-                serde_json::to_string(&run.parsed)?,
-                timestamp,
-            ],
+            "update runs set status = ?2, state = ?3, finished_at = ?4, updated_at = ?4 where id = ?1",
+            params![run.id, run.status, state, timestamp],
         )?;
         Ok(())
     }
@@ -2022,6 +2052,77 @@ mod tests {
         assert_eq!(cmd_id, "demo");
     }
 
+    /// `runs.parsed` 是只写不读的死列（见 `drop_runs_parsed_column`
+    /// 文档注释）。手工建一个带 `parsed` 列的老库表，跑 migrate，验证
+    /// 该列被 DROP、行数据本身保留。
+    #[test]
+    fn drop_runs_parsed_column_drops_legacy_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-parsed.sqlite");
+        use rusqlite::Connection;
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "create table runs (
+                id text primary key,
+                command_id text not null,
+                action_name text,
+                group_name text,
+                rendered_command text not null,
+                cwd text,
+                status integer not null,
+                state text not null default 'exited',
+                parsed text not null,
+                created_at text not null,
+                started_at text not null default '',
+                finished_at text,
+                updated_at text not null default ''
+             );
+             insert into runs (id, command_id, rendered_command, cwd,
+                              status, state, parsed, created_at, started_at,
+                              finished_at, updated_at)
+             values ('legacy-row', 'demo', 'echo demo', null,
+                     0, 'exited', '{}', '2024-01-01T00:00:00Z',
+                     '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z',
+                     '2024-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        let cols_before: Vec<String> = conn
+            .prepare("pragma table_info(runs)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            cols_before.iter().any(|c| c == "parsed"),
+            "老库应有 parsed 列"
+        );
+        drop(conn);
+
+        let db = Database::open(&db_path).unwrap();
+
+        let conn = db.conn().unwrap();
+        let cols_after: Vec<String> = conn
+            .prepare("pragma table_info(runs)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            !cols_after.iter().any(|c| c == "parsed"),
+            "parsed 列应被 DROP, 实际仍存在"
+        );
+        let row_count: i64 = conn
+            .query_row(
+                "select count(*) from runs where id = ?1",
+                rusqlite::params!["legacy-row"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(row_count, 1, "runs 行本身应保留");
+    }
+
     #[test]
     fn reconciles_running_runs_to_abandoned() {
         // Simulate the situation the service hits on a hard restart:
@@ -2156,7 +2257,6 @@ mod tests {
             stdout: "demo\n".into(),
             stderr: String::new(),
             status: 0,
-            parsed: serde_json::json!({ "type": "raw", "text": "demo" }),
         }
     }
 
@@ -2265,7 +2365,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(content, "v2-longer\n");
-        // meta 累加计数: 两次调用都 +1 行 +3/11 字节. 不区分覆盖, 仅累加.
+        // meta 计数只在全新插入 (run_id, stream, seq) 时累加; 覆盖同一 seq
+        // 只更新 content, 不重复计数——否则 rehydrate 阶段把整个日志文件
+        // 重新 drain 一遍 (为了让新启动/重启后两条路径共用同一份 tail
+        // 逻辑) 会让这里的行数/字节数虚高。
         let total: i64 = conn
             .query_row(
                 "select stdout_byte_total from runs_log_meta where run_id = ?1",
@@ -2273,7 +2376,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(total, 14);
+        assert_eq!(total, 3);
     }
 
     #[test]
@@ -2390,7 +2493,7 @@ mod tests {
             ("stderr", 1, "2024-01-01T00:00:04+00:00", "e2\n"),
         ];
         for (stream, seq, ts, content) in cases {
-            db.append_run_log_chunk(&run_id, stream, *seq, content, 1, content.len() as i64, ts)
+            db.append_run_log_chunk(&run_id, stream, *seq, content, 1, content.len(), ts)
                 .unwrap();
         }
 

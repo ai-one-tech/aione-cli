@@ -9,7 +9,6 @@ use tokio::task::JoinHandle;
 use anyhow::{anyhow, Context};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
 use uuid::Uuid;
 
@@ -17,7 +16,6 @@ use crate::command::{render_command, RunResponse};
 use crate::config::CommandDefinition;
 use crate::db::Database;
 use crate::env_file;
-use crate::parser;
 use crate::shell;
 
 const ACTION_STOP_GRACE_PERIOD: Duration = Duration::from_millis(500);
@@ -158,6 +156,23 @@ fn resolve_flush_interval() -> Duration {
     Duration::from_millis(clamped)
 }
 
+/// 从 base 日志路径（`log_dir/{run_id}.log`，与 `runs.log_file` 列一致）
+/// 派生出 stdout 实际落盘的文件路径。子进程的 stdout 直接重定向到这个
+/// 文件（不再经过 aione-cli 持有的管道），所以 aione-cli 崩溃/重启都不会
+/// 打断子进程写输出。
+fn stdout_log_path(base: &std::path::Path) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(".stdout");
+    PathBuf::from(name)
+}
+
+/// 见 `stdout_log_path`；stderr 版本。
+fn stderr_log_path(base: &std::path::Path) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(".stderr");
+    PathBuf::from(name)
+}
+
 struct ManagedActionRun {
     meta: RwLock<ActionRunMeta>,
     logs: Mutex<VecDeque<ActionRunEvent>>,
@@ -172,15 +187,14 @@ struct ManagedActionRun {
     /// 日志文件绝对路径，与 `runs.log_file` 同步。rehydrate 阶段
     /// 用它来 tail 已经写过的输出并继续追写新输出。
     log_file: Mutex<Option<PathBuf>>,
-    /// 已经写过的日志字节偏移，用于 rehydrate 时的 tail 起点。
-    /// 在 detach 期间由 spawn_reader 持续更新；rehydrate 时只读。
-    /// 当前阶段仅占位：日志 reader 直接 append 到文件，文件大小 = offset。
-    /// 后续若切到"按字节 offset 续 tail"模式会真正读写该字段。
-    #[allow(dead_code)]
-    log_offset: std::sync::atomic::AtomicU64,
     /// 保留 stop_tx 以兼容现有 `spawn_waiter` 的等待-通知逻辑；
     /// 真正的 stop 走 `process::stop_process_group(pid)`。
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    /// `stop()` 在发出 PID 信号前设置为 true。`spawn_reattach_watcher`
+    /// （rehydrate 后没有 `spawn_waiter`/`stop_rx` 可用）靠这个标志区分
+    /// "用户主动 stop 导致进程退出" 与 "进程自然退出/崩溃"，从而把最终
+    /// 状态正确落到 `Stopped` 而不是 `Failed`。
+    stop_requested: AtomicBool,
     /// Monotonic chunk sequence per stream. Readers `fetch_add(1)` to claim
     /// the next `(stream, seq)` slot for `run_log_chunks`. Independent for
     /// stdout / stderr so deleting one stream's chunks on conflict does
@@ -477,9 +491,47 @@ impl ActionRunManager {
         env.extend(request.env);
 
         let mut cmd = shell::command(&shell::supervised_script(&rendered_command));
+
+        let run_id = Uuid::new_v4().to_string();
+        // 跨重启存活：每个 run 一个独立日志文件 base path；stdout/stderr
+        // 分别重定向到从它派生出的两个磁盘文件（不再是 Stdio::piped()）。
+        // 子进程的输出 fd 完全不依赖 aione-cli 进程持有的任何句柄——
+        // aione-cli 崩溃或重启都不会让子进程在写输出时收到
+        // SIGPIPE/EPIPE。之后 aione-cli 只靠 tail 这两个文件 + 按 PID
+        // 探活/发信号来管理这个 run，不再把它的 stdio 或 wait() 结果当
+        // 作唯一真相来源。
+        let log_file = self.log_dir.join(format!("{run_id}.log"));
+        // 提前把字符串保存一份；后续 update_run_pid 等都需要这个 base
+        // 路径，但 `log_file` 自己会被 move 进 ManagedActionRun。
+        let log_file_path = log_file.clone();
+        let stdout_log = stdout_log_path(&log_file);
+        let stderr_log = stderr_log_path(&log_file);
+        if let Err(err) = crate::process::ensure_parent_dir(&log_file).await {
+            tracing::warn!(run_id = %run_id, error = %err, "failed to prepare log dir");
+        }
+        let (stdout_file, stderr_file) = {
+            let stdout_log = stdout_log.clone();
+            let stderr_log = stderr_log.clone();
+            tokio::task::spawn_blocking(
+                move || -> std::io::Result<(std::fs::File, std::fs::File)> {
+                    let stdout_file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&stdout_log)?;
+                    let stderr_file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&stderr_log)?;
+                    Ok((stdout_file, stderr_file))
+                },
+            )
+            .await
+            .context("opening action log files task panicked")?
+            .context("opening action log files")?
+        };
         cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file));
         // 跨重启存活：把子进程从 aione-cli 的进程组剥离，并取消
         // `PR_SET_PDEATHSIG`（`process::make_detached` 内部不再注册它），
         // 这样 aione 重启不会带走子进程。
@@ -502,25 +554,7 @@ impl ActionRunManager {
         }
 
         let mut child = cmd.spawn().context("starting action")?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("action stdout unavailable"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow!("action stderr unavailable"))?;
 
-        let run_id = Uuid::new_v4().to_string();
-        // 跨重启存活：每个 run 一个独立日志文件，路径提前算好，
-        // 写入失败也允许继续运行（log file 是 best-effort）。
-        let log_file = self.log_dir.join(format!("{run_id}.log"));
-        // 提前把字符串保存一份；后续 update_run_pid / spawn_reader
-        // 都需要这个路径，但 `log_file` 自己会被 move 进 ManagedActionRun。
-        let log_file_path = log_file.clone();
-        if let Err(err) = crate::process::ensure_parent_dir(&log_file).await {
-            tracing::warn!(run_id = %run_id, error = %err, "failed to prepare log dir");
-        }
         let (sender, _) = broadcast::channel(1024);
         let (stop_tx, stop_rx) = oneshot::channel();
         let run = Arc::new(ManagedActionRun {
@@ -548,8 +582,8 @@ impl ActionRunManager {
             stderr: Mutex::new(String::new()),
             pid: Mutex::new(None),
             log_file: Mutex::new(Some(log_file)),
-            log_offset: std::sync::atomic::AtomicU64::new(0),
             stop_tx: Mutex::new(Some(stop_tx)),
+            stop_requested: AtomicBool::new(false),
             flush_cancel: tokio::sync::Notify::new(),
             sender,
             all_sender: self.all_sender.clone(),
@@ -570,7 +604,6 @@ impl ActionRunManager {
                 stdout: String::new(),
                 stderr: String::new(),
                 status: -1,
-                parsed: serde_json::json!({ "type": "raw", "text": "" }),
             }
         };
         let started_at = run.meta.read().await.started_at;
@@ -644,26 +677,18 @@ impl ActionRunManager {
 
         let manager = self.clone();
         manager.ensure_flush_loop(&run);
-        let stdout_task = spawn_reader(
-            Arc::clone(&run),
-            manager.clone(),
-            "stdout",
-            stdout,
-            log_file_path.clone(),
-        );
-        let stderr_task = spawn_reader(
-            Arc::clone(&run),
-            manager.clone(),
-            "stderr",
-            stderr,
-            log_file_path.clone(),
-        );
+        let (stdout_task, stdout_stop_tx) =
+            spawn_tail_reader(Arc::clone(&run), manager.clone(), "stdout", stdout_log);
+        let (stderr_task, stderr_stop_tx) =
+            spawn_tail_reader(Arc::clone(&run), manager.clone(), "stderr", stderr_log);
         spawn_waiter(
             Arc::clone(&run),
             child,
             stop_rx,
             stdout_task,
+            stdout_stop_tx,
             stderr_task,
+            stderr_stop_tx,
             self.db.clone(),
             Arc::clone(&self.active_by_action),
             Arc::clone(&self.runs),
@@ -918,8 +943,8 @@ impl ActionRunManager {
                 stderr: Mutex::new(String::new()),
                 pid: Mutex::new(Some(pid_value)),
                 log_file: Mutex::new(log_file.clone()),
-                log_offset: std::sync::atomic::AtomicU64::new(0),
                 stop_tx: Mutex::new(None),
+                stop_requested: AtomicBool::new(false),
                 flush_cancel: tokio::sync::Notify::new(),
                 sender: sender.clone(),
                 all_sender: self.all_sender.clone(),
@@ -939,7 +964,13 @@ impl ActionRunManager {
                 .insert(handle.command_id.clone(), handle.id.clone());
 
             if let (Some(pid), Some(path)) = (handle.pid, log_file.as_ref()) {
-                spawn_reattach_watcher(Arc::clone(&run), pid, path.clone(), self.db.clone());
+                spawn_reattach_watcher(
+                    Arc::clone(&run),
+                    self.clone(),
+                    pid,
+                    path.clone(),
+                    self.db.clone(),
+                );
             }
             reattached += 1;
         }
@@ -1002,6 +1033,11 @@ impl ActionRunManager {
             .cloned()
             .ok_or_else(|| anyhow!("unknown action run `{run_id}`"))?;
         if run.meta.read().await.status == ActionRunStatus::Running {
+            // 标记这是一次主动 stop：`spawn_reattach_watcher`（rehydrate
+            // 后没有 `spawn_waiter`/`stop_rx` 可用）靠这个标志区分"进程
+            // 是被 stop 杀掉的"还是"自己退出/崩溃的"，从而把最终状态落到
+            // `Stopped` 而不是 `Failed`。
+            run.stop_requested.store(true, Ordering::Relaxed);
             // 跨重启存活：先按 PID 直接发信号。rehydrate 之后内存里的
             // `stop_tx` 为 None（旧 `spawn_waiter` 没被重建），这条
             // 路径就是唯一通路。正常启动路径下这条只是双保险，
@@ -1189,142 +1225,123 @@ impl ActionRunManager {
     }
 }
 
-fn spawn_reader<R>(
+/// Process one already-read line of action output: append to the in-memory
+/// stdout/stderr buffer, mark the run dirty (for the flush loop), enqueue it
+/// for async SQLite persistence via `chunk_sender`, and broadcast a realtime
+/// event. Shared by `spawn_tail_reader`'s freshly-started-run and
+/// rehydrate-after-restart tails, so both behave identically.
+async fn handle_log_line(
+    run: &Arc<ManagedActionRun>,
+    manager: &ActionRunManager,
+    stream: &'static str,
+    line: String,
+) {
+    if line.is_empty() {
+        // 裸 `\n`/`\r`/`\r\n` 边界会产出空行；转发到实时总线会在前端渲染
+        // 出一条无内容的 `[stdout]` 幽灵行，内存/SQLite 缓冲也不需要这种
+        // 空行，直接丢弃。
+        return;
+    }
+    if stream == "stdout" {
+        let mut stdout = run.stdout.lock().await;
+        stdout.push_str(&line);
+        stdout.push('\n');
+    } else {
+        let mut stderr = run.stderr.lock().await;
+        stderr.push_str(&line);
+        stderr.push('\n');
+    }
+    run.dirty.store(true, Ordering::Relaxed);
+    // 异步入队 chunk: chunk_writer worker 拉批后调
+    // Database::append_run_log_chunk (走 r2d2 阻塞池). reader 不在这里
+    // await DB, 因此读者延迟与 SQLite 写入完全解耦. try_send 失败
+    // (channel 满) 时降级直接 spawn_blocking 同步写, 不丢日志.
+    let run_id_for_chunk = run.meta.read().await.id.clone();
+    let seq_counter = if stream == "stdout" {
+        &run.seq_stdout
+    } else {
+        &run.seq_stderr
+    };
+    let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+    // created_at 在一处计算后同时塞给 ChunkItem 与 push_event, 保证落库
+    // 字符串与 WS 帧 created_at 完全一致 —— 前端拿 liveLogs 里的最小
+    // created_at 当 before_created_at 时, SQL 严格小于比较不会把这一行
+    // 又返回一次 (避免 WS 推送与 SQLite 落库之间几微秒的时钟偏差造成重复
+    // 拉取; 也避免靠 stream+data 内容去重失效时把重复行渲染出来).
+    let created_at_string = Utc::now().to_rfc3339();
+    let item = ChunkItem {
+        run_id: run_id_for_chunk.clone(),
+        stream,
+        seq,
+        content: line.clone(),
+        created_at: created_at_string.clone(),
+    };
+    if manager.chunk_sender.try_send(item).is_err() {
+        // 通道满: 退化为同步 spawn_blocking 写, 仍走 r2d2 阻塞池,
+        // 决不在 reader 内同步 DB 调用. 这里 line 是 String,
+        // 取 owned 副本进闭包, 后续 push_event 仍能继续使用 line.
+        let db = manager.db.clone();
+        let run_id = run_id_for_chunk.clone();
+        let fallback_line = line.clone();
+        let fallback_stream = stream;
+        let fallback_created_at = created_at_string.clone();
+        tokio::task::spawn_blocking(move || {
+            let line_count = fallback_line.bytes().filter(|b| *b == b'\n').count() as i64;
+            let byte_size = fallback_line.len();
+            if let Err(err) = db.append_run_log_chunk(
+                &run_id,
+                fallback_stream,
+                seq,
+                &fallback_line,
+                line_count,
+                byte_size,
+                &fallback_created_at,
+            ) {
+                tracing::warn!(run_id = %run_id, error = %err, "fallback append_run_log_chunk failed");
+            }
+        });
+    }
+    manager.ensure_flush_loop(run);
+    let created_at_dt: DateTime<Utc> = DateTime::parse_from_rfc3339(&created_at_string)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    push_event_with_created_at(run, stream, line, None, created_at_dt).await;
+}
+
+/// Tail `path` (the action's stdout or stderr log file, produced by direct
+/// `Stdio` redirection in `run()` — never a pipe aione-cli itself holds) and
+/// route each complete line through `handle_log_line`, strictly in file
+/// order. Used both when a run is freshly started (tail from byte 0 of a
+/// brand new file) and when rehydrating after an aione-cli restart (tail
+/// from byte 0 of a file that may already contain history —
+/// `Database::append_run_log_chunk` upserts idempotently on
+/// `(run_id, stream, seq)`, and recomputing `seq` by re-counting lines from
+/// the top of the file on replay reproduces the same sequence, so
+/// re-processing already-persisted lines is safe).
+///
+/// Returns the tail task's `JoinHandle` plus a `oneshot::Sender` the caller
+/// signals once the producer has exited, so the task performs one final
+/// drain — there is no "pipe EOF" anymore to mark completion — before it
+/// actually stops.
+fn spawn_tail_reader(
     run: Arc<ManagedActionRun>,
     manager: ActionRunManager,
     stream: &'static str,
-    reader: R,
-    log_file: PathBuf,
-) -> tokio::task::JoinHandle<()>
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        // 跨重启存活：每行除了写内存缓冲，还要追写到 log_file。
-        // 文件路径在 spawn 时已经算好并落库；这里只负责写。
-        // 写失败仅记 warning，不影响内存缓冲与实时推送。
-        let mut file = match tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_file)
-            .await
-        {
-            Ok(file) => Some(file),
-            Err(err) => {
-                tracing::warn!(path = %log_file.display(), error = %err, "log_file open failed");
-                None
+    path: PathBuf,
+) -> (tokio::task::JoinHandle<()>, oneshot::Sender<()>) {
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let handle = crate::log_tail::spawn_tail(
+        path,
+        move |line: String| {
+            let run = Arc::clone(&run);
+            let manager = manager.clone();
+            async move {
+                handle_log_line(&run, &manager, stream, line).await;
             }
-        };
-        let mut lines = BufReader::new(reader).lines();
-        loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
-                    if line.is_empty() {
-                        // Skip empty lines: tokio's `BufReader::lines()`
-                        // returns `Ok(Some(""))` whenever it sees a stray
-                        // `\n`, `\r`, or `\r\n` boundary with nothing in
-                        // between. Forwarding such an event to the realtime
-                        // bus would render as a phantom `[stdout]` line with no
-                        // payload on the frontend. Skipping here also keeps
-                        // the in-memory stdout/stderr buffers and the SQLite
-                        // `runs.stdout` / `runs.stderr` columns free of empty
-                        // rows.
-                        continue;
-                    }
-                    if stream == "stdout" {
-                        let mut stdout = run.stdout.lock().await;
-                        stdout.push_str(&line);
-                        stdout.push('\n');
-                    } else {
-                        let mut stderr = run.stderr.lock().await;
-                        stderr.push_str(&line);
-                        stderr.push('\n');
-                    }
-                    run.dirty.store(true, Ordering::Relaxed);
-                    // 同步追加到日志文件。带前缀 `stdout\t` / `stderr\t`,
-                    // rehydrate 阶段的 tail 任务可据此拆分流.
-                    if let Some(f) = file.as_mut() {
-                        let payload = format!("{stream}\t{line}\n");
-                        if let Err(err) =
-                            tokio::io::AsyncWriteExt::write_all(f, payload.as_bytes()).await
-                        {
-                            tracing::warn!(path = %log_file.display(), error = %err, "log_file write failed");
-                            file = None;
-                        }
-                    }
-                    // 异步入队 chunk: chunk_writer worker 拉批后调
-                    // Database::append_run_log_chunk (走 r2d2 阻塞池).
-                    // reader 不在这里 await DB, 因此读者延迟与 SQLite
-                    // 写入完全解耦. try_send 失败 (channel 满) 时降级
-                    // 直接 spawn_blocking 同步写, 不丢日志.
-                    let run_id_for_chunk = run.meta.read().await.id.clone();
-                    let seq_counter = if stream == "stdout" {
-                        &run.seq_stdout
-                    } else {
-                        &run.seq_stderr
-                    };
-                    let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
-                    // created_at 在一处计算后同时塞给 ChunkItem 与 push_event,
-                    // 保证落库字符串与 WS 帧 created_at 完全一致 —— 前端拿
-                    // liveLogs 里的最小 created_at 当 before_created_at 时,
-                    // SQL 严格小于比较不会把这一行又返回一次 (避免 WS 推送与
-                    // SQLite 落库之间几微秒的时钟偏差造成重复拉取; 也避免
-                    // 靠 stream+data 内容去重失效时把重复行渲染出来).
-                    let created_at_string = Utc::now().to_rfc3339();
-                    let item = ChunkItem {
-                        run_id: run_id_for_chunk.clone(),
-                        stream,
-                        seq,
-                        content: line.clone(),
-                        created_at: created_at_string.clone(),
-                    };
-                    if manager.chunk_sender.try_send(item).is_err() {
-                        // 通道满: 退化为同步 spawn_blocking 写, 仍走 r2d2 阻塞池,
-                        // 决不在 reader 内同步 DB 调用. 这里 line 是 String,
-                        // 取 owned 副本进闭包, 后续 push_event 仍能继续使用 line.
-                        let db = manager.db.clone();
-                        let run_id = run_id_for_chunk.clone();
-                        let fallback_line = line.clone();
-                        let fallback_stream = stream;
-                        let fallback_created_at = created_at_string.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let line_count =
-                                fallback_line.bytes().filter(|b| *b == b'\n').count() as i64;
-                            let byte_size = fallback_line.len();
-                            if let Err(err) = db.append_run_log_chunk(
-                                &run_id,
-                                fallback_stream,
-                                seq,
-                                &fallback_line,
-                                line_count,
-                                byte_size,
-                                &fallback_created_at,
-                            ) {
-                                tracing::warn!(run_id = %run_id, error = %err, "fallback append_run_log_chunk failed");
-                            }
-                        });
-                    }
-                    manager.ensure_flush_loop(&run);
-                    let created_at_dt: DateTime<Utc> = DateTime::parse_from_rfc3339(&created_at_string)
-                        .map(|dt| dt.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now());
-                    push_event_with_created_at(&run, stream, line, None, created_at_dt).await;
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    {
-                        let mut stderr = run.stderr.lock().await;
-                        stderr.push_str(&err.to_string());
-                        stderr.push('\n');
-                    }
-                    run.dirty.store(true, Ordering::Relaxed);
-                    manager.ensure_flush_loop(&run);
-                    push_event(&run, "error", err.to_string(), None).await;
-                    break;
-                }
-            }
-        }
-    })
+        },
+        stop_rx,
+    );
+    (handle, stop_tx)
 }
 
 fn spawn_waiter(
@@ -1332,7 +1349,9 @@ fn spawn_waiter(
     mut child: tokio::process::Child,
     stop_rx: oneshot::Receiver<()>,
     stdout_task: tokio::task::JoinHandle<()>,
+    stdout_stop_tx: oneshot::Sender<()>,
     stderr_task: tokio::task::JoinHandle<()>,
+    stderr_stop_tx: oneshot::Sender<()>,
     db: Database,
     active_by_action: Arc<RwLock<HashMap<String, String>>>,
     runs: Arc<RwLock<HashMap<String, Arc<ManagedActionRun>>>>,
@@ -1350,9 +1369,12 @@ fn spawn_waiter(
             }
         };
 
-        // The child may exit before Tokio has drained all bytes already written to
-        // stdout/stderr. Marking the run as finished before joining the readers can
-        // make clients stop following the run and miss its final lines.
+        // 子进程已退出，但 tail 任务的 notify 事件/兜底轮询可能还没来得及
+        // 读到最后写入的字节——没有 pipe EOF 这个天然的"读完了"信号，改成
+        // 显式通知两个 tail 任务再做最后一次 drain，join 完成后才判定 run
+        // 结束，保证不丢子进程退出前写的最后几行。
+        let _ = stdout_stop_tx.send(());
+        let _ = stderr_stop_tx.send(());
         let _ = stdout_task.await;
         let _ = stderr_task.await;
         finish_run(&run, exit_code, stopped).await;
@@ -1386,9 +1408,16 @@ fn spawn_waiter(
         // fall back to SQLite for full stdout/stderr without racing with
         // map cleanup. The `Arc` keeps the run alive for any in-flight
         // broadcast send regardless.
+        //
+        // 顺序很关键：先从 `runs` map 移除，再清空 buffers。反过来会有一个
+        // 可被观察到的中间态——`run` 仍在 map 里（`get()` 因此走内存分支）
+        // 但 `logs`/`stdout`/`stderr` 已经被清空，任何在这个窗口内调用
+        // `get()` 的调用方会看到"日志丢失"的假象。先移除再清空后，
+        // `get()` 要么在移除前读到完整的内存态，要么在移除后 fallback
+        // 到已经落库的 SQLite，不会再有这个中间态。
         push_removed_event(&run).await;
-        release_run_buffers(&run).await;
         runs.write().await.remove(&meta.id);
+        release_run_buffers(&run).await;
     });
 }
 
@@ -1403,33 +1432,73 @@ fn spawn_waiter(
 /// 第 3 条的精确实现（行级 cursor、stdout/stderr 前缀解析、实时
 /// broadcast）将在任务 5.1 / 5.2 阶段补齐；本函数先把骨架立起来，
 /// 保证 rehydrate 之后的 run 能被 stop、被观察为 `running`。
+/// 跨重启存活：`rehydrate` 阶段挂在每条仍然活着的 run 上的 watcher。
+///
+/// 职责：
+/// 1. 对 stdout/stderr 两个日志文件各起一个与「新启动 run」完全相同的
+///    `spawn_tail_reader`（offset 从 0 开始）——一次性把文件里已有的内容
+///    当增量处理一遍（回填内存 `run.logs` / SQLite），再继续 tail 后续
+///    新写入的内容。新启动路径与重启后 reattach 路径至此统一成同一份
+///    tail 代码，aione-cli 对一个运行中 action 的职责就只剩下「读它的
+///    日志文件」和「按 PID 探活/发信号」。
+/// 2. 周期性 `is_alive(pid)`（默认 250ms）探测 detached 子进程；
+/// 3. 进程退出时先通知两个 tail 任务做最后一次 drain 并 join，再
+///    `finish_run`/`finish_persist_run`，写 SQLite 并从 `runs` map
+///    移除，让前端收到 `failed` 终态。
 fn spawn_reattach_watcher(
     run: Arc<ManagedActionRun>,
+    manager: ActionRunManager,
     pid: i32,
     log_file: std::path::PathBuf,
     db: crate::db::Database,
 ) -> tokio::task::JoinHandle<()> {
-    // 把 owned path 在闭包外提前取出，避免闭包内 `clone()` 与 await
-    // 借用检查冲突（tokio 要求 spawn 的 future 是 Send）。
-    let log_file_for_replay = log_file.clone();
     tokio::spawn(async move {
-        // 任务 5.1：attach 时一次性回放 log_file 到内存缓冲与 logs 队列，
-        // 让前端 snapshot 拿到历史输出。文件按行 `stdout\t...` /
-        // `stderr\t...` 写入，这里把前缀拆掉还原成普通 ActionRunEvent。
-        // 后续 tail 增量逻辑（5.2）会接在回放之后。
-        if let Err(err) = replay_log_file(&run, log_file_for_replay).await {
-            let run_id = run.meta.read().await.id.clone();
-            tracing::warn!(
-                run_id = %run_id,
-                error = %err,
-                "log_file replay failed; snapshot will be empty"
-            );
+        let stdout_log = stdout_log_path(&log_file);
+        let stderr_log = stderr_log_path(&log_file);
+        let has_new_format = tokio::fs::metadata(&stdout_log).await.is_ok()
+            || tokio::fs::metadata(&stderr_log).await.is_ok();
+
+        let mut tail_tasks: Vec<(tokio::task::JoinHandle<()>, oneshot::Sender<()>)> = Vec::new();
+        if has_new_format {
+            tail_tasks.push(spawn_tail_reader(
+                Arc::clone(&run),
+                manager.clone(),
+                "stdout",
+                stdout_log,
+            ));
+            tail_tasks.push(spawn_tail_reader(
+                Arc::clone(&run),
+                manager.clone(),
+                "stderr",
+                stderr_log,
+            ));
+        } else {
+            // 兼容升级前遗留的旧版单文件格式（`stream\t<line>` 前缀混排
+            // 在一个文件里）。这批 run 的子进程本就是用老版本
+            // `Stdio::piped()` 启动的，不会再往新格式文件写任何内容——
+            // 一次性只读回放历史即可，不需要也无法继续 tail。
+            if let Err(err) = replay_log_file(&run, log_file.clone()).await {
+                let run_id = run.meta.read().await.id.clone();
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %err,
+                    "legacy log_file replay failed; snapshot will be empty"
+                );
+            }
         }
+
         let poll_interval = std::time::Duration::from_millis(250);
         loop {
             tokio::time::sleep(poll_interval).await;
             if !crate::process::is_alive(pid) {
-                finish_run(&run, -1, false).await;
+                for (task, stop_tx) in tail_tasks {
+                    let _ = stop_tx.send(());
+                    let _ = task.await;
+                }
+                // 区分"被 stop() 杀掉"与"自己退出/崩溃"，否则重启后的
+                // stop 永远会把状态落成 Failed 而不是 Stopped。
+                let stopped = run.stop_requested.load(Ordering::Relaxed);
+                finish_run(&run, -1, stopped).await;
                 finish_persist_run(&run, db.clone()).await;
                 let meta = run.meta.read().await.clone();
                 let _ = db.mark_run_abandoned(&meta.id);
@@ -1441,8 +1510,9 @@ fn spawn_reattach_watcher(
 }
 
 /// 把磁盘日志文件按 `stdout\t<line>` / `stderr\t<line>` 前缀解析，
-/// 还原成 stdout/stderr 缓冲与 logs 事件队列。仅在 `rehydrate` 阶段
-/// 调用一次，运行中的 run 由 spawn_reader 持续写入。
+/// 还原成 stdout/stderr 缓冲与 logs 事件队列。仅用于兼容升级前遗留的
+/// 旧版单文件日志格式；新 run 的日志已拆成 `stdout_log_path` /
+/// `stderr_log_path` 两个文件，走 `spawn_tail_reader` 持续 tail。
 async fn replay_log_file(
     run: &Arc<ManagedActionRun>,
     log_file: std::path::PathBuf,
@@ -1555,8 +1625,6 @@ async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
     // responsible for not re-reading the buffers after this point.
     let stdout = std::mem::take(&mut *run.stdout.lock().await);
     let stderr = std::mem::take(&mut *run.stderr.lock().await);
-    let parsed = parser::parse_output(&crate::config::ParserDefinition::Raw, &stdout)
-        .unwrap_or_else(|_| serde_json::json!({ "type": "raw", "text": stdout }));
     let status = meta.exit_code.unwrap_or(-1);
     let state = match meta.status {
         ActionRunStatus::Running => "running",
@@ -1575,10 +1643,9 @@ async fn finish_persist_run(run: &Arc<ManagedActionRun>, db: Database) {
         command_id: meta.action_id.clone(),
         rendered_command: meta.rendered_command.clone(),
         cwd: meta.cwd.clone(),
-        stdout: stdout.clone(),
-        stderr: stderr.clone(),
+        stdout,
+        stderr,
         status,
-        parsed: parsed.clone(),
     };
     // `Database::finish_run` writes the terminal row (with possibly
     // large stdout/stderr blobs) on the blocking pool so the worker
@@ -2464,7 +2531,6 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             status: -1,
-            parsed: serde_json::json!({ "type": "raw", "text": "" }),
         };
         db.insert_started_run_for_user(&response, "manual", "test", started_at, None)
             .unwrap();

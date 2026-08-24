@@ -873,7 +873,6 @@ async fn run_command(
         stdout: String::new(),
         stderr: String::new(),
         status: run.status,
-        parsed: run.parsed.clone(),
     };
     let db = state.inner.db.clone();
     tokio::task::spawn_blocking(move || db.insert_run(&run)).await??;

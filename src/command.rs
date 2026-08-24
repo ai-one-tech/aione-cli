@@ -3,12 +3,10 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
 use crate::config::{AppConfig, CommandDefinition};
 use crate::env_file;
-use crate::parser;
 use crate::shell;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -30,7 +28,6 @@ pub struct RunResponse {
     pub stdout: String,
     pub stderr: String,
     pub status: i32,
-    pub parsed: Value,
 }
 
 pub fn render_command(
@@ -108,9 +105,6 @@ pub async fn run_defined_command(
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let status = output.status.code().unwrap_or(-1);
-    let parsed = parser::parse_output(&def.parser, &stdout).unwrap_or_else(|err| {
-        serde_json::json!({ "type": "parse_error", "message": err.to_string(), "raw": stdout })
-    });
 
     Ok(RunResponse {
         id: Uuid::new_v4().to_string(),
@@ -120,6 +114,5 @@ pub async fn run_defined_command(
         stdout,
         stderr,
         status,
-        parsed,
     })
 }
