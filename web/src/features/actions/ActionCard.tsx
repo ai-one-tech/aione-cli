@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react'
 import type { MutableRefObject } from 'react'
 import ArrowDownToLine from 'lucide-react/dist/esm/icons/arrow-down-to-line'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
@@ -17,7 +18,9 @@ import { Card } from '../../components/ui/card'
 import { statusTone } from '../../lib/actions'
 import { formatDuration } from '../../lib/duration'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
-import type { ActionDefinition, ActionRun } from '../../types'
+import { useLogPagination } from '../../lib/useLogPagination'
+import type { LogEvent } from '../../lib/useLogPagination'
+import type { ActionDefinition, ActionRun, ActionRunEvent } from '../../types'
 import { statusLabel, useI18n } from '../../i18n'
 
 export function ActionCard({
@@ -39,6 +42,7 @@ export function ActionCard({
   onExpandLogs,
   onOpenHistory,
   readOnly = false,
+  autoStart = false,
 }: {
   action: ActionDefinition
   run?: ActionRun
@@ -58,29 +62,110 @@ export function ActionCard({
   onExpandLogs: (runId: string) => void
   onOpenHistory: (action: ActionDefinition) => void
   readOnly?: boolean
+  /** 是否已开启自启动。开启时在卡片标题左侧显示「自动启动」徽章。 */
+  autoStart?: boolean
 }) {
-  const { language, t } = useI18n()
+  const { t } = useI18n()
   const status = run?.status ?? 'not_run'
   const isRunning = status === 'running'
-  const logs = run?.logs?.slice(-logLineLimit) ?? []
-  // 服务端在 snapshot / 每 5s heartbeat 帧里实时计算 uptime_secs，前端直接
-  // 读取展示，避免本地 setInterval 驱动重渲染。
-  const runningForLabel = isRunning && typeof run?.uptime_secs === 'number'
-    ? t('action.runningFor', {
-        duration: formatDuration(run.uptime_secs * 1000, {
-          days: t('action.duration.days'),
-          hours: t('action.duration.hours'),
-          minutes: t('action.duration.minutes'),
-          seconds: t('action.duration.seconds'),
-        }),
-      })
+  // stopping 是一个用户已点 stop 但子进程尚未真正退出的中间态：停止按钮
+  // 应禁用以避免重复点击，运行按钮同理。
+  const isLive = isRunning || status === 'stopping'
+  const liveLogs = run?.logs ?? []
+  // Page size for "load older history" requests: use the same cap as the
+  // live tail so each older chunk matches what the user can already see.
+  const pageSize = Math.max(1, logLineLimit)
+  // Bump every time a new live-tail row is appended so the pagination
+  // hook can distinguish "prepended older rows" (shift scrollTop) from
+  // "appended live rows" (preserve scrollTop so the sticky-bottom UX
+  // keeps the user pinned to the latest output).
+  const tailGrew = liveLogs.length
+  // clear-logs 完成后父组件清空 cache 中的 run.logs, 此 effect 侦测到
+  // 「同 runId 下 logs 从非空变为空」时自增 clearEpoch, 让 useLogPagination
+  // 立即丢弃 prepended olderLogs / cursor / hasMore, 让 UI 与清空后的
+  // run_log_chunks 表保持一致, 无需刷新页面。runId 切换走 hook 自身的
+  // reset 分支。
+  const [clearEpoch, setClearEpoch] = useState(0)
+  const prevLiveLogsLengthRef = useRef(liveLogs.length)
+  const prevRunIdRef = useRef<string | null | undefined>(run?.id ?? null)
+  useEffect(() => {
+    if (
+      run?.id === prevRunIdRef.current &&
+      prevLiveLogsLengthRef.current > 0 &&
+      liveLogs.length === 0
+    ) {
+      setClearEpoch((e) => e + 1)
+    }
+    prevLiveLogsLengthRef.current = liveLogs.length
+    prevRunIdRef.current = run?.id ?? null
+  }, [run?.id, liveLogs.length])
+  // 方案 B (PR 5): 把 liveLogs 中最小的 created_at 作为 before_created_at
+  // 游标初值 —— 严格小于比较保证历史分页跳过"已通过 WS 实时推送看到的行".
+  const initialBeforeCreatedAt = liveLogs.length > 0
+    ? liveLogs.reduce(
+        (acc, ev) => (acc && acc < ev.created_at ? acc : ev.created_at),
+        liveLogs[0].created_at,
+      )
     : null
+  const { olderLogs, loadingMore, hasMore, attach: attachLogPagination } = useLogPagination({
+    runId: run?.id ?? null,
+    pageSize,
+    tailGrew,
+    initialBeforeCreatedAt,
+    resetKey: clearEpoch,
+  })
+  // Compose the visible list: older prepended rows (chronologically
+  // earlier) + the live tail (chronologically later). Live tail is
+  // capped at logLineLimit so we slice it after splicing.
+  const logs: (ActionRunEvent | LogEvent)[] = olderLogs.length > 0
+    ? [...olderLogs, ...liveLogs.slice(-pageSize)]
+    : liveLogs.slice(-pageSize)
+  // 服务端在 snapshot / heartbeat / log / status 帧里都携带当下 uptime_secs
+  // （见 src/action.rs::compute_uptime_secs，push_event / push_op_event /
+  // push_created_event 共用）；同时 ActionCard 本地起一个 1s setInterval
+  // 在服务端推送间隔里继续走表，避免静默 run、切换 tab 等场景下出现
+  // "卡在首帧秒数不动"的问题。
+  const baseUptime = run?.uptime_secs
+  const [tickSecs, setTickSecs] = useState(0)
+  // 服务端推来的 uptime_secs 变化时（snapshot / log / status 任意帧），
+  // 把本地累加起点归零，确保"baseUptime + tickSecs"始终等于真实时长。
+  useEffect(() => {
+    setTickSecs(0)
+  }, [baseUptime])
+  useEffect(() => {
+    if (!isRunning) return
+    const id = window.setInterval(() => setTickSecs((s) => s + 1), 1000)
+    return () => window.clearInterval(id)
+  }, [isRunning])
+  const runningForLabel =
+    isRunning && typeof baseUptime === 'number'
+      ? t('action.runningFor', {
+          duration: formatDuration((baseUptime + tickSecs) * 1000, {
+            days: t('action.duration.days'),
+            hours: t('action.duration.hours'),
+            minutes: t('action.duration.minutes'),
+            seconds: t('action.duration.seconds'),
+          }),
+        })
+      : null
 
   return (
-    <Card className="flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>
+    <Card className="relative flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="truncate text-base font-semibold">{action.name}</h2>
+          <div className="flex items-center gap-2">
+            {autoStart && (
+              <Badge
+                className="shrink-0"
+                tone="warning"
+                title={t('autoStart.badgeTooltip')}
+                aria-label={t('autoStart.badgeTooltip')}
+              >
+                {t('autoStart.badge')}
+              </Badge>
+            )}
+            <h2 className="truncate text-base font-semibold">{action.name}</h2>
+          </div>
           <p className="mt-1 truncate text-xs text-muted-foreground">{action.id}</p>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -152,7 +237,7 @@ export function ActionCard({
               event.stopPropagation()
               onRun(action.id)
             }}
-            disabled={isRunning}
+            disabled={isLive}
           >
             <Play className="h-4 w-4" />
             {t('action.run')}
@@ -173,7 +258,7 @@ export function ActionCard({
               event.stopPropagation()
               if (run) onStop(run.id)
             }}
-            disabled={!isRunning || !run}
+            disabled={!isLive || !run}
           >
             <Square className="h-4 w-4" />
             {t('action.stop')}
@@ -242,6 +327,7 @@ export function ActionCard({
           if (element && stickyLogRefs.current[action.id]) {
             scrollElementToBottom(element)
           }
+          attachLogPagination(element)
         }}
         onScroll={(event) => {
           stickyLogRefs.current[action.id] = isScrolledToBottom(event.currentTarget)
@@ -250,15 +336,23 @@ export function ActionCard({
       >
         <div className="mb-2 flex items-center gap-2 text-slate-500">
           <Terminal className="h-3.5 w-3.5 text-primary" />
-          <span className="text-slate-400">{t('action.lastLogLines', { count: logLineLimit })}</span>
+          <span className="text-slate-400">{t('action.logOutput')}</span>
         </div>
+        {olderLogs.length > 0 || loadingMore ? (
+          <div className="mb-2 text-slate-500">
+            {loadingMore
+              ? t('action.loadingOlderLogs')
+              : hasMore
+                ? t('action.scrollUpForMore')
+                : t('action.noMoreHistory')}
+          </div>
+        ) : null}
         {logs.length ? (
           logs.map((event, index) => (
             <div
               key={`${event.created_at}-${index}`}
               className={event.stream === 'stderr' ? 'text-rose-400' : event.kind === 'status' ? 'text-amber-300' : 'text-slate-300'}
             >
-              <span className="text-slate-600">{new Date(event.created_at).toLocaleTimeString(language)} </span>
               <span className="text-slate-500">[{event.stream}] </span>
               {stripAnsi(event.data)}
             </div>

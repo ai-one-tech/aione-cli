@@ -1,0 +1,369 @@
+[
+  {
+    "number": 1,
+    "category": "阶段 1：配置与 CLI",
+    "task": "在 AppConfig 中加入 ServerConfig（workers 默认 4 + stop_grace_secs）与 sampler 配置",
+    "steps": [
+      {
+        "step": "在 src/config.rs 中新增 pub struct ServerConfig { workers: u32, worker_stop_grace_secs: u64 }",
+        "completed": false
+      },
+      {
+        "step": "为 ServerConfig 实现 Default（workers=4, worker_stop_grace_secs=10）",
+        "completed": false
+      },
+      {
+        "step": "在 AppConfig 中新增 pub server: ServerConfig 字段并加 #[serde(default)] 保证向后兼容",
+        "completed": false
+      },
+      {
+        "step": "新增 default_workers() -> u32（返回 4）与 default_worker_stop_grace_secs() -> u64（返回 10）",
+        "completed": false
+      },
+      {
+        "step": "在 AppSettings 中新增 pub sample_interval_secs: u64 与 pub history_capacity: usize 字段",
+        "completed": false
+      },
+      {
+        "step": "新增 default_sample_interval_secs() -> u64（返回 5）与 default_history_capacity() -> usize（返回 720）",
+        "completed": false
+      },
+      {
+        "step": "在 AppConfig 中校验 server.workers ∈ [1, 64]、history_capacity ∈ [1, 10000]，越界时 anyhow::bail!",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 2,
+    "category": "阶段 1：配置与 CLI",
+    "task": "为 serve 子命令加入 --workers CLI 参数覆盖 server.workers",
+    "steps": [
+      {
+        "step": "在 src/main.rs 的 Cli/Commands 中新增 --workers: Option<u32>",
+        "completed": false
+      },
+      {
+        "step": "在 serve() 顶部以 CLI 值覆盖 config.server.workers（如 Some 则覆盖）",
+        "completed": false
+      },
+      {
+        "step": "启动日志打印 'workers: N (from {default|config|--workers})'",
+        "completed": false
+      },
+      {
+        "step": "保持 install / uninstall / paths 子命令不变",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 3,
+    "category": "阶段 2：cluster fork 与 SO_REUSEPORT",
+    "task": "新增 src/server/cluster.rs 实现父-子进程 fork 与信号转发",
+    "steps": [
+      {
+        "step": "在 src/server/mod.rs 中导出 pub mod cluster",
+        "completed": false
+      },
+      {
+        "step": "在 cluster.rs 中实现 spawn_workers(count, env) -> anyhow::Result<Vec<ChildHandle>>",
+        "completed": false
+      },
+      {
+        "step": "在 Linux 上每个子进程调用 prctl(PR_SET_PDEATHSIG, SIGTERM)",
+        "completed": false
+      },
+      {
+        "step": "在非 Linux 上调用 setpgid 并由父进程 atexit 兜底",
+        "completed": false
+      },
+      {
+        "step": "实现 wait_with_termination(handles, grace_secs) -> anyhow::Result<()>（先 SIGTERM 等到 graceful，再 SIGKILL）",
+        "completed": false
+      },
+      {
+        "step": "实现 signal_forward_loop(parent_signal, handles) — 收到 SIGINT/SIGTERM 时向所有子进程转发",
+        "completed": false
+      },
+      {
+        "step": "实现 restart_supervisor(handles) — 监听子进程退出，自动重启（每 worker 1 小时最多 5 次）",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 4,
+    "category": "阶段 2：cluster fork 与 SO_REUSEPORT",
+    "task": "在 axum 监听处启用 SO_REUSEPORT，并在 src/main.rs 决策 fork",
+    "steps": [
+      {
+        "step": "将 TcpListener::bind 替换为自定义 build_reuseport_listener(addr) -> TcpListener",
+        "completed": false
+      },
+      {
+        "step": "build_reuseport_listener 调用 setsockopt(SO_REUSEPORT, true)；失败时若 server.workers>1 则降级到单 worker + warn",
+        "completed": false
+      },
+      {
+        "step": "在 src/main.rs 中：若 server.workers > 1，调用 cluster::spawn_workers(server.workers - 1) 拉起 N-1 个子进程，每个子进程 exec 当前二进制 + --workers 1",
+        "completed": false
+      },
+      {
+        "step": "父进程自身进入 axum serve 循环 + restart_supervisor；子进程以 --workers 1 进入单实例分支",
+        "completed": false
+      },
+      {
+        "step": "保持 server.workers = 1 时完全不调用 fork（向后兼容）",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 5,
+    "category": "阶段 3：Heartbeats 升级（基础版 → 详细版）",
+    "task": "升级 Heartbeats 让每个后台任务记录 tick_count / total_cpu_ms / recent_10_ticks_ms",
+    "steps": [
+      {
+        "step": "在 src/api/diagnostics.rs 中定义 pub struct BackgroundTaskStats { name, tick_count, total_cpu_ms, avg_tick_ms, recent_10_ticks_ms, interval_secs, last_tick_unix_ms, last_tick_duration_ms, last_error }",
+        "completed": false
+      },
+      {
+        "step": "为 BackgroundTaskStats 实现 record_tick(started: Instant) 方法，更新上述字段",
+        "completed": false
+      },
+      {
+        "step": "在 src/api/diagnostics.rs 中定义 pub struct Heartbeats { map: Mutex<HashMap<&'static str, BackgroundTaskStats>> }",
+        "completed": false
+      },
+      {
+        "step": "为 Heartbeats 实现 snapshot() -> Vec<BackgroundTaskStats>（按 total_cpu_ms 倒序）",
+        "completed": false
+      },
+      {
+        "step": "在 AppStateInner 中增加 pub heartbeats: Arc<Heartbeats>",
+        "completed": false
+      },
+      {
+        "step": "在 src/main.rs 的 cleanup loop 改为：let t = Instant::now(); ...原有...; heartbeats.record_tick(\"cleanup\", t)",
+        "completed": false
+      },
+      {
+        "step": "在 src/probe.rs 的 polling tick 末尾调用 heartbeats.record_tick(\"probe\", t)",
+        "completed": false
+      },
+      {
+        "step": "在 src/pm2.rs 的 polling tick 末尾调用 heartbeats.record_tick(\"pm2\", t)",
+        "completed": false
+      },
+      {
+        "step": "在 src/term_grid.rs 的 polling tick 末尾调用 heartbeats.record_tick(\"term_grid\", t)",
+        "completed": false
+      },
+      {
+        "step": "在每个 task 的 catch_unwind / Result 路径里，把错误写入 stats.last_error",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 6,
+    "category": "阶段 4：sampler 与 RingBuffer",
+    "task": "新增 src/runtime/sampler.rs：定时采集关键指标",
+    "steps": [
+      {
+        "step": "在 src/runtime/mod.rs 中导出 pub mod sampler",
+        "completed": false
+      },
+      {
+        "step": "在 src/runtime/sampler.rs 中定义 pub struct Sample { ts_unix_ms, rss_bytes, cpu_usage_percent, active_tasks, blocking_queue_depth }",
+        "completed": false
+      },
+      {
+        "step": "实现 pub struct RingBuffer<T> { inner: VecDeque<T>, capacity: usize }，提供 push / snapshot / since(usize, limit) 方法",
+        "completed": false
+      },
+      {
+        "step": "在 sampler.rs 中实现 pub fn spawn(state: AppState) -> Arc<RwLock<RingBuffer<Sample>>>",
+        "completed": false
+      },
+      {
+        "step": "sampler 内 spawn tokio task：loop { sleep(sample_interval_secs); collect rss_bytes / active_tasks / blocking_queue_depth; push 进 RingBuffer; heartbeats.record_tick(\"sampler\", t) }",
+        "completed": false
+      },
+      {
+        "step": "在 src/main.rs serve() 末尾（cleanup loop 之后）调用 runtime::sampler::spawn(state.clone())",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 7,
+    "category": "阶段 5：诊断快照结构（当前）",
+    "task": "实现 src/api/diagnostics.rs 中的 DiagnosticsSnapshot 与四个采集模块",
+    "steps": [
+      {
+        "step": "定义 ProcessInfo / MemoryInfo / CpuInfo / TokioRuntimeInfo / HeartbeatInfo / DiagnosticsSnapshot 六个 struct（serde Serialize + Deserialize）",
+        "completed": false
+      },
+      {
+        "step": "实现 collect_process() -> ProcessInfo：从 /proc/self/stat 与 /proc/self/status 解析；非 Linux 字段返回 None（→ null）",
+        "completed": false
+      },
+      {
+        "step": "实现 collect_memory() -> MemoryInfo：先取 RSS / VSZ / VmData；再解析 /proc/self/maps 按前 64 字节 label 聚合到前 10 项",
+        "completed": false
+      },
+      {
+        "step": "实现 collect_cpu() -> CpuInfo：用 OnceCell 存上一次 (utime+stime, wall_time)，每次调用做差值得到 usage_percent（间隔 ≥ 200 ms）",
+        "completed": false
+      },
+      {
+        "step": "实现 collect_tokio() -> TokioRuntimeInfo：从 tokio::runtime::Handle::current().metrics() 取 worker_count / active_tasks / blocking_queue_depth / blocking_threads",
+        "completed": false
+      },
+      {
+        "step": "实现 snapshot_handler() -> Json<DiagnosticsSnapshot>：并发 await 四个采集函数（tokio::join!）；额外返回 config = { workers, sample_interval_secs, history_capacity }",
+        "completed": false
+      },
+      {
+        "step": "确保任何子采集函数 panic / 返回 Err 时降级为 null，绝不让 handler 返回 5xx",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 8,
+    "category": "阶段 5：诊断快照结构（历史 + 后台）",
+    "task": "实现 history_handler 与 background_handler",
+    "steps": [
+      {
+        "step": "实现 history_handler(Query(since_unix_ms, limit)) -> Json<HistorySnapshot>：从 sampler 的 RingBuffer 读样本；按 since_unix_ms / limit 过滤",
+        "completed": false
+      },
+      {
+        "step": "实现 HistorySnapshot { interval_secs, capacity, samples } 结构",
+        "completed": false
+      },
+      {
+        "step": "实现 background_handler() -> Json<Vec<BackgroundTaskStats>>：从 heartbeats.snapshot() 读取（已按 total_cpu_ms 倒序）",
+        "completed": false
+      },
+      {
+        "step": "校验 since_unix_ms / limit 边界（limit > history_capacity 时截断为 history_capacity）",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 9,
+    "category": "阶段 6：路由注册",
+    "task": "在 src/api.rs 的公开 Router 注册三条诊断端点",
+    "steps": [
+      {
+        "step": "在 router() 中新增 use crate::api::diagnostics::{snapshot_handler, history_handler, background_handler}",
+        "completed": false
+      },
+      {
+        "step": "在公开 Router（不经过 require_auth）注册 .route(\"/api/diagnostics\", get(snapshot_handler)).route(\"/api/diagnostics/history\", get(history_handler)).route(\"/api/diagnostics/background\", get(background_handler))",
+        "completed": false
+      },
+      {
+        "step": "确保三条端点与 /mcp 一致不加 auth layer",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 10,
+    "category": "阶段 7：质量与验证",
+    "task": "手工与构建验证（不写自动化测试，按用户偏好）",
+    "steps": [
+      {
+        "step": "在 Linux 机器 cargo build --release 通过",
+        "completed": false,
+        "note": "需用户手动运行与验证"
+      },
+      {
+        "step": "首次启动（无 config），验证默认 workers=4，日志打印 'workers: 4 (from default)'",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "访问 /api/diagnostics 验证 process/memory/cpu/tokio/background_heartbeats/config 六块字段齐全；非 Linux 字段为 null",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "运行 1 分钟后访问 /api/diagnostics/history，验证样本数 ≈ 12（5s 间隔），且 ts_unix_ms 单调递增",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "访问 /api/diagnostics/history?limit=5，验证返回最近 5 条",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "访问 /api/diagnostics/background，验证数组按 total_cpu_ms 倒序，cleanup/probe/pm2/term_grid/sampler 五项齐全",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "手动 kill -STOP / kill -CONT 后访问 /api/diagnostics 验证 cpu.usage_percent 数值合理",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "pkill 掉所有旧实例，让 aione-cli 以默认配置直启（workers=4），验证 ss -ltnp 显示 4 个进程监听 37891",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "kill 一个 worker 子进程，验证父进程在 5 秒内拉起新 worker，日志显示 'crashed; restarting'",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "父进程收到 SIGTERM，验证所有 worker 在 worker_stop_grace_secs 内优雅退出",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "在 macOS 开发机跑 workers=4，验证 SO_REUSEPORT 缺失降级为单 worker + 警告日志",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "访问 /api/diagnostics* 三个端点，确认响应 JSON 中不包含 auth token、数据库连接串、env 变量",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "重放问题：top 看到 aione-cli 进程数从 30 降到 4；RES 总和从 ~48 GB 降到 ~6.4 GB；CPU 锯齿幅度收敛",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "运行 24 小时后访问 /api/diagnostics/history，验证样本数 ≤ history_capacity，最近样本 ts 与 now 差距 ≤ sample_interval_secs * 2",
+        "completed": false,
+        "note": "需用户手动验证"
+      },
+      {
+        "step": "运行 24 小时后访问 /api/diagnostics/background，定位 total_cpu_ms 最高的后台任务；通过 recent_10_ticks_ms 找到耗时暴涨的 tick",
+        "completed": false,
+        "note": "需用户手动验证"
+      }
+    ],
+    "passes": false
+  }
+]

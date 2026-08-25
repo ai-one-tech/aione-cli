@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import Sun from 'lucide-react/dist/esm/icons/sun'
 import Moon from 'lucide-react/dist/esm/icons/moon'
 import LockKeyhole from 'lucide-react/dist/esm/icons/lock-keyhole'
@@ -8,7 +8,7 @@ import Settings from 'lucide-react/dist/esm/icons/settings'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open'
 import { ToastStack } from './components/ToastStack'
 import { Button } from './components/ui/button'
-import { SseStatusIndicator } from './components/SseStatusIndicator'
+import { RealtimeStatusIndicator } from './components/RealtimeStatusIndicator'
 import { Input } from './components/ui/input'
 import { TabsList, TabsTrigger } from './components/ui/tabs'
 import { ActionFormDialog } from './features/actions/ActionFormDialog'
@@ -25,10 +25,12 @@ import { ProbeEventDetailDialog } from './features/probe/ProbeEventDetailDialog'
 import { ProbeIntegrationDialog } from './features/probe/ProbeIntegrationDialog'
 import { ProbeModulePage } from './features/probe/ProbeModulePage'
 import { SettingsDialog } from './features/settings/SettingsDialog'
+import type { UserCredentialsHandle } from './features/settings/UserCredentialsPanel'
 import { SkillsDialog } from './features/skills/SkillsDialog'
 import { DeleteTermGridLinkDialog } from './features/term-grid/DeleteTermGridLinkDialog'
 import { TermGridLinkDialog } from './features/term-grid/TermGridLinkDialog'
 import { TermGridModulePage } from './features/term-grid/TermGridModulePage'
+import { AutoStartTrigger } from './features/auto-start/AutoStartTrigger'
 import { actionMatchesSearch, actionPayload, formFromAction, groupName } from './lib/actions'
 import { translate, useI18n, type Language } from './i18n'
 import { api, apiUrl, authStatus, login, logout } from './lib/api'
@@ -36,7 +38,23 @@ import { scrollElementToBottom } from './lib/logs'
 import { moduleForActivePanel, resolveTermGridPanel, termGridLinkId } from './lib/navigation'
 import { pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
 import { probeEventMatchesSearch } from './lib/probe'
-import { useTypedEventSource, type SseConnectionState } from './lib/useTypedEventSource'
+import { useRealtimeTopic } from './lib/useRealtime'
+import {
+  ACTION_RUNS_QUERY_KEY,
+  applyUptime,
+  appendCreatedRunToCache,
+  insertOptimisticRunningRun,
+  upsertRunByIdInCache,
+} from './lib/actionRunsCache'
+import {
+  allRunsQueryKey,
+  runsQueryKey,
+  scopeForActionId,
+  actionsQueryKey,
+  runsScopeForPanel,
+  termGridActionsQueryKey,
+  type RunsScope,
+} from './lib/queryScopes' 
 import type {
   ActionDefinition,
   ActionFormState,
@@ -47,6 +65,7 @@ import type {
   ActivePanel,
   AppSettings,
   Pm2FormState,
+  AutoStartEntry,
   Pm2LogEvent,
   Pm2Process,
   ProbeEvent,
@@ -119,6 +138,14 @@ export function App() {
 
   const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))
 
+  const credentialsHandleRef = useRef<UserCredentialsHandle | null>(null)
+  const setCredentialsHandle = useCallback(
+    (handle: UserCredentialsHandle | null) => {
+      credentialsHandleRef.current = handle
+    },
+    [],
+  )
+  const [credentialsBusy, setCredentialsBusy] = useState(false)
   const logRefs = useRef<Record<string, HTMLDivElement | null>>({})
   const pm2LogRefs = useRef<Record<number, HTMLDivElement | null>>({})
   const stickyLogRefs = useRef<Record<string, boolean>>({})
@@ -133,17 +160,19 @@ export function App() {
     queryFn: ({ signal }) => authStatus(signal),
   })
   const isAuthenticated = authQuery.data?.authenticated ?? false
+  const activeTermGridLinkId = termGridLinkId(activePanel)
+  // Actions 始终全量拉一次（用于渲染分组列表），仅在 actions tab 激活
+  // 时启用。切到其它面板时不会再触发 /api/actions 请求。
   const actionsQuery = useQuery({
-    queryKey: ['actions'],
+    queryKey: actionsQueryKey(),
     queryFn: ({ signal }) => api<ActionDefinition[]>('/api/actions', { signal }),
-    enabled: isAuthenticated,
+    enabled: isAuthenticated && activePanel === 'actions',
   })
-  const runsQuery = useQuery({
-    queryKey: ['action-runs'],
-    queryFn: ({ signal }) =>
-      api<ActionRun[]>('/api/action-runs?include_logs=summary', { signal }),
-    enabled: isAuthenticated,
-  })
+  // 仅当前面板所需的 runs：actions tab 时按当前选中分组过滤；term-grid
+  // tab 时按当前 link 过滤。WebSocket 仍持续推全量作为兜底。
+  // 真正的 runsQuery 在 termGridActionsQuery 之后声明，以便其 queryFn
+  // 能复用 termGridActionsQuery.data 与 selectedGroups。
+  const runsScope: RunsScope = runsScopeForPanel(activePanel, activeTermGridLinkId)
   // Replace the prior 2s polling with a global SSE stream. The snapshot frame
   // arrives on connect/reconnect and overwrites the cache. Status deltas
   // trigger a refetch (meta changes are infrequent). Log deltas are appended
@@ -152,20 +181,70 @@ export function App() {
   // the server-side `push_event` ring buffer (`terminal_log_lines`) so the
   // UI never grows unbounded between snapshot refreshes. See
   // openspec/specs/realtime-push/spec.md.
-  const actionRunsSse = useTypedEventSource<ActionRun[]>(
-    isAuthenticated ? apiUrl('/api/action-runs/stream') : null,
+  useRealtimeTopic<ActionRun[]>(
+    'action_runs',
     {
       snapshot: (data) => {
-        queryClient.setQueryData<ActionRun[]>(['action-runs'], data)
+        // 服务器推送的 snapshot 是全量；写入 all-scope 缓存作为权威源。
+        // 各面板 scope 的缓存（按 command_id 过滤后的子集）在面板激活
+        // 时通过 /api/action-runs?command_id= 单独拉取，本快照仅做全量
+        // 备份——面板切换时优先用对应 scope 的 cache，未命中再触发 fetch。
+        queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, data)
       },
       delta: (raw) => {
         if (typeof raw !== 'object' || raw === null) return
         const event = raw as ActionRunEvent
         const kind = (raw as { kind?: unknown }).kind
+        // 从 delta 帧里解析 action_id 以路由到正确的 scope。
+        const actionId =
+          typeof (raw as { action_id?: unknown }).action_id === 'string'
+            ? ((raw as { action_id?: string }).action_id as string)
+            : null
+        const runId =
+          typeof (raw as { run_id?: unknown }).run_id === 'string'
+            ? ((raw as { run_id?: string }).run_id as string)
+            : null
+        const scope: ReturnType<typeof scopeForActionId> = actionId
+          ? scopeForActionId(actionId)
+          : 'all'
+        const writeAll = (mutator: (prev: ActionRun[]) => ActionRun[]) => {
+          queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) =>
+            mutator(prev ?? []),
+          )
+          if (scope !== 'all') {
+            queryClient.setQueryData<ActionRun[]>(runsQueryKey(scope), (prev) =>
+              mutator(prev ?? []),
+            )
+          }
+          // 同步当前面板的派生 runsQuery 缓存（runsQueryKey(scope) ++
+          // sorted(scopeIds)）。WebSocket 收到的是全量增删日志事件，理应
+          // 反映在面板的 runsQuery.data 上；如果只写 scope slice，面板
+          // 组件拿到的还是上一次 fetch 的旧版，靠 invalidate 兜底又需要
+          // 等待下次切换 tab/动作重拉。
+          for (const key of [runsQueryKeyValue]) {
+            queryClient.setQueryData<ActionRun[]>(key, (prev) => mutator(prev ?? []))
+          }
+        }
         switch (kind) {
           case 'status':
-            // Lifecycle changed — refresh the list to pull authoritative meta.
-            void queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+            // 生命周期变更 — 失效对应 scope，让 React Query 自动重拉。
+            // 同时把状态 / uptime_secs 合并进 cache,避免依赖下次 snapshot 才能
+            // 反映最新的 running 秒数（旧实现：status 帧从不携带 uptime，前端靠
+            // snapshot 才能刷新"已运行 X",本次改造后服务端 push_event 会把当下
+            // 秒数写进事件帧）。
+            if (runId) {
+              writeAll((list) =>
+                list.map((run) => {
+                  if (run.id !== runId) return run
+                  const next: ActionRun = {
+                    ...run,
+                    status: (event.status as ActionRun["status"]) ?? run.status,
+                  }
+                  return applyUptime(next, event)
+                }),
+              )
+            }
+            void queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
             break
           case 'log': {
             // Append a single stdout/stderr line to the cached run. Immutably
@@ -173,14 +252,76 @@ export function App() {
             // ActionLogsDialog) re-render, and trim to the same cap the
             // server enforces in `push_event` so the UI stays bounded.
             const cap = terminalLogLines
-            queryClient.setQueryData<ActionRun[]>(['action-runs'], (prev) =>
-              (prev ?? []).map((run) => {
-                if (run.id !== event.run_id) return run
+            if (!runId) return
+            writeAll((list) =>
+              list.map((run) => {
+                if (run.id !== runId) return run
                 const next = (run.logs ?? []).concat(event)
-                return next.length > cap
+                const withLogs = next.length > cap
                   ? { ...run, logs: next.slice(next.length - cap) }
                   : { ...run, logs: next }
+                return applyUptime(withLogs, event)
               }),
+            )
+            break
+          }
+          case 'created': {
+            // A new run was just started (e.g. via the MCP `action_run` tool
+            // while this tab was already open). The shared helper does the
+            // cache merge, clearing any optimistic placeholder entry the
+            // auto-start "立刻启动" button may have inserted milliseconds
+            // earlier.
+            appendCreatedRunToCache(queryClient, raw)
+            break
+          }
+          case 'removed': {
+            // 后端在 run 进入终态后会 release_run_buffers + 从 in-memory
+            // map 删除, 同时广播本帧用于通知「该 run 不再是 live, 后端
+            // 不再推送它的 log 帧」。**不要**从这里把 run 从 cache 中
+            // filter 掉——否则 stop / 自然退出后 ActionCard 的 run prop
+            // 变成 undefined, UI 上「已停止」徽章还在但日志区彻底空白,
+            // 看起来像是「停止后日志被清空」(其实是 run 整个被踢出 UI)。
+            // 改为只把 status 标记为事件携带的终态, 保留此前累积的 logs。
+            // 后续如果用户清空 / 重新运行, 会按既有的 `op_logs_cleared` /
+            // `created` 帧继续更新 cache, 不需要 invalidate 重拉。
+            if (!runId) return
+            writeAll((list) =>
+              list.map((run) =>
+                run.id === runId
+                  ? {
+                      ...run,
+                      status:
+                        (event.status as ActionRun['status'] | undefined) ?? run.status,
+                    }
+                  : run,
+              ),
+            )
+            break
+          }
+          case 'op_stop_requested': {
+            // 点击 stop 后由 ActionRunManager::stop 主动发出的回执，告知
+            // 前端 stop API 已成功受理并已发信号。让所有 tab（包括同一 tab
+            // 里别的 panel 缓存的 ACTION_RUNS_QUERY_KEY / scope slice）立刻
+            // 把对应 run 标记为 stopping，避免依赖子进程真正终结带来的 status
+            // 帧（最快也要几百毫秒）。这个 transient 状态会被后续 spawn_waiter
+            // 推送的 status=stopped 帧覆盖。
+            if (!runId) return
+            writeAll((list) =>
+              list.map((run) =>
+                run.id === runId ? { ...run, status: 'stopping' as ActionRun['status'] } : run,
+              ),
+            )
+            break
+          }
+          case 'op_logs_cleared': {
+            // 点击清空日志后由 ActionRunManager::clear_logs 主动广播，使所有
+            // tab / panel 的 logs 缓存立即清零（无需 invalidate 重拉）。运行中
+            // 子进程后续真实日志稍后会继续 append。
+            if (!runId) return
+            writeAll((list) =>
+              list.map((run) =>
+                run.id === runId ? { ...run, logs: [] } : run,
+              ),
             )
             break
           }
@@ -195,12 +336,12 @@ export function App() {
               finished_at?: unknown
               uptime_secs?: unknown
             }
-            const runId = typeof tick.run_id === 'string' ? tick.run_id : null
+            const tickRunId = typeof tick.run_id === 'string' ? tick.run_id : null
             const uptime = typeof tick.uptime_secs === 'number' ? tick.uptime_secs : null
-            if (!runId || uptime === null) return
-            queryClient.setQueryData<ActionRun[]>(['action-runs'], (prev) =>
-              (prev ?? []).map((run) => {
-                if (run.id !== runId) return run
+            if (!tickRunId || uptime === null) return
+            writeAll((list) =>
+              list.map((run) => {
+                if (run.id !== tickRunId) return run
                 return {
                   ...run,
                   status: (tick.status as ActionRun['status']) ?? run.status,
@@ -219,16 +360,18 @@ export function App() {
     },
   )
   // Exposed for Phase 5's global SSE connection indicator.
-  const actionRunsConnectionState = actionRunsSse.connectionState
   const pm2Query = useQuery({
     queryKey: ['pm2-processes'],
     queryFn: ({ signal }) => api<Pm2Process[]>('/api/pm2/processes', { signal }),
-    enabled: isAuthenticated,
+    // 按面板启用：只在 pm2 tab 激活时才拉，避免进入页面时所有面板的
+    // 列表接口被同时触发。WebSocket 始终连接，snapshot 仍会兜底写入
+    // cache，但首次打开非 pm2 tab 时不再产生这次请求。
+    enabled: isAuthenticated && activePanel === 'pm2',
   })
   // Replace prior 3s polling with Pm2 SSE. Snapshot covers the cache (also
   // handles fresh logins / reconnects), delta merges per the kind discriminator.
-  const pm2Sse = useTypedEventSource<Pm2Process[]>(
-    isAuthenticated ? apiUrl('/api/pm2/processes/stream') : null,
+  useRealtimeTopic<Pm2Process[]>(
+    'pm2_processes',
     {
       snapshot: (data) => {
         queryClient.setQueryData<Pm2Process[]>(['pm2-processes'], data)
@@ -254,10 +397,11 @@ export function App() {
       },
     },
   )
-  const pm2ConnectionState = pm2Sse.connectionState
   const settingsQuery = useQuery({
     queryKey: ['settings'],
     queryFn: ({ signal }) => api<AppSettings>('/api/settings', { signal }),
+    // 始终启用：terminal_log_lines 等设置在 actions/pm2/term-grid 面板
+    // 都会用到，且此接口轻量；切到任意面板都需要它的最新值。
     enabled: isAuthenticated,
   })
   const terminalLogLines = Math.max(
@@ -267,36 +411,74 @@ export function App() {
   const termGridLinksQuery = useQuery({
     queryKey: ['term-grid-links'],
     queryFn: ({ signal }) => api<TermGridLink[]>('/api/term-grid/links', { signal }),
-    enabled: isAuthenticated,
+    // 按面板启用：只有进入 term-grid tab 才拉取链接列表。
+    enabled: isAuthenticated && activePanel.startsWith('term-grid:'),
   })
+  // term-grid tab 启用；只拉当前 link 的 actions（不再一次性拉所有
+  // 链接的 actions）。`all` scope 用于删除/取消链接后兜底重拉。
   const termGridActionsQuery = useQuery({
-    queryKey: ['term-grid-actions'],
-    queryFn: ({ signal }) => api<ActionDefinition[]>('/api/term-grid/actions', { signal }),
-    enabled: isAuthenticated,
+    queryKey: termGridActionsQueryKey(activeTermGridLinkId),
+    queryFn: ({ signal }) => {
+      const linkId = activeTermGridLinkId
+      const query = linkId ? `?link_id=${encodeURIComponent(linkId)}` : ''
+      return api<ActionDefinition[]>(`/api/term-grid/actions${query}`, { signal })
+    },
+    enabled: isAuthenticated && activePanel.startsWith('term-grid:') && activeTermGridLinkId !== null,
   })
   // Replace prior 3s polling with TermGrid SSE. Snapshot covers the cache on
   // connect/reconnect; delta events are filtered to ActionsSnapshot payloads
   // (which we currently treat as a full re-merge, since external `.tg` edits
   // can change ids / order).
-  const termGridActionsSse = useTypedEventSource<ActionDefinition[]>(
-    isAuthenticated ? apiUrl('/api/term-grid/actions/stream') : null,
+  // actions 或 term-grid 面板才需要 autoStart 设置；其它面板不拉。
+  const autoStartQuery = useQuery({
+    queryKey: ['auto-start'],
+    queryFn: ({ signal }) =>
+      api<AutoStartEntry[]>('/api/auto-start', { signal }),
+    enabled:
+      isAuthenticated &&
+      (activePanel === 'actions' || activePanel.startsWith('term-grid:')),
+  })
+  const autoStartEntries = autoStartQuery.data ?? []
+  const autoStartSet = useMemo(() => {
+    const s = new Set<string>()
+    for (const entry of autoStartEntries) {
+      if (entry.enabled) s.add(`${entry.target_kind}:${entry.target_id}`)
+    }
+    return s
+  }, [autoStartEntries])
+  useRealtimeTopic<ActionDefinition[]>(
+    'term_grid_actions',
     {
       snapshot: (data) => {
-        queryClient.setQueryData<ActionDefinition[]>(['term-grid-actions'], data)
+        // snapshot 是全量：写到 all-scope 备份（不再用单一的
+        // `term-grid-actions` cache）。每个 link 的 cache 在面板切换到该
+        // link 时由 /api/term-grid/actions?link_id= 单链接拉取填充。
+        queryClient.setQueryData<ActionDefinition[]>(
+          termGridActionsQueryKey(null),
+          data,
+        )
       },
       delta: (raw) => {
         if (typeof raw !== 'object' || raw === null) return
         const record = raw as { kind?: unknown; link_id?: unknown; actions?: unknown }
         if (record.kind === 'actions_snapshot' && Array.isArray(record.actions)) {
-          queryClient.setQueryData<ActionDefinition[]>(['term-grid-actions'], (prev) => {
-            const prevList = prev ?? []
-            const linkId = record.link_id as string
-            const next = (record.actions as ActionDefinition[]).filter(
-              (a) => a.id.startsWith(`term-grid:${linkId}:`),
-            )
-            const others = prevList.filter((a) => !a.id.startsWith(`term-grid:${linkId}:`))
-            return [...others, ...next]
-          })
+          const linkId = record.link_id as string
+          // 全量备份 + 单链接 cache 都更新，保持一致。
+          queryClient.setQueryData<ActionDefinition[]>(
+            termGridActionsQueryKey(null),
+            (prev) => {
+              const prevList = prev ?? []
+              const next = (record.actions as ActionDefinition[]).filter(
+                (a) => a.id.startsWith(`term-grid:${linkId}:`),
+              )
+              const others = prevList.filter((a) => !a.id.startsWith(`term-grid:${linkId}:`))
+              return [...others, ...next]
+            },
+          )
+          queryClient.setQueryData<ActionDefinition[]>(
+            termGridActionsQueryKey(linkId),
+            () => (record.actions as ActionDefinition[]).filter((a) => a.id.startsWith(`term-grid:${linkId}:`)),
+          )
         } else if (record.kind === 'link_added' || record.kind === 'link_removed') {
           void queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
           void queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
@@ -304,14 +486,15 @@ export function App() {
       },
     },
   )
-  const termGridConnectionState = termGridActionsSse.connectionState
   const probeEventsQuery = useQuery({
     queryKey: ['probe-events'],
     // First page uses the backend default page size so the initial render shows
     // the same volume as a cold load (matches the documented `?limit=100`).
     queryFn: ({ signal }) =>
       api<ProbeEvent[]>(`/api/probe/events?limit=${probePageSize}&offset=0`, { signal }),
-    enabled: isAuthenticated,
+    // 按面板启用：只在 probe tab 激活时才拉。打开非 probe tab 时不会触发
+    // 这次请求；切到 probe tab 时按需启动。
+    enabled: isAuthenticated && activePanel === 'probe',
   })
   // Pagination state for the infinite-scroll list. The first page lives in the
   // React Query cache above; subsequent pages are appended here as they arrive.
@@ -321,7 +504,6 @@ export function App() {
   const [probeLoadingMore, setProbeLoadingMore] = useState(false)
   const [probeLoadMoreError, setProbeLoadMoreError] = useState(false)
   const probeLoadingMoreRef = useRef(false)
-  const [probeConnectionState, setProbeConnectionState] = useState<SseConnectionState>('closed')
   const actionHistoryQuery = useQuery({
     queryKey: ['runs', historyAction?.id],
     queryFn: ({ signal }) =>
@@ -332,13 +514,8 @@ export function App() {
   // scoped to the selected action, so the client does not need to filter all
   // historical runs on every reconnect. Delta is an Added record; we keep
   // matching the selected action in the cache.
-  const runsStreamUrl = isAuthenticated
-    ? apiUrl(historyAction
-        ? `/api/runs/stream?command_id=${encodeURIComponent(historyAction.id)}&log_lines=${terminalLogLines}`
-        : `/api/runs/stream?log_lines=${terminalLogLines}`)
-    : null
-  const runsStreamSse = useTypedEventSource<ActionHistoryRecord[]>(
-    runsStreamUrl,
+  useRealtimeTopic<ActionHistoryRecord[]>(
+    'runs',
     {
       snapshot: (data) => {
         if (historyAction) {
@@ -365,13 +542,44 @@ export function App() {
         )
       },
     },
+    isAuthenticated && historyAction !== null,
   )
-  const runsConnectionState = runsStreamSse.connectionState
+  // 仅当前面板所需的 runs：actions tab 时按当前选中分组过滤；term-grid
+  // tab 时按当前 link 过滤。WebSocket 仍持续推全量作为兜底。
+  // （runsScopeIds/runsQuery 在 selectedGroups 之后定义）
   const actions = actionsQuery.data ?? emptyActions
-  const runs = runsQuery.data ?? emptyRuns
+  // `runs` 在 selectedGroups 之后的 runsQuery 声明旁定义。
   const pm2Processes = pm2Query.data ?? emptyPm2Processes
   const termGridLinks = termGridLinksQuery.data ?? emptyTermGridLinks
   const termGridActions = termGridActionsQuery.data ?? emptyTermGridActions
+  const handleAutoStartSaved = useCallback(
+    (next: {
+      entries: { target_kind: 'action' | 'term_grid'; target_id: string; enabled: boolean }[]
+      runNowIds: string[]
+    }) => {
+      // 仅刷新 autoStartQuery 即可；autoStartSet 会随 query 重新计算。
+      void queryClient.invalidateQueries({ queryKey: ['auto-start'] })
+      void queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
+      // 「立刻启动」返回的 runNowIds 包含实际触发本次 run 的 action / cell。
+      // 服务端通过 SSE 推送 `created` 帧会自然补一条权威记录，但推送要等一
+      // 个网络往返 + 反序列化，ActionCard 在这段空窗里仍会显示旧状态（已停
+      // 止 / 未运行）。这里用乐观插入把对应 ActionDefinition 在 cache 里
+      // 提前置成 running 占位，等真实帧到达时由 appendCreatedRunToCache 自
+      // 动覆盖。
+      const actionsById = new Map<string, ActionDefinition>()
+      for (const a of actions) actionsById.set(a.id, a)
+      for (const a of termGridActions) actionsById.set(a.id, a)
+      for (const id of next.runNowIds ?? []) {
+        const target = actionsById.get(id)
+        if (!target) continue
+        insertOptimisticRunningRun(queryClient, target)
+      }
+      showToast('success', t('autoStart.saved'))
+      void next
+    },
+    [queryClient, t, actions, termGridActions],
+  )
+
   // Merge first page + accumulated extra pages, dedupe by id so re-fetches
   // and SSE pushes never produce duplicates in the rendered list.
   const probeEvents = useMemo(() => {
@@ -439,7 +647,6 @@ export function App() {
   ])
   const probeRetentionDays = settingsQuery.data?.probe_retention_days ?? 14
   const currentModule = moduleForActivePanel(activePanel)
-  const activeTermGridLinkId = termGridLinkId(activePanel)
   const activeTermGridLink = termGridLinks.find((link) => link.id === activeTermGridLinkId) ?? null
   const activeTermGridActions = activeTermGridLinkId
     ? termGridActions.filter((action) => action.id.startsWith(`term-grid:${activeTermGridLinkId}:`))
@@ -453,6 +660,111 @@ export function App() {
     return names.length ? names : ['default']
   }, [activeTermGridActions])
   const [selectedGroups, setSelectedGroups] = useState<string[]>([])
+  // 仅当前面板所需的 runs：actions tab 时按当前选中分组过滤；term-grid
+  // tab 时按当前 link 过滤。WebSocket 仍持续推全量作为兜底。
+  // - runsScopeIds 派生出当前面板"应包含哪些 command_id"，排序后作
+  //   为 queryKey 的一部分；scope / 选中分组 / link 内 actions 列表任一
+  //   变化都会触发 refetch，符合"按分组 / link 拉取"的语义。
+  // - 首次进入 term-grid 时，termGridActionsQuery 还没返回，ids 为空；
+  //   用 enabled 阻止空查询，请求暂不发，等 actions 数据到位。
+  // 用户勾选/取消分组时会同步更新 selectedGroups；为了避免连续点击
+  // 触发 N 次重发，把 selectedGroups 用 useDeferredValue 包裹。React
+  // 会在高优先级渲染结束（filter 勾选 UI 立即响应）后再用这个低
+  // 优先级值去重算 runsQueryKey → runs fetch 自动合并到一批。
+  // 用户勾选/取消分组时会同步更新 selectedGroups；用 useDeferredValue
+  // 包裹后，React 会在高优先级渲染结束（filter 勾选 UI 立即响应）后
+  // 再用这个低优先级值去重算 runsQueryKey，连续点击不会再发 N 次
+  // 请求。term-grid 切 link 是低频动作（一次切一个），仍走即时 fetch，
+  // 避免 UI 切换后短暂显示旧 link 数据。
+  const deferredSelectedGroups = useDeferredValue(selectedGroups)
+  const runsScopeIds = useMemo<string[]>(() => {
+    if (runsScope === 'actions') {
+      // 选中分组为空 -> "全部分组" -> 拉所有 actions 的 id；
+      // 选中具体分组 -> 仅传这些分组的 action id。
+      if (deferredSelectedGroups.length === 0) return actions.map((a) => a.id)
+      return actions
+        .filter((action) => deferredSelectedGroups.includes(groupName(action.group)))
+        .map((a) => a.id)
+    }
+    if (runsScope.startsWith('term-grid:')) {
+      return (termGridActionsQuery.data ?? []).map((a) => a.id)
+    }
+    return []
+  }, [runsScope, deferredSelectedGroups, actions, termGridActionsQuery.data])
+  const runsQueryKeyValue = useMemo(
+    () => [...runsQueryKey(runsScope), ...runsScopeIds.slice().sort()],
+    [runsScope, runsScopeIds],
+  )
+  const runsQuery = useQuery({
+    queryKey: runsQueryKeyValue,
+    queryFn: ({ signal }) => {
+      const params = new URLSearchParams()
+      params.set('include_logs', 'summary')
+      for (const id of runsScopeIds) {
+        if (id) params.append('command_id', id)
+      }
+      return api<ActionRun[]>(`/api/action-runs?${params.toString()}`, { signal })
+    },
+    enabled:
+      isAuthenticated &&
+      (activePanel === 'actions' || activePanel.startsWith('term-grid:')) &&
+      runsScopeIds.length > 0,
+  })
+  const runs = runsQuery.data ?? emptyRuns
+
+  // 切到 actions / term-grid:* 面板时,对当前 scope 下所有"cache 中 status=running"
+  // 的 run 重新拉一次 /api/action-runs/:id,确保 ActionCard 拿到最新的 uptime_secs。
+  //
+  // 触发场景:
+  // - 用户切到 pm2 / probe 等不需要 ActionCard 的面板 → 待一会儿 →
+  //   切回 actions / term-grid:* 面板。
+  // - 子进程在切走期间没有产生新 stdout/stderr,WS 也不会推送 log 帧,
+  //   cache 中的 run.uptime_secs 一直是切走前的旧值;ActionCard 重新挂载
+  //   后 baseUptime 是旧值,本地 setInterval 只能从旧值起跳,显示就比真实
+  //   时间慢几秒甚至几分钟。
+  //
+  // 排除场景:
+  // - 首次挂载(activePanel 初值是 'actions',但 useRef.current 是 null,
+  //   不触发),让首次数据流仍走 runsQuery 自己的 fetch 路径;
+  // - 从 term-grid:linkA 切到 term-grid:linkB(activePanel 字符串变化,会触发,
+  //   此时需要刷新新 link 下的 running run)。
+  const prevPanelForRefreshRef = useRef<ActivePanel | null>(null)
+  useEffect(() => {
+    const panel = activePanel
+    const prev = prevPanelForRefreshRef.current
+    prevPanelForRefreshRef.current = panel
+    if (prev === null) return // 首次挂载
+    if (panel === prev) return // 同一面板(useEffect 自身不触发,但保险)
+    const needsRefresh = panel === 'actions' || panel.startsWith('term-grid:')
+    if (!needsRefresh) return
+    // 从当前 React Query cache 中读取 running run 列表;不在 effect 里用 `runs`
+    // 作依赖,因为我们只需要"切换那一刻"的快照,后续 runs 变化不应再触发刷新
+    // (那会陷入每条 WS log 都 refetch 的循环)。
+    const cachedRuns =
+      queryClient.getQueryData<ActionRun[]>(runsQueryKeyValue) ?? []
+    const runningRunIds = cachedRuns
+      .filter((run) => run.status === 'running')
+      .map((run) => run.id)
+    if (runningRunIds.length === 0) return
+    let cancelled = false
+    void (async () => {
+      const results = await Promise.allSettled(
+        runningRunIds.map((id) =>
+          api<ActionRun>(`/api/action-runs/${encodeURIComponent(id)}?include_logs=none`),
+        ),
+      )
+      if (cancelled) return
+      for (const result of results) {
+        if (result.status !== 'fulfilled') continue
+        upsertRunByIdInCache(queryClient, result.value, [runsQueryKeyValue])
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在 activePanel
+    // 字符串变化时触发;queryClient / runsQueryKeyValue 是稳定引用,忽略即可。
+  }, [activePanel, queryClient, runsQueryKeyValue])
   const [selectedStatuses, setSelectedStatuses] = useState<ActionStatusFilter[]>([])
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null)
@@ -487,6 +799,7 @@ export function App() {
   const [runsRetentionDaysInput, setRunsRetentionDaysInput] = useState('7')
   const [pm2PollIntervalSecsInput, setPm2PollIntervalSecsInput] = useState('30')
   const [termGridPollIntervalSecsInput, setTermGridPollIntervalSecsInput] = useState('10')
+  const [autoStartDelaySecsInput, setAutoStartDelaySecsInput] = useState('3')
   const [languageInput, setLanguageInput] = useState<Language>(language)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [form, setForm] = useState<ActionFormState>(emptyForm)
@@ -602,7 +915,7 @@ export function App() {
       setEditingAction(null)
       const nextGroup = groupName(action.group)
       setSelectedGroups((current) => (current.length && !current.includes(nextGroup) ? [...current, nextGroup] : current))
-      queryClient.invalidateQueries({ queryKey: ['actions'] })
+      queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
     },
     onError: (err) => setError(err instanceof Error ? err.message : t('action.createFailed')),
   })
@@ -614,7 +927,7 @@ export function App() {
       setEditingAction(null)
       const nextGroup = groupName(action.group)
       setSelectedGroups((current) => (current.length && !current.includes(nextGroup) ? [...current, nextGroup] : current))
-      queryClient.invalidateQueries({ queryKey: ['actions'] })
+      queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
     },
     onError: (err) => setError(err instanceof Error ? err.message : t('action.updateFailed')),
   })
@@ -625,8 +938,8 @@ export function App() {
       setDeletingAction(null)
       setSelectedActionId(null)
       setSelectedRunId(null)
-      queryClient.invalidateQueries({ queryKey: ['actions'] })
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
     },
     onError: (err) => setError(err instanceof Error ? err.message : t('action.deleteFailed')),
   })
@@ -645,7 +958,10 @@ export function App() {
         current && expandedActionIdRef.current === run.action_id ? run.id : current,
       )
       showToast('success', t('action.runStarted'))
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      // server 已返回权威 snapshot（含 logs=[]），立即同步进 cache，不依赖
+      // SSE 推 run_started 帧。同时把 runsQuery 的派生 cache 也写一遍，让
+      // `runs = runsQuery.data` 这条链路立即 pick up 新 run。
+      upsertRunByIdInCache(queryClient, run, [runsQueryKeyValue])
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.runFailed'))
@@ -656,9 +972,15 @@ export function App() {
 
   const stopMutation = useMutation({
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/stop`, { method: 'POST', body: JSON.stringify({}) }),
-    onSuccess: () => {
+    onSuccess: (snapshot, runId) => {
       showToast('success', t('action.runStopped'))
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      // server 也会通过 WebSocket 推 op_stop_requested；前端 onSuccess 先
+      // 把当前 run 的 status 标记为 'stopping'，让用户立刻看到反馈，避免
+      // 依赖子进程真正终结带来的 status=stopped 帧。
+      const next: ActionRun = { ...snapshot, status: 'stopping' as ActionRun['status'] }
+      upsertRunByIdInCache(queryClient, next, [runsQueryKeyValue])
+      // 兜底：等子进程真正终结后 invalidate 一次，确保 status 字段被权威值覆盖。
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.stopFailed'))
@@ -675,7 +997,9 @@ export function App() {
       // 放大窗口如果正显示被重启的旧 run，跟随跳到新 run，避免新日志看不到
       setExpandedRunId((current) => (current === oldRunId ? run.id : current))
       showToast('success', t('action.runRestarted'))
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      // server 已返回新 run 的 snapshot，立即同步进 cache + 当前面板 cache，
+      // 不依赖 SSE 推 run_started 帧。
+      upsertRunByIdInCache(queryClient, run, [runsQueryKeyValue])
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.restartFailed'))
@@ -686,9 +1010,20 @@ export function App() {
 
   const clearLogsMutation = useMutation({
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/clear-logs`, { method: 'POST', body: JSON.stringify({}) }),
-    onSuccess: () => {
+    onSuccess: (snapshot, runId) => {
       showToast('success', t('action.logsCleared'))
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      // server snapshot 携带 logs=[]，写入 ACTION_RUNS_QUERY_KEY / 当前面板
+      // 的派生 cache 即可立刻把面板上的日志清空。server 同时也会广播
+      // op_logs_cleared 给所有 tab，让其它打开同一页面的用户也立即看到清空。
+      if (snapshot.logs !== undefined) {
+        const clearedLogs = snapshot.logs as ActionRunEvent[]
+        const applyClear = (prev: ActionRun[] | undefined): ActionRun[] =>
+          (prev ?? []).map((run) =>
+            run.id === runId ? { ...run, logs: clearedLogs } : run,
+          )
+        queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, applyClear)
+        queryClient.setQueryData<ActionRun[]>(runsQueryKeyValue, applyClear)
+      }
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.clearLogsFailed'))
@@ -735,7 +1070,7 @@ export function App() {
       setSelectedStatuses([])
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
       showToast('success', t('termGrid.unlinkSuccess'))
     },
     onError: (err) => {
@@ -819,6 +1154,7 @@ export function App() {
       runsRetentionDays,
       pm2PollIntervalSecs,
       termGridPollIntervalSecs,
+      autoStartDelaySecs,
     }: {
       terminalLogLines: number
       terminalLogBytesPerLine: number
@@ -828,6 +1164,7 @@ export function App() {
       runsRetentionDays: number
       pm2PollIntervalSecs: number
       termGridPollIntervalSecs: number
+      autoStartDelaySecs: number
       language: Language
     }) =>
       api<AppSettings>('/api/settings', {
@@ -841,6 +1178,7 @@ export function App() {
           runs_retention_days: runsRetentionDays,
           pm2_poll_interval_secs: pm2PollIntervalSecs,
           term_grid_poll_interval_secs: termGridPollIntervalSecs,
+          auto_start_delay_secs: autoStartDelaySecs,
         }),
       }),
     onSuccess: (settings, values) => {
@@ -854,10 +1192,19 @@ export function App() {
   })
 
   function latestRun(actionId: string) {
-    return runs
+    // 优先使用当前面板的 runs（已按 scope 过滤），命中即返回；
+    // 未命中则回退到 all-scope 全量缓存——保证切到其它面板后，
+    // 右上角徽标仍能反映该 action 的最新运行状态（SSE 维护全量）。
+    const local = runs
+      .filter((run) => run.action_id === actionId)
+      .sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime())[0]
+    if (local) return local
+    const all = queryClient.getQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY) ?? []
+    return all
       .filter((run) => run.action_id === actionId)
       .sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime())[0]
   }
+
 
   const expandedRun = runs.find((run) => run.id === expandedRunId)
   // 放大窗口需要 action 来支持 "运行" 按钮（重启/停止直接吃 run.id）
@@ -866,9 +1213,6 @@ export function App() {
   useEffect(() => {
     expandedActionIdRef.current = expandedRun?.action_id ?? null
   }, [expandedRun])
-  const runningActionsCount = actions.filter((action) => latestRun(action.id)?.status === 'running').length
-  const runningPm2Count = pm2Processes.filter((process) => process.status === 'online').length
-  const runningTermGridCount = termGridActions.filter((action) => latestRun(action.id)?.status === 'running').length
   const pm2Statuses = useMemo(
     () => Array.from(new Set(pm2Processes.map((process) => process.status))).sort(),
     [pm2Processes],
@@ -974,18 +1318,15 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePanel, isAuthenticated, terminalLogLines, visiblePm2ProcessIds])
 
-  useEffect(() => {
-    if (!isAuthenticated) {
-      setProbeConnectionState('closed')
-      return undefined
-    }
-
-    setProbeConnectionState('connecting')
-    const source = new EventSource(apiUrl('/api/probe/events/stream'), { withCredentials: true })
-    source.addEventListener('open', () => setProbeConnectionState('open'))
-    source.onmessage = (event) => {
-      try {
-        const item = JSON.parse(event.data) as ProbeEvent
+  useRealtimeTopic<ProbeEvent>(
+    'probe_events',
+    {
+      snapshot: (data) => {
+        queryClient.setQueryData<ProbeEvent[]>(['probe-events'], Array.isArray(data) ? data : [])
+      },
+      delta: (raw) => {
+        if (typeof raw !== 'object' || raw === null) return
+        const item = raw as ProbeEvent
         // Prepend the new event to the cached first page. The infinite-scroll
         // state (probeExtraPages) holds older history and is untouched here so
         // the user keeps the pages they already loaded. Dedup by id so retries
@@ -995,17 +1336,10 @@ export function App() {
           if (list.some((existing) => existing.id === item.id)) return list
           return [item, ...list]
         })
-      } catch {
-        // Ignore malformed SSE payloads.
-      }
-    }
-    source.addEventListener('error', () => setProbeConnectionState('closed'))
-
-    return () => {
-      source.close()
-      setProbeConnectionState('closed')
-    }
-  }, [isAuthenticated, queryClient])
+      },
+    },
+    isAuthenticated,
+  )
 
   useLayoutEffect(() => {
     visibleActions.forEach((action) => {
@@ -1096,6 +1430,7 @@ export function App() {
     )
     setPm2PollIntervalSecsInput(String(settingsQuery.data?.pm2_poll_interval_secs ?? 30))
     setTermGridPollIntervalSecsInput(String(settingsQuery.data?.term_grid_poll_interval_secs ?? 10))
+    setAutoStartDelaySecsInput(String(settingsQuery.data?.auto_start_delay_secs ?? 3))
     setLanguageInput(language)
     setSettingsOpen(true)
   }
@@ -1156,6 +1491,11 @@ export function App() {
       setSettingsError(t('settings.invalidTermGridPollInterval'))
       return
     }
+    const autoStartDelay = Number(autoStartDelaySecsInput)
+    if (!Number.isSafeInteger(autoStartDelay) || autoStartDelay < 0) {
+      setSettingsError(t('settings.invalidAutoStartDelaySecs'))
+      return
+    }
     const bytesPerLine = Number(terminalLogBytesPerLineInput)
     if (!Number.isSafeInteger(bytesPerLine) || bytesPerLine < 1) {
       setSettingsError(t('settings.invalidLogBytesPerLine'))
@@ -1181,6 +1521,7 @@ export function App() {
       runsRetentionDays,
       pm2PollIntervalSecs: pm2Interval,
       termGridPollIntervalSecs: termGridInterval,
+      autoStartDelaySecs: autoStartDelay,
       language: languageInput,
     })
   }
@@ -1191,8 +1532,8 @@ export function App() {
       setAuthToken('')
       setError(null)
       queryClient.invalidateQueries({ queryKey: ['auth-status'] })
-      queryClient.invalidateQueries({ queryKey: ['actions'] })
-      queryClient.invalidateQueries({ queryKey: ['action-runs'] })
+      queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
+      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
@@ -1217,6 +1558,8 @@ export function App() {
       queryClient.removeQueries({ queryKey: ['term-grid-links'] })
       queryClient.removeQueries({ queryKey: ['term-grid-actions'] })
       queryClient.removeQueries({ queryKey: ['probe-events'] })
+      queryClient.removeQueries({ queryKey: ['auto-start'] })
+      queryClient.removeQueries({ queryKey: ['settings'] })
     },
     onError: (err) => setError(errorMessage(err, t('auth.logoutFailed'))),
   })
@@ -1272,44 +1615,29 @@ export function App() {
   return (
     <main className="flex h-screen flex-col overflow-hidden bg-background text-foreground transition-colors duration-300">
       <ToastStack toasts={toasts} />
-      <section className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 overflow-auto scrollbar-hidden px-4 pb-5">
-        <header className="sticky top-0 z-20 -mx-4 -mt-5 flex flex-wrap items-center justify-between gap-3 border-b bg-background px-4 pb-4 pt-5">
-          <div className="flex-shrink-0">
-            <p className="text-sm font-medium text-primary">Aione CLI</p>
-            <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
-          </div>
+      <section className="flex w-full flex-1 flex-col overflow-auto scrollbar-hidden">
+        <header className="sticky top-0 z-20 border-b bg-background">
+          <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-3 px-4 pb-4 pt-5">
+            <div className="flex-shrink-0">
+              <p className="text-sm font-medium text-primary">Aione CLI</p>
+              <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
+            </div>
           <TabsList className="flex-1 justify-center">
-            <TabsTrigger active={currentModule === 'actions'} className="relative pr-6" onClick={() => selectPanel('actions')}>
+            <TabsTrigger active={currentModule === 'actions'} onClick={() => selectPanel('actions')}>
               {t('app.actions')}
-              <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-primary px-1 text-[11px] font-semibold leading-none text-primary-foreground">
-                {runningActionsCount}
-              </span>
             </TabsTrigger>
-            <TabsTrigger active={currentModule === 'pm2'} className="relative pr-6" onClick={() => selectPanel('pm2')}>
+            <TabsTrigger active={currentModule === 'pm2'} onClick={() => selectPanel('pm2')}>
               {t('app.pm2')}
-              <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-emerald-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-emerald-300 dark:text-slate-950">
-                {runningPm2Count}
-              </span>
             </TabsTrigger>
-            <TabsTrigger active={currentModule === 'termGrid'} className="relative pr-6" onClick={selectTermGridModule}>
+            <TabsTrigger active={currentModule === 'termGrid'} onClick={selectTermGridModule}>
               {t('app.termGrid')}
-              <span className="absolute -right-2 -top-2 flex h-5 min-w-5 items-center justify-center rounded-full border border-background bg-cyan-500 px-1 text-[11px] font-semibold leading-none text-white dark:bg-cyan-300 dark:text-slate-950">
-                {runningTermGridCount}
-              </span>
             </TabsTrigger>
             <TabsTrigger active={currentModule === 'probe'} onClick={() => selectPanel('probe')}>
               {t('app.probe')}
             </TabsTrigger>
           </TabsList>
           <div className="flex items-center gap-2">
-            <SseStatusIndicator
-              states={[
-                { label: t('realtime.actionRuns'), url: apiUrl('/api/action-runs/stream'), state: actionRunsConnectionState },
-                { label: t('realtime.pm2Processes'), url: apiUrl('/api/pm2/processes/stream'), state: pm2ConnectionState },
-                { label: t('realtime.termGridActions'), url: apiUrl('/api/term-grid/actions/stream'), state: termGridConnectionState },
-                { label: t('realtime.runsHistory'), url: runsStreamUrl ?? apiUrl('/api/runs/stream'), state: runsConnectionState },
-                { label: t('realtime.probeEvents'), url: apiUrl('/api/probe/events/stream'), state: probeConnectionState },
-              ]}
+            <RealtimeStatusIndicator
               okLabel={t('realtime.connectionOk')}
               degradedLabel={t('realtime.connectionDegraded')}
             />
@@ -1353,11 +1681,11 @@ export function App() {
               {theme === 'light' ? <Moon className="h-5 w-5" /> : <Sun className="h-5 w-5" />}
             </Button>
           </div>
+          </div>
         </header>
 
-        <div className="h-2"></div>
-
-        {currentModule === 'actions' && (
+        <div className="mx-auto w-full max-w-7xl flex-1 space-y-4 px-4 pb-5 pt-7">
+          {currentModule === 'actions' && (
           <ActionsModulePage
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
@@ -1367,11 +1695,23 @@ export function App() {
             selectedGroups={selectedGroups}
             selectedStatuses={selectedStatuses}
             actionsLoadFailed={actionsQuery.isError}
+            autoStartSet={autoStartSet}
             logRefs={logRefs}
             stickyLogRefs={stickyLogRefs}
             clearLogsPending={clearLogsMutation.isPending}
             logLineLimit={terminalLogLines}
             latestRun={latestRun}
+            headerAction={
+              <AutoStartTrigger
+                scope={{ kind: 'actions' }}
+                actions={actions}
+                termGridActions={emptyTermGridActions}
+                activeLink={null}
+                termGridLinks={emptyTermGridLinks}
+                runs={runs}
+                onSaved={handleAutoStartSaved}
+              />
+            }
             onOpenCreate={openCreate}
             onToggleGroup={toggleGroup}
             onClearGroups={() => setSelectedGroups([])}
@@ -1473,19 +1813,16 @@ export function App() {
               setError(null)
               setDeletingTermGridLink(link)
             }}
-            runningCountForLink={(linkId) =>
-              termGridActions
-                .filter((action) => action.id.startsWith(`term-grid:${linkId}:`))
-                .filter((action) => latestRun(action.id)?.status === 'running').length
-            }
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             actions={activeTermGridActions}
+            runs={runs}
             visibleActions={visibleTermGridActions}
             groups={termGridGroups}
             selectedGroups={selectedGroups}
             selectedStatuses={selectedStatuses}
             actionsLoadFailed={termGridActionsQuery.isError}
+            autoStartSet={autoStartSet}
             logRefs={logRefs}
             stickyLogRefs={stickyLogRefs}
             clearLogsPending={clearLogsMutation.isPending}
@@ -1518,6 +1855,7 @@ export function App() {
             readOnly
           />
         )}
+        </div>
       </section>
 
       <ActionFormDialog
@@ -1628,10 +1966,27 @@ export function App() {
         runsRetentionDays={runsRetentionDaysInput}
         pm2PollIntervalSecs={pm2PollIntervalSecsInput}
         termGridPollIntervalSecs={termGridPollIntervalSecsInput}
+        autoStartDelaySecs={autoStartDelaySecsInput}
+        onAutoStartDelaySecsChange={setAutoStartDelaySecsInput}
         language={languageInput}
         error={settingsError}
         isSaving={updateSettingsMutation.isPending}
         onClose={() => setSettingsOpen(false)}
+        onBeforeSubmit={async () => {
+          if (credentialsHandleRef.current) {
+            setCredentialsBusy(true)
+            try {
+              await credentialsHandleRef.current.saveAll()
+              return true
+            } catch (err) {
+              setSettingsError((err as Error).message)
+              return false
+            } finally {
+              setCredentialsBusy(false)
+            }
+          }
+          return true
+        }}
         onSubmit={submitSettings}
         onTerminalLogLinesChange={setTerminalLogLinesInput}
         onTerminalLogBytesPerLineChange={setTerminalLogBytesPerLineInput}
@@ -1642,6 +1997,8 @@ export function App() {
         onPm2PollIntervalSecsChange={setPm2PollIntervalSecsInput}
         onTermGridPollIntervalSecsChange={setTermGridPollIntervalSecsInput}
         onLanguageChange={setLanguageInput}
+        credentialsRef={setCredentialsHandle}
+        credentialsBusy={credentialsBusy}
       />
     </main>
   )

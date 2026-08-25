@@ -18,23 +18,34 @@ cells:
     id: cell-2
     order: 2
     title: run dev:web
-  - cwd: .
+  - command:
+      default: npm run package:linux:x64
+    cwd: .
     delay: 0
+    env: {}
+    envFiles: []
     id: cell-1-0
     order: 3
-    title: Terminal 3
-  - cwd: .
+    title: package:linux
+  - command:
+      default: cargo update
+    cwd: .
     delay: 0
+    env: {}
+    envFiles: []
     id: cell-1-1
     order: 4
-    title: Terminal 4
+    title: update lock
 initialDelay: 2000
 language: zh
 layout:
+  colWidths:
+    - 50
+    - 50
   cols: 2
   rowHeights:
-    - 52.69294444059935
-    - 47.30705555940066
+    - 46.79130509633705
+    - 53.20869490366296
   rows: 2
 maxOutputLines: 5000
 mergedCells: []

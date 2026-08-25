@@ -1,0 +1,5 @@
+# Enable tokio_unstable cfg so `Handle::current().metrics()` exposes the
+# full RuntimeMetrics API. Required for `/api/diagnostics` to surface
+# tokio runtime state.
+[target.'cfg(unix)']
+rustflags = ["--cfg", "tokio_unstable"]

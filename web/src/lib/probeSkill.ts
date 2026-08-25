@@ -42,7 +42,7 @@ export type ProbeIntegrationSection = {
 
 export type ProbeIntegrationEndpoint = {
   id: string
-  method: 'GET' | 'POST'
+  method: 'GET' | 'POST' | 'WS'
   path: string
   summary: string
   auth: string
@@ -230,17 +230,18 @@ export const probeSkillEndpoints: ProbeIntegrationEndpoint[] = [
   },
   {
     id: 'stream',
-    method: 'GET',
-    path: '/api/probe/events/stream',
-    summary: 'SSE 实时订阅（每条新事件推一次）',
-    auth: '需要鉴权时：同 SSE 一致，浏览器会自动带上凭证；curl 中需要 `-H "Authorization: Bearer <token>"`',
+    method: 'WS',
+    path: '/api/realtime（topic: probe_events）',
+    summary: 'WebSocket 实时订阅（snapshot + delta）',
+    auth: '握手阶段同其他 /api/* 一致，浏览器会自动带上凭证；curl/wscat 等需要 `-H "Authorization: Bearer <token>"`',
     requestParams: [
-      { name: 'app_id', type: 'string', required: false, description: '仅订阅某个应用' },
-      { name: 'session_id', type: 'string', required: false, description: '仅订阅某个会话' },
-      { name: 'type', type: 'string', required: false, description: '仅订阅某种事件类型' },
-      { name: 'level', type: 'string', required: false, description: '仅订阅某种级别' },
+      { name: 'topic', type: 'string', required: true, description: '订阅 topic，固定传 `probe_events`' },
+      { name: 'app_id', type: 'string', required: false, description: 'snapshot 帧中按应用预过滤（前端客户端二次过滤）' },
+      { name: 'session_id', type: 'string', required: false, description: 'snapshot 帧中按会话预过滤' },
+      { name: 'type', type: 'string', required: false, description: 'snapshot 帧中按事件类型预过滤' },
+      { name: 'level', type: 'string', required: false, description: 'snapshot 帧中按级别预过滤' },
     ],
-    responseShape: 'text/event-stream；每个 `data:` 是一段 JSON，结构同 ProbeEvent',
+    responseShape: 'WS 文本帧；首帧为该 topic 的 snapshot，后续为 delta；payload 结构同 ProbeEvent',
   },
 ]
 
@@ -252,7 +253,7 @@ export const probeSkillSections: ProbeIntegrationSection[] = [
       'Coding Tools 是 aione-cli 控制中心内的一个模块，用来在 AI Agent / 后端服务运行时把调试事件（log、metric、checkpoint 等）实时上报到本机，并在控制中心按「应用 / 调试会话 / 级别」聚合展示。前端负责展示，后端只负责上报 —— 任何能发 HTTP 请求的环境都能集成。',
     bullets: [
       '走 HTTP，无需任何额外 SDK；任何能发 HTTP 请求的环境都能上报。',
-      '上报完即在「Coding Tools」页面看到，无需手动刷新（前端走 SSE 实时订阅）。',
+      '上报完即在「Coding Tools」页面看到，无需手动刷新（前端走 WebSocket 实时订阅）。',
       '事件会按 `app_id` + `session_id` 自然聚合，方便回看一整轮调试。',
       '后端只需 POST 一条 JSON，前端会自动渲染、按级别染色、按应用/会话聚合。',
     ],
@@ -261,11 +262,11 @@ export const probeSkillSections: ProbeIntegrationSection[] = [
     id: 'data-flow',
     title: '前后端如何上报数据',
     body:
-      '整体数据流：你的应用（前端 / 后端 / Agent）通过 HTTP POST 把事件发到 aione-cli 内置的 HTTP 服务，服务把事件写入 SQLite 并通过 SSE 推送给当前打开「Coding Tools」页面的浏览器。前端永远不需要知道上报地址以外的细节 —— 一切由控制中心提供。',
+      '整体数据流：你的应用（前端 / 后端 / Agent）通过 HTTP POST 把事件发到 aione-cli 内置的 HTTP 服务，服务把事件写入 SQLite 并通过 WebSocket（/api/realtime，topic `probe_events`）推送给当前打开「Coding Tools」页面的浏览器。前端永远不需要知道上报地址以外的细节 —— 一切由控制中心提供。',
     bullets: [
       '① 上报端：浏览器 / Node / Python / Go / Java …… 任何能 `fetch` 或 `curl` 的进程都可以。',
       '② aione-cli：内置 HTTP 服务（默认 `127.0.0.1:37891`），接收 `POST /api/probe/ingest` 后落库并广播。',
-      '③ 前端：当前打开「Coding Tools」标签的浏览器通过 `GET /api/probe/events/stream`（SSE）订阅，新事件实时出现在面板上。',
+      '③ 前端：当前打开「Coding Tools」标签的浏览器通过 WebSocket 连接 `/api/realtime`（订阅 topic `probe_events`）拿到实时增量，新事件实时出现在面板上。',
       '④ 历史回看：通过 `GET /api/probe/events` 按 app/session/level/time 过滤，分页拉取历史。',
     ],
   },
@@ -572,30 +573,38 @@ print(len(events), "events")`,
   },
   {
     id: 'stream-detail',
-    title: '实时订阅（GET /api/probe/events/stream，SSE）',
+    title: '实时订阅（WebSocket /api/realtime，topic: probe_events）',
     body:
-      '服务端通过 SSE 推送新事件；每条 `data:` 是 JSON，结构与 `ProbeEvent` 完全一致。可选 query 参数用于过滤。控制中心前端就走的这条通道。',
+      '服务端通过统一的 WebSocket 端点 /api/realtime 推送实时事件。连接成功后首帧是各 topic 的 snapshot，订阅 topic `probe_events` 即可增量接收 Coding Tools 事件，结构与 `ProbeEvent` 一致。可通过 WS 协议层携带的 metadata 做按 app_id / level / session_id 的客户端过滤。控制中心前端就走的这条通道。',
     codeSamples: [
       {
         id: 'stream-curl',
         language: 'bash',
-        label: 'curl（每条事件一行 JSON）',
-        code: `curl -N "__PROBE_BASE_URL__/api/probe/events/stream?app_id=demo-agent"`,
+        label: 'curl（WebSocket 握手）',
+        code: `curl --include \
+  --no-buffer \
+  -H "Connection: Upgrade" \
+  -H "Upgrade: websocket" \
+  -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+  -H "Sec-WebSocket-Version: 13" \
+  "__PROBE_BASE_URL__/api/realtime"`,
       },
       {
         id: 'stream-ts',
         language: 'typescript',
-        label: 'TypeScript（浏览器 EventSource）',
+        label: 'TypeScript（浏览器 WebSocket）',
         filename: 'probe-stream.ts',
-        code: `const source = new EventSource(
-  "__PROBE_BASE_URL__/api/probe/events/stream?app_id=demo-agent",
+        code: `const ws = new WebSocket(
+  "__PROBE_BASE_URL__/api/realtime".replace(/^http/, "ws"),
   { withCredentials: true },
 )
-source.onmessage = (evt) => {
-  const event = JSON.parse(evt.data)
+ws.onmessage = (evt) => {
+  const frame = JSON.parse(evt.data)
+  if (frame.topic !== "probe_events" || frame.kind !== "delta") return
+  const event = frame.data
   console.log(event.level, event.message)
 }
-source.onerror = () => source.close()`,
+ws.onclose = () => { /* 重连逻辑见前端 useRealtimeTopic */ }`,
       },
     ],
   },

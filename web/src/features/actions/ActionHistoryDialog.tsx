@@ -87,7 +87,11 @@ export function ActionHistoryDialog({
           <p className="text-sm text-muted-foreground">{t('history.empty')}</p>
         )}
         {records.map((record) => {
-          const output = [record.stdout, record.stderr].filter(Boolean).join('\n')
+          // 方案 B (PR 4): 后端不再携带 stdout/stderr, 完整日志走
+          // /api/action-runs/:id/logs 分页接口. 这里 history 视图只显示
+          // 元数据 + tail 片段 (如果后端将来在 record 上提供). 当前没有
+          // tail, 因此 output 留空, 不再尝试拼接.
+          const output = ""
           return (
             <section key={record.id} className="space-y-3 rounded-md border border-border p-3">
               <div className="flex flex-wrap items-center gap-2">

@@ -1,7 +1,7 @@
 import type { ActionDefinition, ActionFormState, ActionRunStatus, ActionStatusFilter } from '../types'
 import { emptyForm } from '../types'
 
-export const statusFilters: ActionStatusFilter[] = ['not_run', 'running', 'exited', 'failed', 'stopped', 'abandoned']
+export const statusFilters: ActionStatusFilter[] = ['not_run', 'running', 'stopping', 'exited', 'failed', 'stopped', 'abandoned']
 
 export function groupName(group?: string) {
   return group?.trim() || 'default'
@@ -18,6 +18,7 @@ export function formFromAction(action?: ActionDefinition): ActionFormState {
       .join('\n'),
     envFile: action.env_file ?? '',
     command: action.command,
+    userCredentialId: action.user_credential_id ?? '',
   }
 }
 
@@ -36,6 +37,7 @@ export function envFromText(text: string) {
 }
 
 export function actionPayload(form: ActionFormState) {
+  const userCredentialId = form.userCredentialId.trim()
   return {
     name: form.name.trim(),
     group: groupName(form.group),
@@ -44,11 +46,13 @@ export function actionPayload(form: ActionFormState) {
     env_file: form.envFile.trim() || undefined,
     type: 'shell',
     command: form.command,
+    user_credential_id: userCredentialId || undefined,
   }
 }
 
 export function statusTone(status: ActionRunStatus | 'not_run') {
   if (status === 'running') return 'running'
+  if (status === 'stopping') return 'warning'
   if (status === 'exited') return 'success'
   if (status === 'failed') return 'danger'
   if (status === 'stopped') return 'warning'

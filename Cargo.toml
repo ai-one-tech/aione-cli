@@ -8,19 +8,23 @@ description = "Local-first CLI/session manager with a Web UI"
 [dependencies]
 anyhow = "1"
 async-stream = "0.3"
-axum = { version = "0.7", features = ["macros"] }
+axum = { version = "0.7", features = ["macros", "ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "5"
 futures-util = "0.3"
 http = "1"
 libc = "0.2"
+notify = "8"
+r2d2 = "^0.8"
+r2d2_sqlite = "0.24"
 regex = "1"
 reqwest = { version = "0.12", features = ["json"] }
 rusqlite = { version = "0.31", features = ["bundled", "chrono", "serde_json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.5", features = ["cors", "fs", "trace"] }
 tracing = "0.1"

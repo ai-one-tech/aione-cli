@@ -46,24 +46,22 @@ impl Clone for TermGridManager {
 impl TermGridManager {
     #[allow(dead_code)] // Used by tests; production path is with_poll_interval.
     pub fn new(config: Arc<RwLock<AppConfig>>) -> Self {
-        Self::with_poll_interval(config, 10)
+        Self::with_poll_interval(config, 10, crate::api::diagnostics::Heartbeats::new())
     }
 
     /// Construct a `TermGridManager` and spawn its periodic per-link reconcile
     /// loop. `interval_secs` controls how often the manager re-reads each
-    /// link's `.term-grid/*.tg` files to detect external edits.
-    pub fn with_poll_interval(config: Arc<RwLock<AppConfig>>, interval_secs: u64) -> Self {
+    /// link's `.term-grid/*.tg` files to detect external edits. The
+    /// `heartbeats` registry records one tick per poll cycle.
+    pub fn with_poll_interval(
+        config: Arc<RwLock<AppConfig>>,
+        interval_secs: u64,
+        heartbeats: Arc<crate::api::diagnostics::Heartbeats>,
+    ) -> Self {
         let (sender, _) = broadcast::channel(1024);
         let manager = Self { config, sender };
-        manager.spawn_reconcile(interval_secs.max(1));
+        manager.spawn_reconcile(interval_secs.max(1), heartbeats);
         manager
-    }
-
-    /// Test-only constructor that does NOT spawn the reconcile loop.
-    #[cfg(test)]
-    pub fn without_reconcile(config: Arc<RwLock<AppConfig>>) -> Self {
-        let (sender, _) = broadcast::channel(1024);
-        Self { config, sender }
     }
 
     #[allow(dead_code)] // Wired into the SSE handler in this task (Phase 3b).
@@ -96,7 +94,11 @@ impl TermGridManager {
             .and_then(|link| self.actions_for_link(link).ok())
     }
 
-    fn spawn_reconcile(&self, interval_secs: u64) {
+    fn spawn_reconcile(
+        &self,
+        interval_secs: u64,
+        heartbeats: Arc<crate::api::diagnostics::Heartbeats>,
+    ) {
         let sender = self.sender.clone();
         let config = Arc::clone(&self.config);
         // We move the file-reading loop into a tokio task. The task consults
@@ -108,6 +110,7 @@ impl TermGridManager {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.tick().await; // skip immediate fire
             loop {
+                let started = std::time::Instant::now();
                 ticker.tick().await;
                 let links = config.read().await.term_grid_links.clone();
                 for link in &links {
@@ -115,6 +118,7 @@ impl TermGridManager {
                         Ok(actions) => actions,
                         Err(err) => {
                             tracing::warn!(error = %err, link = %link.id, "term-grid reconcile failed");
+                            heartbeats.record_error("term_grid", err.to_string());
                             continue;
                         }
                     };
@@ -123,6 +127,7 @@ impl TermGridManager {
                         actions,
                     });
                 }
+                heartbeats.record_tick("term_grid", started);
             }
         });
     }
@@ -204,6 +209,7 @@ impl TermGridManager {
                     command,
                     params: BTreeMap::new(),
                     parser: ParserDefinition::Raw,
+                    user_credential_id: None,
                 });
             }
         }
@@ -324,6 +330,7 @@ impl TermGridManager {
                     command,
                     params: BTreeMap::new(),
                     parser: ParserDefinition::Raw,
+                    user_credential_id: None,
                 });
             }
         }
@@ -517,6 +524,7 @@ mod tests {
     fn manager_with_links(links: Vec<TermGridLink>) -> TermGridManager {
         let config = AppConfig {
             auth: Default::default(),
+            server: Default::default(),
             settings: Default::default(),
             commands: Vec::new(),
             term_grid_links: links,

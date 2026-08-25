@@ -180,7 +180,11 @@ async fn tool_action_list(state: &AppState, args: Value) -> anyhow::Result<Value
     let actions: Vec<_> = config
         .commands
         .iter()
-        .filter(|cmd| args.group.as_ref().map_or(true, |group| &cmd.group == group))
+        .filter(|cmd| {
+            args.group
+                .as_ref()
+                .map_or(true, |group| &cmd.group == group)
+        })
         .cloned()
         .collect();
     Ok(serde_json::to_value(actions)?)
@@ -190,8 +194,8 @@ async fn tool_action_create(state: &AppState, args: Value) -> anyhow::Result<Val
     let req: ActionDefinitionRequest =
         serde_json::from_value(args).context("invalid action_create arguments")?;
     let mut config = state.inner.config.write().await;
-    let action =
-        api::action_from_request(req, &config, None).map_err(|err| anyhow!(err.message().to_string()))?;
+    let action = api::action_from_request(req, &config, None)
+        .map_err(|err| anyhow!(err.message().to_string()))?;
     config.commands.push(action.clone());
     config::save_config(&state.inner.paths.config, &config)?;
     Ok(serde_json::to_value(action)?)
@@ -209,7 +213,8 @@ struct ActionRunArgs {
 }
 
 async fn tool_action_run(state: &AppState, args: Value) -> anyhow::Result<Value> {
-    let args: ActionRunArgs = serde_json::from_value(args).context("invalid action_run arguments")?;
+    let args: ActionRunArgs =
+        serde_json::from_value(args).context("invalid action_run arguments")?;
     let action = {
         let config = state.inner.config.read().await;
         config
@@ -247,7 +252,7 @@ async fn tool_action_run_list(state: &AppState, args: Value) -> anyhow::Result<V
     let runs = state
         .inner
         .action_runs
-        .list(crate::action::LogInclusion::Tail(list_lines))
+        .list(crate::action::LogInclusion::Tail(list_lines), None)
         .await;
     let filtered: Vec<_> = runs
         .into_iter()
@@ -266,7 +271,8 @@ struct RunIdArgs {
 }
 
 async fn tool_action_run_stop(state: &AppState, args: Value) -> anyhow::Result<Value> {
-    let args: RunIdArgs = serde_json::from_value(args).context("invalid action_run_stop arguments")?;
+    let args: RunIdArgs =
+        serde_json::from_value(args).context("invalid action_run_stop arguments")?;
     let snapshot = state.inner.action_runs.stop(&args.run_id).await?;
     Ok(serde_json::to_value(snapshot)?)
 }
@@ -281,21 +287,31 @@ async fn tool_action_run_restart(state: &AppState, args: Value) -> anyhow::Resul
         .get(&run_id, crate::action::LogInclusion::Full)
         .await?;
     let action_id = old.meta.action_id.clone();
-    let _ = state.inner.action_runs.stop(&run_id).await?;
-    for _ in 0..20 {
-        let current = state
-            .inner
-            .action_runs
-            .get(&run_id, crate::action::LogInclusion::Full)
-            .await?;
-        if current.meta.status != ActionRunStatus::Running {
-            break;
+    // 运行中的 run：先 stop 再启动（保持旧行为）。
+    // 已停止/已失败的 run：直接基于同名 action 启动新 run，避免对不在内存的
+    // run 调用 `stop` 报 `unknown action run`。前者负责"重启"，后者负责"再跑一次"。
+    if old.meta.status == ActionRunStatus::Running {
+        let _ = state.inner.action_runs.stop(&run_id).await?;
+        for _ in 0..20 {
+            let current = state
+                .inner
+                .action_runs
+                .get(&run_id, crate::action::LogInclusion::Full)
+                .await?;
+            if current.meta.status != ActionRunStatus::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let action = {
         let config = state.inner.config.read().await;
-        if let Some(action) = config.commands.iter().find(|cmd| cmd.id == action_id).cloned() {
+        if let Some(action) = config
+            .commands
+            .iter()
+            .find(|cmd| cmd.id == action_id)
+            .cloned()
+        {
             action
         } else {
             state
@@ -434,20 +450,18 @@ async fn tool_term_grid_run_grid(state: &AppState, args: Value) -> anyhow::Resul
     };
     let action_id = action.id.clone();
 
-    // restart-first 语义：若已有 run 在跑，先 stop 旧 run 再 spawn 新 run；
-    // 若未在跑，active_run_id 返回 None，走直接 spawn 路径。
-    if let Some(old_run_id) = state.inner.action_runs.active_run_id(&action_id).await {
-        let _ = state.inner.action_runs.stop(&old_run_id).await?;
-        for _ in 0..20 {
-            let cur = state
+    // 幂等语义：若 cell 已在跑，直接返回当前 snapshot，不 stop、不 spawn。
+    // 与 `tool_action_run` 的行为一致——同 action 同一时刻只允许一个 run。
+    // 主动重启请走前端 UI 的"重启"按钮或 HTTP DELETE/POST 显式重启路径，
+    // 避免被自动化脚本误触发"kill + 再起"。
+    if let Some(active_run_id) = state.inner.action_runs.active_run_id(&action_id).await {
+        if state.inner.action_runs.is_action_running(&action_id).await {
+            let snapshot = state
                 .inner
                 .action_runs
-                .get(&old_run_id, crate::action::LogInclusion::None)
+                .get(&active_run_id, crate::action::LogInclusion::None)
                 .await?;
-            if cur.meta.status != ActionRunStatus::Running {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            return Ok(serde_json::to_value(snapshot)?);
         }
     }
 
@@ -840,7 +854,10 @@ mod tests {
 
     fn tool_text(resp: &JsonRpcResponse) -> Value {
         let result = resp.result.clone().expect("expected tools/call result");
-        assert_eq!(result["isError"], false, "tool call reported an error: {result}");
+        assert_eq!(
+            result["isError"], false,
+            "tool call reported an error: {result}"
+        );
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 
@@ -914,7 +931,10 @@ mod tests {
             "probe_app_list",
             "probe_session_list",
         ] {
-            assert!(names.contains(&expected.to_string()), "missing tool {expected}");
+            assert!(
+                names.contains(&expected.to_string()),
+                "missing tool {expected}"
+            );
         }
     }
 
@@ -949,13 +969,21 @@ mod tests {
 
         let create_resp = dispatch(
             &state,
-            call_request(1, "action_create", json!({ "name": "Sleep", "command": "sleep 5" })),
+            call_request(
+                1,
+                "action_create",
+                json!({ "name": "Sleep", "command": "sleep 5" }),
+            ),
         )
         .await;
         let action = tool_text(&create_resp);
         let action_id = action["id"].as_str().unwrap().to_string();
 
-        let run_resp = dispatch(&state, call_request(2, "action_run", json!({ "id": action_id }))).await;
+        let run_resp = dispatch(
+            &state,
+            call_request(2, "action_run", json!({ "id": action_id })),
+        )
+        .await;
         let run = tool_text(&run_resp);
         let run_id = run["id"].as_str().unwrap().to_string();
         assert_eq!(run["status"], "running");
@@ -970,8 +998,66 @@ mod tests {
         state.inner.action_runs.stop_all().await;
     }
 
+    /// `term_grid_run_grid` 应该是幂等的：第二次调用不应 stop 第一次的 run，
+    /// 也不应新建一个 run，应原样返回第一次那个 run 的 snapshot。
     #[tokio::test]
-    async fn term_grid_run_grid_and_action_run_restart_combo() {
+    async fn term_grid_run_grid_is_idempotent_when_already_running() {
+        let (dir, state) = test_state().await;
+        let project_dir = dir.path().join("project");
+        let tg_dir = project_dir.join(".term-grid");
+        std::fs::create_dir_all(&tg_dir).unwrap();
+        std::fs::write(
+            tg_dir.join("dev.tg"),
+            "name: Dev\ncells:\n  - id: server\n    title: Server\n    command: sleep 5\n",
+        )
+        .unwrap();
+
+        {
+            let mut config = state.inner.config.write().await;
+            config.term_grid_links.push(TermGridLink {
+                id: "abc12345".to_string(),
+                name: "project".to_string(),
+                path: project_dir,
+            });
+        }
+
+        let list_resp = dispatch(&state, call_request(1, "term_grid_list_grids", json!({}))).await;
+        let grids = tool_text(&list_resp);
+        let grid_id = grids[0]["id"].as_str().unwrap().to_string();
+
+        // 第一次调用：spawn 一个 run。
+        let first = dispatch(
+            &state,
+            call_request(2, "term_grid_run_grid", json!({ "id": grid_id })),
+        )
+        .await;
+        let first_run = tool_text(&first);
+        let first_run_id = first_run["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            first_run["status"].as_str().unwrap(),
+            "running",
+            "first call should produce a running run"
+        );
+
+        // 第二次调用：cell 已在跑，必须返回同一个 run，不能 stop 旧 run、不能新建。
+        let second = dispatch(
+            &state,
+            call_request(3, "term_grid_run_grid", json!({ "id": grid_id })),
+        )
+        .await;
+        let second_run = tool_text(&second);
+        assert_eq!(
+            second_run["id"].as_str().unwrap(),
+            first_run_id,
+            "second call must return the same run_id (no restart)"
+        );
+        assert_eq!(second_run["status"].as_str().unwrap(), "running");
+
+        state.inner.action_runs.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn term_grid_run_grid_then_action_run_restart_combo() {
         let (dir, state) = test_state().await;
         let project_dir = dir.path().join("project");
         let tg_dir = project_dir.join(".term-grid");

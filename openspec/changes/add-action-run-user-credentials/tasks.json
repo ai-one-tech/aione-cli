@@ -1,0 +1,430 @@
+[
+  {
+    "number": 1,
+    "category": "阶段 1：配置层",
+    "task": "Paths 加 credentials 字段；CommandDefinition 加 user_credential_id 字段",
+    "steps": [
+      {
+        "step": "在 src/config.rs 的 Paths 结构体加 pub credentials: PathBuf",
+        "completed": false
+      },
+      {
+        "step": "Paths::resolve 中将 credentials 设为 home.join(\"credentials.json\")",
+        "completed": false
+      },
+      {
+        "step": "在 src/config.rs 的 CommandDefinition 加 #[serde(default)] pub user_credential_id: Option<String>",
+        "completed": false
+      },
+      {
+        "step": "确认 ActionRunRequest 不新增 user 字段（方案 A）",
+        "completed": false
+      },
+      {
+        "step": "加载旧 config.yaml 时字段缺失不报错（#[serde(default)]）",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 2,
+    "category": "阶段 1：凭据模块",
+    "task": "新增 src/credentials.rs：Credential / CredentialsFile 数据模型 + load/save/delete/verify",
+    "steps": [
+      {
+        "step": "在 Cargo.toml 加 uuid crate (v4 feature) 与 nix crate（如已有则复用）",
+        "completed": false
+      },
+      {
+        "step": "在 src/credentials.rs 定义 struct Credential { id: String, username: String, password: String }",
+        "completed": false
+      },
+      {
+        "step": "定义 CredentialsFile { version: u32, credentials: Vec<Credential> }（version 默认 1）",
+        "completed": false
+      },
+      {
+        "step": "实现 CredentialsFile::load(path) -> anyhow::Result<Option<Self>>：文件不存在 → Ok(None)；存在 → 解析 + 0o600 收紧",
+        "completed": false
+      },
+      {
+        "step": "实现 CredentialsFile::save(&self, path)：写 tmp + rename + 强制 0o600",
+        "completed": false
+      },
+      {
+        "step": "实现 remove(path, id) -> anyhow::Result<bool>",
+        "completed": false
+      },
+      {
+        "step": "实现 verify_credential(username, password) -> VerifyResult：Linux 走 'su --login <u> -c echo AIONE_OK_<nonce>'；macOS 走 'dscl . -authonly <u> <password>'",
+        "completed": false
+      },
+      {
+        "step": "verify 实现带 5s timeout（tokio::time::timeout）；超时 → VerifyResult { ok: false, reason: \"verification timeout\" }",
+        "completed": false
+      },
+      {
+        "step": "添加 #[cfg(test)] 模块测试 load/save/delete/verify（verify 测试用现有 OS 用户，CI-friendly）",
+        "completed": false
+      },
+      {
+        "step": "Credential 加 #[serde(default)] pub display_name: Option<String>",
+        "completed": false
+      },
+      {
+        "step": "Credential 加 #[serde(default)] pub last_verified_at: Option<u64>（服务端写入，PUT 强制置 None）",
+        "completed": false
+      },
+      {
+        "step": "verify_credential 返回 VerifyResult { ok, reason, verified_at: Option<u64> }",
+        "completed": false
+      },
+      {
+        "step": "提供 mark_verified(path, id, verified_at) 辅助：原子更新单条 last_verified_at 后 save",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 3,
+    "category": "阶段 1：启动期 root 检查",
+    "task": "在 serve() 入口加 credentials.json 加载 + root 检查（POSIX only）",
+    "steps": [
+      {
+        "step": "在 src/main.rs serve() 加载 AppConfig 之后、router 构造之前，调 credentials::CredentialsFile::load",
+        "completed": false
+      },
+      {
+        "step": "若 cfg!(unix) 且文件存在 + libc::geteuid() != 0 → anyhow::bail! 附明确错误",
+        "completed": false
+      },
+      {
+        "step": "若 cfg!(unix) 且文件不存在 → tracing::warn! 一行",
+        "completed": false
+      },
+      {
+        "step": "Windows 路径（#[cfg(not(unix))]）跳过 load（按未配置处理）",
+        "completed": false
+      },
+      {
+        "step": "将加载结果装入 AppState（如 state.inner.credentials = Arc<RwLock<Option<CredentialsFile>>>）",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 4,
+    "category": "阶段 2：API 层",
+    "task": "新增 5 个 settings/users 端点 + GET /api/settings/platform",
+    "steps": [
+      {
+        "step": "在 src/api.rs 加 get_users / put_users / delete_user / verify_user / get_platform 5 个 handler",
+        "completed": false
+      },
+      {
+        "step": "GET users：从 state 读 credentials，密码不回显（替换为 password_set: bool）",
+        "completed": false
+      },
+      {
+        "step": "PUT users：body 校验（id 唯一、username/password 非空）→ 全量 save → 写后 0o600",
+        "completed": false
+      },
+      {
+        "step": "DELETE user：按 id 删；id 不存在 → ApiError::not_found",
+        "completed": false
+      },
+      {
+        "step": "POST users/verify：body 支持 {id,password} 或 {username,password} → 调 credentials::verify_credential",
+        "completed": false
+      },
+      {
+        "step": "GET platform：返回 {platform, runtime_uid}；runtime_uid 用 libc::geteuid()（POSIX）或 0（Windows）",
+        "completed": false
+      },
+      {
+        "step": "Windows 上前 4 个端点直接返回 404（#[cfg(not(unix))]）",
+        "completed": false
+      },
+      {
+        "step": "在 api::router() 注册 5 个新路由，复用现有 auth middleware",
+        "completed": false
+      },
+      {
+        "step": "为新端点补 ApiError 转换 + serde rename（user_credential_id → user_credential_id）",
+        "completed": false
+      },
+      {
+        "step": "PUT users：解析 body 后把每条 last_verified_at 强制置 None（防伪造）",
+        "completed": false
+      },
+      {
+        "step": "POST users/verify：返回 ok 后调 mark_verified 更新 last_verified_at + 原子 save",
+        "completed": false
+      },
+      {
+        "step": "GET users 返回每条 display_name + last_verified_at（前端直接展示）",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 5,
+    "category": "阶段 2：Action setuid 切换",
+    "task": "spawn 前把 child 切到目标用户身份（POSIX only）",
+    "steps": [
+      {
+        "step": "在 src/action.rs 找到 spawn shell 子进程的位置（spawn_shell 或 run_action）",
+        "completed": false
+      },
+      {
+        "step": "提取 ActionDefinition.user_credential_id → 解析为 username → nix::unistd::User::from_name",
+        "completed": false
+      },
+      {
+        "step": "解析失败 → run 进入 failed 状态，错误信息含 'user credential not found' 或 'user <name> not found'",
+        "completed": false
+      },
+      {
+        "step": "目标 uid == 0 → 拒绝，错误 'switching to root is not allowed'",
+        "completed": false
+      },
+      {
+        "step": "通过 std::os::unix::process::CommandExt::pre_exec 注册闭包：getgrouplist → setgroups → setgid → setuid → sanity check(geteuid)",
+        "completed": false
+      },
+      {
+        "step": "setgroups/getgrouplist 失败时退而仅 setgid(primary_gid) + warning 日志",
+        "completed": false
+      },
+      {
+        "step": "在 spawn 前改写 4 个环境变量：HOME/USER/LOGNAME/SHELL 从 User::from_name 拿",
+        "completed": false
+      },
+      {
+        "step": "Windows：user_credential_id 字段被忽略 + warning 日志一行（spawn 路径不变）",
+        "completed": false
+      },
+      {
+        "step": "DB 写入 runs.user_username = 实际目标用户名（None 表示未切换）",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 6,
+    "category": "阶段 2：DB schema",
+    "task": "runs 表加 user_username 列（migration + model 字段）",
+    "steps": [
+      {
+        "step": "在 src/db.rs 的 migrations 中追加 ALTER TABLE runs ADD COLUMN user_username TEXT",
+        "completed": false
+      },
+      {
+        "step": "在 ActionRunMeta 结构体加 user_username: Option<String>",
+        "completed": false
+      },
+      {
+        "step": "在 run() 入口把解析到的目标 username（如果切换）写入 meta.user_username",
+        "completed": false
+      },
+      {
+        "step": "序列化 / 反序列化路径覆盖该字段；list 端点 JSON 包含 user_username（None → null）",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 7,
+    "category": "阶段 3：Web 类型层",
+    "task": "前端类型 + 工具函数加 user_credential_id / 用户管理相关字段",
+    "steps": [
+      {
+        "step": "在 web/src/types.ts 的 ActionDefinition 加 user_credential_id?: string",
+        "completed": false
+      },
+      {
+        "step": "在 web/src/types.ts 的 ActionFormState 加 userCredentialId?: string",
+        "completed": false
+      },
+      {
+        "step": "在 web/src/lib/actions.ts 的 formFromAction 把 action.user_credential_id → form.userCredentialId",
+        "completed": false
+      },
+      {
+        "step": "在 web/src/lib/actions.ts 的 actionPayload 把 form.userCredentialId → payload.user_credential_id",
+        "completed": false
+      },
+      {
+        "step": "新增 web/src/types.ts: Credential / CredentialList / PlatformInfo 类型",
+        "completed": false
+      },
+      {
+        "step": "在 web/src/lib/api.ts 封装 listUsers / putUsers / deleteUser / verifyUser / getPlatform 5 个函数",
+        "completed": false
+      },
+      {
+        "step": "Credential 类型加 display_name?: string | null 与 last_verified_at?: number | null",
+        "completed": false
+      },
+      {
+        "step": "PUT body 类型用 CredentialInput（不包含 last_verified_at 字段）",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 8,
+    "category": "阶段 3：Web 设置页",
+    "task": "设置页新增「用户管理」区块 + 非 root banner",
+    "steps": [
+      {
+        "step": "用 React Query 拉取 /api/settings/platform → 决定区块是否渲染",
+        "completed": false
+      },
+      {
+        "step": "platform 为 windows → 整个区块不渲染",
+        "completed": false
+      },
+      {
+        "step": "platform 为 linux/macos 且 runtime_uid != 0 → 顶部 status banner「凭据管理不可用：aione 不是 root 启动」",
+        "completed": false
+      },
+      {
+        "step": "凭据列表：用户名 / 密码 input（带\"显示\"切换，眼睛 icon）/ 验证按钮 / 删除按钮",
+        "completed": false
+      },
+      {
+        "step": "底部「新增用户」按钮：追加一条空白行（id 用 uuid 库前端生成）",
+        "completed": false
+      },
+      {
+        "step": "保存按钮：调 PUT /api/settings/users（带全部条目）",
+        "completed": false
+      },
+      {
+        "step": "验证按钮：调 POST /api/settings/users/verify，弹 toast 反馈 ok/false + reason",
+        "completed": false
+      },
+      {
+        "step": "删除按钮：调 DELETE /api/settings/users/:id",
+        "completed": false
+      },
+      {
+        "step": "i18n 加钥匙：users.title / users.add / users.verify / users.delete / users.banner.notRoot / users.unsupported 等",
+        "completed": false
+      },
+      {
+        "step": "列表每行新增 display_name input（可留空）",
+        "completed": false
+      },
+      {
+        "step": "每行展示「上次验证：<相对时间>」基于 last_verified_at；未验证过显示「从未验证」",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 9,
+    "category": "阶段 3：Web Action 表单",
+    "task": "ActionFormDialog 加「运行用户」下拉",
+    "steps": [
+      {
+        "step": "用 React Query 拉取 /api/settings/users 作为下拉选项",
+        "completed": false
+      },
+      {
+        "step": "platform 为 windows → 不渲染该下拉",
+        "completed": false
+      },
+      {
+        "step": "下拉选项：[{value: \"\", label: \"（默认 = 服务进程用户）\"}, ...credentials]",
+        "completed": false
+      },
+      {
+        "step": "formFromAction / actionPayload 已支持 userCredentialId 字段（阶段 7 已做）",
+        "completed": false
+      },
+      {
+        "step": "i18n 加钥匙：actionForm.userCredential / actionForm.userCredentialDefault",
+        "completed": false
+      },
+      {
+        "step": "用 React Query 拉取 /api/settings/platform",
+        "completed": false
+      },
+      {
+        "step": "platform == windows → 不渲染整个区块",
+        "completed": false
+      },
+      {
+        "step": "platform ∈ {linux,macos} 且 runtime_uid != 0 → 下拉上方显示 banner + 下拉 disabled",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 10,
+    "category": "阶段 4：文档",
+    "task": "新增 docs/agents/user-credentials.md 说明部署要求与安全注意",
+    "steps": [
+      {
+        "step": "文档结构：概述 / 部署要求（必须 root）/ 文件路径（<home>/credentials.json）/ 权限 0o600 / Windows 不支持 / 验证 API 用法 / 常见错误 / 安全提示",
+        "completed": false
+      },
+      {
+        "step": "在 README.md 与 README.en.md 中 Action 章节追加一句：支持 user_credential_id 关联 OS 用户，需 root 部署",
+        "completed": false
+      }
+    ],
+    "passes": false
+  },
+  {
+    "number": 11,
+    "category": "阶段 4：手动验证清单",
+    "task": "补一个手动验证清单（不进自动化测试）",
+    "steps": [
+      {
+        "step": "root 启动 aione + credentials.json 存在 → 启动正常；非 root + 文件存在 → panic",
+        "completed": false
+      },
+      {
+        "step": "Web UI 新增 / 删除 / 验证 凭据条目（root + macOS + Linux 各跑一次）",
+        "completed": false
+      },
+      {
+        "step": "Action 关联有效凭据 → 子进程用目标用户身份跑（whoami 验证）",
+        "completed": false
+      },
+      {
+        "step": "Action 关联 root 凭据 → 失败 + 明确报错",
+        "completed": false
+      },
+      {
+        "step": "Action 关联缺失凭据 id → 失败 + 明确报错",
+        "completed": false
+      },
+      {
+        "step": "Action 关联密码错误的凭据（spawn 前不验证，但切完跑命令可能因权限失败；记录到日志）",
+        "completed": false
+      },
+      {
+        "step": "DB runs.user_username 字段确实写入",
+        "completed": false
+      },
+      {
+        "step": "Windows 上：区块不渲染、Action user_credential_id 被忽略、API 返回 404",
+        "completed": false
+      }
+    ],
+    "passes": false
+  }
+]

@@ -149,7 +149,7 @@ curl -X POST http://127.0.0.1:37891/api/probe/ingest \
 
 - **查询方式**：
   - MCP（公开、无鉴权）：`probe_event_query`（按 `app_id`/`session_id`/`type`/`level`/`since`/`until`/关键词 `q` 过滤）、`probe_app_list`、`probe_session_list`，工具描述统一以 "Coding Tools" 措辞。
-  - REST（需鉴权，与其余 `/api/*` 一致）：`GET /api/probe/events`、`GET /api/probe/events/:id`、`GET /api/probe/apps`、`GET /api/probe/sessions`、`GET /api/probe/events/stream`（SSE 实时推送）。
+  - REST（需鉴权，与其余 `/api/*` 一致）：`GET /api/probe/events`、`GET /api/probe/events/:id`、`GET /api/probe/apps`、`GET /api/probe/sessions`。实时推送通过统一的 WebSocket 端点 `/api/realtime` 提供（订阅 topic `probe_events`），见下方 API 概览。
   - Web 控制台的"Coding Tools" Tab 提供按应用/会话/级别筛选的可视化列表与详情查看。
 - **保留策略**：Coding Tools 事件按天数自动清理，默认保留 14 天，可在 Web 控制台的"设置"中调整（对应配置文件 `settings.probe_retention_days`）。
 
@@ -257,6 +257,7 @@ cargo run -- paths
    - `Environment File`：环境变量文件路径，例如 `.env.local`。
    - `Operation Type`：当前固定为 `shell`。
    - `Shell Command`：实际执行的 Shell 命令。
+   - `Run as user`（POSIX only，可选）：从设置页维护的凭据中挑一个。设置后子进程在 spawn 前会切换到该 OS 用户身份，要求 aione 服务以 root 启动，详见 `docs/agents/user-credentials.md`。Windows 下不显示。
 4. 点击 `Save` 保存。
 
 ### 运行与停止
@@ -383,7 +384,7 @@ commands:
 - `GET /api/probe/events/{id}`
 - `GET /api/probe/apps`
 - `GET /api/probe/sessions`
-- `GET /api/probe/events/stream` — SSE 实时推送
+- `GET /api/realtime` — WebSocket 实时推送端点，统一承载各模块（action_runs / pm2_processes / term_grid_actions / runs / probe_events）topic 的 snapshot 与 delta
 - `POST /mcp` — MCP JSON-RPC 2.0 接口，详见 [MCP 接口](#mcp-接口)
 
 ## 常见问题

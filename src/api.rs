@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod diagnostics;
+
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
@@ -24,7 +26,9 @@ use uuid::Uuid;
 
 use crate::action::{ActionRunManager, ActionRunRequest};
 use crate::command::{run_defined_command, RunRequest};
-use crate::config::{self, ActionType, AppConfig, AppSettings, CommandDefinition, ParserDefinition, Paths};
+use crate::config::{
+    self, ActionType, AppConfig, AppSettings, CommandDefinition, ParserDefinition, Paths,
+};
 use crate::db::{Database, ProbeEvent, ProbeEventFilter};
 use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::probe::{IngestProbeEventRequest, ProbeEventManager};
@@ -51,6 +55,22 @@ pub struct AppStateInner {
     pub term_grid: crate::term_grid::TermGridManager,
     pub runs: crate::runs_event::RunsManager,
     pub auth: AuthSettings,
+    /// Centralized per-task heartbeat registry used by
+    /// `GET /api/diagnostics/background`. See `diagnostics::Heartbeats`.
+    pub heartbeats: Arc<diagnostics::Heartbeats>,
+    /// Bounded ring buffer of recent diagnostic samples fed by the
+    /// background sampler. Read by `GET /api/diagnostics/history`.
+    pub sampler: Arc<std::sync::RwLock<crate::runtime::sampler::RingBuffer>>,
+    /// In-memory view of the credentials file. Loaded once at startup so
+    /// handlers can list / mutate entries without re-reading from disk on
+    /// every request. `None` when the file is absent (POSIX) or on
+    /// Windows. Always `Some` when the file existed at startup.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub credentials: Arc<tokio::sync::RwLock<Option<crate::credentials::CredentialsFile>>>,
+    /// Path to the credentials file. Kept alongside the in-memory copy so
+    /// handlers can persist updates without re-deriving it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub credentials_path: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +104,20 @@ pub struct IndexQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct ListCommandsQuery {
-    group: Option<String>,
+    /// Repeatable `?group=a&group=b`. When empty / missing, every command
+    /// is returned. Used by the frontend when a subset of groups is
+    /// currently selected, so we don't have to ship every action when
+    /// only a handful of groups are visible.
+    #[serde(default)]
+    group: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ListTermGridActionsQuery {
+    /// When supplied, only return actions for the term-grid link with this
+    /// id. Used by the frontend when a single `.tg` is active so we don't
+    /// have to parse every linked project on each panel switch.
+    link_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,7 +132,7 @@ fn default_limit() -> i64 {
     50
 }
 
-fn effective_log_lines(configured: usize, requested: Option<usize>) -> usize {
+pub fn effective_log_lines(configured: usize, requested: Option<usize>) -> usize {
     requested
         .unwrap_or(configured)
         .max(1)
@@ -160,30 +193,6 @@ impl ListProbeEventsQuery {
 #[derive(Debug, Deserialize)]
 pub struct ListProbeSessionsQuery {
     app_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ProbeEventsStreamQuery {
-    app_id: Option<String>,
-    session_id: Option<String>,
-    #[serde(rename = "type")]
-    event_type: Option<String>,
-    level: Option<String>,
-}
-
-impl ProbeEventsStreamQuery {
-    fn matches(&self, event: &ProbeEvent) -> bool {
-        self.app_id.as_deref().is_none_or(|v| v == event.app_id)
-            && self
-                .session_id
-                .as_deref()
-                .is_none_or(|v| v == event.session_id)
-            && self
-                .event_type
-                .as_deref()
-                .is_none_or(|v| v == event.event_type)
-            && self.level.as_deref().is_none_or(|v| Some(v) == event.level.as_deref())
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -252,27 +261,65 @@ impl AppState {
         }
         let auth = AuthSettings::from_config(&config, auth_token)?;
         let db = Database::open(&paths.database)?;
+        let heartbeats = diagnostics::Heartbeats::new();
         let sessions = SessionManager::new(db.clone());
         let probe = ProbeEventManager::new(db.clone());
         let pm2_interval = config.settings.pm2_poll_interval_secs.max(1);
         let term_grid_interval = config.settings.term_grid_poll_interval_secs.max(1);
-        let pm2 = crate::pm2::Pm2Manager::with_poll_interval(pm2_interval);
+        // Probe cleanup runs on its own 30s loop (was previously inside
+        // the hourly `cleanup` loop in main::serve). Hardcoded for now;
+        // configurable later via AppSettings if needed.
+        let probe_interval: u64 = 30;
+        let probe_retention = config.settings.probe_retention_days;
+        let pm2 = crate::pm2::Pm2Manager::with_poll_interval(pm2_interval, Arc::clone(&heartbeats));
         let runs = crate::runs_event::RunsManager::new();
         let action_runs = ActionRunManager::with_runs_sender(
             db.clone(),
-            crate::action::LogRetention {
-                lines: config.settings.terminal_log_lines,
-                bytes_per_line: config.settings.terminal_log_bytes_per_line,
-                bytes_per_run: config.settings.terminal_log_bytes_per_run,
-                list_lines: config.settings.terminal_log_list_lines,
-            },
+            crate::action::LogRetention::with_chunk_defaults(
+                config.settings.terminal_log_lines,
+                config.settings.terminal_log_bytes_per_line,
+                config.settings.terminal_log_bytes_per_run,
+                config.settings.terminal_log_list_lines,
+            ),
             runs.sender_clone(),
         );
+        // 跨重启存活：把 home 目录下的 `runs/` 子目录作为 detached 子进程的
+        // 日志输出目录。`runs_detached = false` 时仍按内存 pipe 模式运行
+        // （行为兼容旧版本），开关用于回滚。
+        let action_runs = action_runs.with_log_dir(paths.home.join("runs"));
+        // Share a single credentials handle between the action runtime
+        // and the API layer. The handle is populated by
+        // `main::load_credentials_into_state` at startup.
+        let credentials = Arc::new(tokio::sync::RwLock::new(None));
+        let action_runs = action_runs.with_credentials(Arc::clone(&credentials));
+        // Capture the sampler knobs BEFORE `config` is moved into
+        // `config_lock`. They are u64 / usize and cheap to copy.
+        let history_capacity = config.settings.history_capacity;
+        let sample_interval_secs = config.settings.sample_interval_secs;
         let config_lock = Arc::new(RwLock::new(config));
         let term_grid = crate::term_grid::TermGridManager::with_poll_interval(
             Arc::clone(&config_lock),
             term_grid_interval,
+            Arc::clone(&heartbeats),
         );
+        // Probe events cleanup is now its own 30s loop (previously it lived
+        // inside the hourly `cleanup` loop in main::serve).
+        // 30s tick; probe.spawn_periodic_cleanup takes an interval_secs
+        // argument so it stays overridable later via config.
+        probe.spawn_periodic_cleanup(probe_interval, probe_retention, Arc::clone(&heartbeats));
+        // Sampler for /api/diagnostics/history. Spawned once at AppState
+        // construction; the returned Arc is what the handler reads from.
+        let sampler = crate::runtime::sampler::spawn_raw(
+            history_capacity,
+            sample_interval_secs,
+            Arc::clone(&heartbeats),
+        );
+        // Credentials are loaded outside of `AppState::new` so that the
+        // root-check in `main::serve` can decide whether to panic first.
+        // Here we just install an empty in-memory slot. The `credentials`
+        // variable is already constructed above and shared with the
+        // `ActionRunManager` so a single file load reaches both readers.
+        let credentials_path = paths.credentials.clone();
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 paths,
@@ -285,12 +332,23 @@ impl AppState {
                 term_grid,
                 runs,
                 auth,
+                heartbeats,
+                sampler,
+                credentials,
+                credentials_path,
             }),
         })
     }
 
     pub async fn shutdown(&self) {
-        self.inner.action_runs.stop_all().await;
+        // 注意：这里不再调用 `action_runs.stop_all()`。aione-cli 服务关闭时
+        // 不应该去杀掉用户已经启动的其他服务（action 子进程 / pm2 进程等），
+        // 它们由调用方通过 /api/action-runs/:id/stop 或 pm2 自己的 stop 流程
+        // 单独控制。服务自身的生命周期与其他服务的生命周期解耦。
+        //
+        // 保留 `shutdown` 入口是为了让 `main::shutdown_signal` 的 future
+        // 仍然是一个可 await 的位置，便于将来挂接真正必要的清理工作
+        // （例如持久化最终心跳、刷新 sampler ring buffer 等）。
     }
 }
 
@@ -339,8 +397,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/term-grid/links/:id", delete(delete_term_grid_link))
         .route("/api/term-grid/actions", get(list_term_grid_actions))
-        .route("/api/term-grid/actions/stream", get(term_grid_actions_stream))
         .route("/api/term-grid/actions/:id/run", post(run_term_grid_action))
+        .route("/api/auto-start", get(list_auto_start))
+        .route(
+            "/api/auto-start/:target_kind/:target_id",
+            axum::routing::put(set_auto_start),
+        )
         .route("/api/action-runs", get(list_action_runs))
         .route("/api/action-runs/:id", get(get_action_run))
         .route("/api/action-runs/:id/stop", post(stop_action_run))
@@ -349,13 +411,11 @@ pub fn router(state: AppState) -> Router {
             "/api/action-runs/:id/clear-logs",
             post(clear_action_run_logs),
         )
-        .route("/api/action-runs/:id/events", get(action_run_events))
-        .route("/api/action-runs/stream", get(action_runs_stream))
+        .route("/api/action-runs/:id/logs", get(action_run_logs))
         .route(
             "/api/pm2/processes",
             get(list_pm2_processes).post(create_pm2_process),
         )
-        .route("/api/pm2/processes/stream", get(pm2_processes_stream))
         .route("/api/pm2/processes/:id/start", post(start_pm2_process))
         .route("/api/pm2/processes/:id/stop", post(stop_pm2_process))
         .route("/api/pm2/processes/:id/restart", post(restart_pm2_process))
@@ -369,17 +429,28 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pm2/logs/flush", post(flush_pm2_logs))
         .route("/api/pm2/save", post(save_pm2))
         .route("/api/runs", get(list_runs))
-        .route("/api/runs/stream", get(runs_stream))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/:id/send", post(send_session_command))
         .route("/api/sessions/:id/env", post(set_session_env))
-        .route("/api/sessions/:id/events", get(session_events))
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/probe/events", get(list_probe_events))
-        .route("/api/probe/events/stream", get(probe_events_stream))
         .route("/api/probe/events/:id", get(get_probe_event))
         .route("/api/probe/apps", get(list_probe_apps))
         .route("/api/probe/sessions", get(list_probe_sessions))
+        .route("/api/settings/users", get(get_users).put(put_users))
+        .route("/api/settings/users/verify", post(verify_user))
+        .route("/api/settings/users/:id", delete(delete_user))
+        .route("/api/settings/platform", get(get_platform))
+        .route("/api/tools", get(list_tools))
+        .route(
+            "/api/tools/local-ports/listening",
+            get(list_listening_ports_handler),
+        )
+        .route(
+            "/api/tools/local-ports/processes/:pid/stop",
+            post(stop_listening_process_handler),
+        )
+        .route("/api/tools/sql-query", post(run_sql_query_handler))
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let cors = CorsLayer::new()
@@ -408,6 +479,19 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/*path", get(asset))
         .route("/mcp", post(mcp_handler))
         .route("/api/mcp/info", get(mcp_info))
+        // Public runtime diagnostics endpoints. No auth required so
+        // curl/浏览器 can hit them directly during incident response.
+        .route("/api/diagnostics", get(diagnostics::snapshot_handler))
+        .route(
+            "/api/diagnostics/history",
+            get(diagnostics::history_handler),
+        )
+        .route(
+            "/api/diagnostics/background",
+            get(diagnostics::background_handler),
+        )
+        // 单一 WebSocket 端点替换旧的 5 条 SSE stream（见 src/realtime.rs）。
+        .route("/api/realtime", get(crate::realtime::realtime_handler))
         .layer(cors)
         .with_state(state.clone())
 }
@@ -641,7 +725,10 @@ async fn download_skill(Path(id): Path<String>) -> Response {
 
     let mut response = (
         StatusCode::OK,
-        [(CONTENT_TYPE, HeaderValue::from_static("text/markdown; charset=utf-8"))],
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/markdown; charset=utf-8"),
+        )],
         skill.body.to_string(),
     )
         .into_response();
@@ -704,12 +791,12 @@ async fn update_settings(
     state
         .inner
         .action_runs
-        .update_log_settings(crate::action::LogRetention {
-            lines: settings.terminal_log_lines,
-            bytes_per_line: settings.terminal_log_bytes_per_line,
-            bytes_per_run: settings.terminal_log_bytes_per_run,
-            list_lines: settings.terminal_log_list_lines,
-        })
+        .update_log_settings(crate::action::LogRetention::with_chunk_defaults(
+            settings.terminal_log_lines,
+            settings.terminal_log_bytes_per_line,
+            settings.terminal_log_bytes_per_run,
+            settings.terminal_log_list_lines,
+        ))
         .await;
     Ok(Json(settings))
 }
@@ -719,14 +806,17 @@ async fn list_commands(
     Query(query): Query<ListCommandsQuery>,
 ) -> Json<Vec<CommandDefinition>> {
     let config = state.inner.config.read().await;
+    let group_filter: Option<std::collections::HashSet<String>> = query
+        .group
+        .as_ref()
+        .map(|groups| groups.iter().filter(|g| !g.is_empty()).cloned().collect())
+        .filter(|set: &std::collections::HashSet<String>| !set.is_empty());
     let commands = config
         .commands
         .iter()
-        .filter(|cmd| {
-            query
-                .group
-                .as_ref()
-                .map_or(true, |group| &cmd.group == group)
+        .filter(|cmd| match &group_filter {
+            Some(allowed) => allowed.contains(&cmd.group),
+            None => true,
         })
         .cloned()
         .collect();
@@ -766,8 +856,27 @@ async fn run_command(
 ) -> Result<Json<crate::command::RunResponse>, ApiError> {
     let config = state.inner.config.read().await.clone();
     let run = run_defined_command(&config, &id, req).await?;
-    state.inner.db.insert_run(&run)?;
-    Ok(Json(run))
+    // `Database::insert_run` does a synchronous `INSERT INTO runs`,
+    // which under load can hold the connection while SQLite flushes
+    // the WAL. Push it to the blocking pool so the handler worker
+    // stays responsive to other `/api/*` calls. We move `run` into
+    // the closure and capture the response body fields by clone
+    // *before* the move — cloning here only adds an Arc-free clone
+    // of `run.id` / `command_id` / status (the heavy stdout/stderr
+    // blobs are not returned to the caller; they live in `runs`
+    // and are fetched lazily via `/api/runs/:id`).
+    let response = crate::command::RunResponse {
+        id: run.id.clone(),
+        command_id: run.command_id.clone(),
+        rendered_command: run.rendered_command.clone(),
+        cwd: run.cwd.clone(),
+        stdout: String::new(),
+        stderr: String::new(),
+        status: run.status,
+    };
+    let db = state.inner.db.clone();
+    tokio::task::spawn_blocking(move || db.insert_run(&run)).await??;
+    Ok(Json(response))
 }
 
 async fn list_actions(
@@ -833,6 +942,8 @@ async fn delete_action(
         return Err(ApiError::not_found("action not found"));
     }
     config::save_config(&state.inner.paths.config, &config)?;
+    drop(config);
+    let _ = state.inner.db.delete_auto_start_entries_for_target(&id)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -916,53 +1027,75 @@ async fn delete_term_grid_link(
     }
     config::save_config(&state.inner.paths.config, &config)?;
     drop(config);
+    for action_id in &action_ids {
+        let _ = state
+            .inner
+            .db
+            .delete_auto_start_entries_for_target(action_id)?;
+    }
     state.inner.term_grid.notify_link_removed(&id);
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn list_term_grid_actions(State(state): State<AppState>) -> Json<Vec<CommandDefinition>> {
+async fn list_term_grid_actions(
+    State(state): State<AppState>,
+    Query(query): Query<ListTermGridActionsQuery>,
+) -> Json<Vec<CommandDefinition>> {
     let config = state.inner.config.read().await;
-    Json(state.inner.term_grid.actions_for_links(&config.term_grid_links))
+    if let Some(link_id) = query.link_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(link) = config.term_grid_links.iter().find(|l| l.id == link_id) {
+            Json(
+                state
+                    .inner
+                    .term_grid
+                    .actions_for_link(link)
+                    .unwrap_or_default(),
+            )
+        } else {
+            Json(Vec::new())
+        }
+    } else {
+        Json(
+            state
+                .inner
+                .term_grid
+                .actions_for_links(&config.term_grid_links),
+        )
+    }
 }
 
-async fn term_grid_actions_stream(
+async fn list_auto_start(
     State(state): State<AppState>,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    // Same subscribe-then-snapshot ordering as action_runs_stream / pm2_stream.
-    let mut rx = state.inner.term_grid.subscribe();
-    let snapshot = state.inner.term_grid.snapshot_actions().await;
-    let stream = async_stream::stream! {
-        match serde_json::to_string(&snapshot) {
-            Ok(payload) => {
-                let evt = Event::default().event("snapshot").data(payload);
-                yield Ok::<_, axum::Error>(evt);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "term-grid actions stream snapshot serialize failed");
-            }
-        }
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let sse_event = Event::default()
-                        .event("delta")
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "term-grid actions stream broadcast lagged");
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
+) -> Result<Json<Vec<crate::db::AutoStartEntry>>, ApiError> {
+    let entries = state.inner.db.list_auto_start_entries()?;
+    Ok(Json(entries))
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoStartToggleRequest {
+    pub enabled: bool,
+}
+
+async fn set_auto_start(
+    State(state): State<AppState>,
+    Path((target_kind, target_id)): Path<(String, String)>,
+    Json(req): Json<AutoStartToggleRequest>,
+) -> Result<Json<crate::db::AutoStartEntry>, ApiError> {
+    if target_kind != "action" && target_kind != "term_grid" {
+        return Err(ApiError::bad_request(
+            "target_kind must be 'action' or 'term_grid'",
+        ));
+    }
+    state
+        .inner
+        .db
+        .upsert_auto_start_entry(&target_kind, &target_id, req.enabled)?;
+    let entries = state.inner.db.list_auto_start_entries()?;
+    let updated = entries
+        .into_iter()
+        .find(|entry| entry.target_kind == target_kind && entry.target_id == target_id)
+        .ok_or_else(|| ApiError::not_found("auto-start entry missing"))?;
+    Ok(Json(updated))
 }
 
 async fn run_term_grid_action(
@@ -982,16 +1115,72 @@ async fn run_term_grid_action(
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct ActionRunLogsQuery {
+    /// 严格小于此 rfc3339 时间戳的行才返回. None = 从头读 (返回最早历史).
+    /// 前端用 liveLogs 里的最小 created_at 当初值, 严格小于比较保证"已通过
+    /// WS 实时推送看到的行" 不会在历史分页里被重复返回. WS 帧 created_at
+    /// 与 SQLite 落库 created_at 共用同一份字面量 (见 spawn_reader), 即便
+    /// 落库发生在 WS 推送前几微秒, 也不会因时钟误差出现漏掉或重复.
+    #[serde(default)]
+    before_created_at: Option<String>,
+    /// 取 M 行. 默认 200, 上限 5000 防止单次响应过大.
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct ListActionRunsQuery {
     /// Controls how many log events are embedded in each snapshot.
-    /// `"none"` omits `logs` entirely; `"full"` returns every retained event;
-    /// `"summary"` (default) returns at most the trailing `log_lines` events.
+    /// `"none"` (list default) omits `logs` entirely; `"summary"` returns at
+    /// most the trailing `log_lines` events; `"full"` returns every retained
+    /// event. List default changed from `summary` → `none` so a bare
+    /// `/api/action-runs` request stays bounded; detail callers should hit
+    /// `/api/action-runs/:id` for full logs.
     #[serde(default)]
     include_logs: Option<String>,
     /// Override the trailing-line count used by the `"summary"` mode.
     /// Falls back to `settings.terminal_log_list_lines` when absent.
     #[serde(default)]
     log_lines: Option<usize>,
+    /// Pagination cursor for in-memory runs: only return events whose
+    /// `created_at` is strictly older than this RFC3339 timestamp.
+    /// Combined with `log_lines`, returns the trailing `log_lines` events
+    /// whose timestamps fall in `[newer, before_created_at)`. Ignored when
+    /// `include_logs=full`/`none` overrides it.
+    #[serde(default)]
+    before_created_at: Option<String>,
+    /// Pagination cursor for on-disk runs: skip this many total stdout+stderr
+    /// lines from the end before slicing the trailing `log_lines` events.
+    /// Used by the frontend to load progressively older history in chunks.
+    #[serde(default)]
+    before_lines: Option<usize>,
+    /// Optional list of `command_id`s to scope the response to (repeatable
+    /// `?command_id=a&command_id=b`). When supplied (non-empty), the
+    /// underlying SQL `WHERE command_id IN (...)` filter keeps the response
+    /// bounded to the actions the caller currently cares about — used by
+    /// the frontend when only a subset of groups / a single term-grid link
+    /// is active.
+    #[serde(default)]
+    command_ids: Option<Vec<String>>,
+}
+
+/// Parse an RFC3339 `before_created_at` cursor into a `DateTime<Utc>`.
+/// Invalid values fall back to `None` so a bad cursor simply returns the
+/// trailing slice instead of an error.
+fn parse_before_created_at(
+    raw: Option<&str>,
+) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(trimmed)
+        .map_err(|err| anyhow::anyhow!("parsing before_created_at `{trimmed}`: {err}"))?
+        .with_timezone(&chrono::Utc);
+    Ok(Some(parsed))
 }
 
 async fn list_action_runs(
@@ -1008,12 +1197,36 @@ async fn list_action_runs(
         .max(1);
     let resolved_lines = query.log_lines.unwrap_or(default_list_lines).max(1);
     let raw_inclusion = query.include_logs.as_deref();
-    let inclusion = if query.log_lines.is_some() && raw_inclusion.is_none() {
-        crate::action::LogInclusion::Tail(resolved_lines)
-    } else {
-        crate::action::LogInclusion::from_query(raw_inclusion, resolved_lines)
+    // 列表接口默认不带 logs：长日志 run 累积下，单次响应几百 MB，客户端要
+    // 走 GET /api/action-runs/:id?include_logs=full 单独拉详情。
+    // ?include_logs=summary / =full / =none 走显式分支。
+    let inclusion = match raw_inclusion {
+        Some(value) => crate::action::LogInclusion::from_query(Some(value), resolved_lines),
+        None => {
+            if let Some(lines) = query.log_lines {
+                crate::action::LogInclusion::Tail(lines.max(1))
+            } else {
+                crate::action::LogInclusion::None
+            }
+        }
     };
-    Json(state.inner.action_runs.list(inclusion).await)
+    let command_ids = query
+        .command_ids
+        .as_ref()
+        .map(|ids| {
+            ids.iter()
+                .filter(|id| !id.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .filter(|ids| !ids.is_empty());
+    Json(
+        state
+            .inner
+            .action_runs
+            .list(inclusion, command_ids.as_deref())
+            .await,
+    )
 }
 
 async fn get_action_run(
@@ -1036,7 +1249,15 @@ async fn get_action_run(
     } else {
         crate::action::LogInclusion::from_query(raw_inclusion, resolved_lines)
     };
-    Ok(Json(state.inner.action_runs.get(&id, inclusion).await?))
+    let before_created_at =
+        parse_before_created_at(query.before_created_at.as_deref()).map_err(ApiError::from)?;
+    let before_lines = query.before_lines.unwrap_or(0);
+    let snapshot = state
+        .inner
+        .action_runs
+        .get_with_cursor(&id, inclusion, before_created_at, before_lines)
+        .await?;
+    Ok(Json(snapshot))
 }
 
 async fn stop_action_run(
@@ -1053,6 +1274,42 @@ async fn clear_action_run_logs(
     Ok(Json(state.inner.action_runs.clear_logs(&id).await?))
 }
 
+/// 方案 B (PR 3): 分页接口. `GET /api/action-runs/:id/logs?offset=N&limit=M`.
+/// 直接走 `Database::load_run_logs` (OFFSET/LIMIT), 不经过 ActionRunManager,
+/// 因为日志分页是"读 DB"语义, 不需要走运行中的内存逻辑. 既支持已结束
+/// run, 也支持运行中 run (运行中 run 的 chunks 在 spawn_reader 阶段已
+/// 增量落库, 这里读到的是当前已持久化的快照).
+///
+/// 方案 B (PR 5): 分页接口.
+/// `GET /api/action-runs/:id/logs?before_created_at=X&limit=M`.
+/// 直接走 `Database::load_run_logs` (按 created_at 全局时序切片),
+/// 不经过 ActionRunManager, 因为日志分页是"读 DB"语义, 不需要走
+/// 运行中的内存逻辑. 既支持已结束 run, 也支持运行中 run (运行中
+/// run 的 chunks 在 spawn_reader 阶段已增量落库, 这里读到的是
+/// 当前已持久化的快照).
+/// `` `
+/// `before_created_at` 是上界游标 —— 严格小于比较保证前端用
+/// liveLogs.created_at 推进时不会重复拉已收到 WS 帧的行.
+/// None = 从头读 (返回该 run 的最早历史).
+///
+/// 返回结构与前端 `useLogPagination` 协议对齐:
+///   - `total_lines`: 该 run 总行数 (来自 runs_log_meta)
+///   - `has_more`: 是否还有更早历史
+///   - `stdout_lines` / `stderr_lines`: 每项是 RunLogLine (含 seq, created_at, data)
+async fn action_run_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ActionRunLogsQuery>,
+) -> Result<Json<crate::db::RunLogSlice>, ApiError> {
+    let limit = query.limit.unwrap_or(200).clamp(1, 5000);
+    let slice = state
+        .inner
+        .db
+        .load_run_logs(&id, query.before_created_at.as_deref(), limit)
+        .map_err(ApiError::from)?;
+    Ok(Json(slice))
+}
+
 async fn restart_action_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1063,17 +1320,22 @@ async fn restart_action_run(
         .get(&id, crate::action::LogInclusion::Full)
         .await?;
     let action_id = old.meta.action_id.clone();
-    let _ = state.inner.action_runs.stop(&id).await?;
-    for _ in 0..20 {
-        let current = state
-            .inner
-            .action_runs
-            .get(&id, crate::action::LogInclusion::Full)
-            .await?;
-        if current.meta.status != crate::action::ActionRunStatus::Running {
-            break;
+    // 运行中的 run：先 stop 再启动（保持旧行为）。
+    // 已停止/已失败的 run：直接基于同名 action 启动新 run，避免对不在内存的
+    // run 调用 `stop` 报 `unknown action run`。前者负责"重启"，后者负责"再跑一次"。
+    if old.meta.status == crate::action::ActionRunStatus::Running {
+        let _ = state.inner.action_runs.stop(&id).await?;
+        for _ in 0..20 {
+            let current = state
+                .inner
+                .action_runs
+                .get(&id, crate::action::LogInclusion::Full)
+                .await?;
+            if current.meta.status != crate::action::ActionRunStatus::Running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let action = {
         let config = state.inner.config.read().await;
@@ -1101,140 +1363,6 @@ async fn restart_action_run(
     ))
 }
 
-async fn action_run_events(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, ApiError> {
-    let mut rx = state.inner.action_runs.subscribe(&id).await?;
-    let stream = async_stream::stream! {
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let terminal = event
-                        .status
-                        .as_ref()
-                        .is_some_and(crate::action::ActionRunStatus::is_terminal);
-                    let sse_event = Event::default()
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                    if terminal {
-                        break;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Ok(Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    ))
-}
-
-async fn action_runs_stream(
-    State(state): State<AppState>,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    // Per spec-delta (Requirement: 服务端 push snapshot — Scenario: subscribe 与 snapshot 的顺序):
-    // we MUST grab the receiver first, *then* emit the snapshot. The reverse order
-    // would let an event fire between snapshot emission and subscribe, and that
-    // event would be lost because no one was listening yet.
-    let mut rx = state.inner.action_runs.subscribe_all();
-    let snapshot = state
-        .inner
-        .action_runs
-        .list(crate::action::LogInclusion::Full)
-        .await;
-    // 周期性 heartbeat 间隔。1 足够分钟级 UI 刷新且开销低；上限定为 30s 以
-    // 保证秒级进度（如 `已运行 1 分` -> `已运行 2 分`）不会超过 30s 才更新。
-    let heartbeat_interval = Duration::from_secs(5);
-    let stream = async_stream::stream! {
-        // Snapshot frame first — payload mirrors GET /api/action-runs so the
-        // frontend can call setQueryData unchanged.
-        match serde_json::to_string(&snapshot) {
-            Ok(payload) => {
-                let evt = Event::default()
-                    .event("snapshot")
-                    .data(payload);
-                yield Ok::<_, axum::Error>(evt);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "action-runs stream snapshot serialize failed");
-            }
-        }
-
-        // 优先从广播通道接收 delta 事件；每隔 `heartbeat_interval` 拉一次运行
-        // 中 run 的最新 uptime，让前端 "已运行 X" 标签可以实时刷新而不依赖
-        // 本地 setInterval。`tokio::select!` 同时监听两个分支，第一个完成
-        // 即 yield，保持 SSE 顺序。
-        let mut ticker = tokio::time::interval(heartbeat_interval);
-        // `interval` 默认立即触发一次；这里我们不需要这次触发，交给后续
-        // delta 分支收尾。
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-
-        loop {
-            tokio::select! {
-                biased;
-                recv = rx.recv() => {
-                    match recv {
-                        Ok(event) => {
-                            let sse_event = Event::default()
-                                .event("delta")
-                                .json_data(event)
-                                .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
-                            yield Ok::<_, axum::Error>(sse_event);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            // Three-defence layer 1: lagged send — main business is not
-                            // affected, the next snapshot via reconnect will reconcile.
-                            tracing::warn!(skipped, "action-runs stream broadcast lagged");
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                _ = ticker.tick() => {
-                    // 拉取所有 running run 的最新 uptime 并 push 为 delta 帧
-                    // `{ kind: 'running_tick', ... }`。前端通过 kind 判别，
-                    // 直接 merge 到现有 cache（保留 logs 不变）。
-                    let heartbeats = state.inner.action_runs.running_heartbeat().await;
-                    if heartbeats.is_empty() {
-                        continue;
-                    }
-                    for heartbeat in heartbeats {
-                        let payload = serde_json::json!({
-                            "kind": "running_tick",
-                            "run_id": heartbeat.run_id,
-                            "action_id": heartbeat.action_id,
-                            "status": heartbeat.status,
-                            "started_at": heartbeat.started_at,
-                            "finished_at": heartbeat.finished_at,
-                            "uptime_secs": heartbeat.uptime_secs,
-                        });
-                        match serde_json::to_string(&payload) {
-                            Ok(text) => {
-                                let evt = Event::default().event("delta").data(text);
-                                yield Ok::<_, axum::Error>(evt);
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "action-runs heartbeat serialize failed");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
-}
-
 async fn list_pm2_processes(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<crate::pm2::Pm2Process>>, ApiError> {
@@ -1253,7 +1381,11 @@ async fn start_pm2_process(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        state.inner.pm2.process_action(id, Pm2ProcessAction::Start).await?,
+        state
+            .inner
+            .pm2
+            .process_action(id, Pm2ProcessAction::Start)
+            .await?,
     ))
 }
 
@@ -1262,7 +1394,11 @@ async fn stop_pm2_process(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        state.inner.pm2.process_action(id, Pm2ProcessAction::Stop).await?,
+        state
+            .inner
+            .pm2
+            .process_action(id, Pm2ProcessAction::Stop)
+            .await?,
     ))
 }
 
@@ -1271,7 +1407,11 @@ async fn restart_pm2_process(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        state.inner.pm2.process_action(id, Pm2ProcessAction::Restart).await?,
+        state
+            .inner
+            .pm2
+            .process_action(id, Pm2ProcessAction::Restart)
+            .await?,
     ))
 }
 
@@ -1280,7 +1420,11 @@ async fn reload_pm2_process(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        state.inner.pm2.process_action(id, Pm2ProcessAction::Reload).await?,
+        state
+            .inner
+            .pm2
+            .process_action(id, Pm2ProcessAction::Reload)
+            .await?,
     ))
 }
 
@@ -1289,7 +1433,11 @@ async fn delete_pm2_process(
     Path(id): Path<i64>,
 ) -> Result<Json<crate::pm2::Pm2CommandResponse>, ApiError> {
     Ok(Json(
-        state.inner.pm2.process_action(id, Pm2ProcessAction::Delete).await?,
+        state
+            .inner
+            .pm2
+            .process_action(id, Pm2ProcessAction::Delete)
+            .await?,
     ))
 }
 
@@ -1312,58 +1460,18 @@ async fn save_pm2(
     Ok(Json(state.inner.pm2.save().await?))
 }
 
-async fn pm2_processes_stream(
-    State(state): State<AppState>,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    // Mirror of action_runs_stream: subscribe FIRST, then emit snapshot, per
-    // spec-delta scenario 'subscribe 与 snapshot 的顺序' to avoid the lost
-    // event between snapshot emit and subscribe.
-    let mut rx = state.inner.pm2.subscribe();
-    let snapshot = state.inner.pm2.list_processes().await.unwrap_or_default();
-    let stream = async_stream::stream! {
-        match serde_json::to_string(&snapshot) {
-            Ok(payload) => {
-                let evt = Event::default().event("snapshot").data(payload);
-                yield Ok::<_, axum::Error>(evt);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "pm2 stream snapshot serialize failed");
-            }
-        }
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let sse_event = Event::default()
-                        .event("delta")
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "pm2 stream broadcast lagged");
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
-}
-
 async fn pm2_log_events(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, ApiError> {
     let terminal_log_lines = state.inner.config.read().await.settings.terminal_log_lines;
-    Ok(Sse::new(crate::pm2::log_stream(id, terminal_log_lines).await?).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    ))
+    Ok(
+        Sse::new(crate::pm2::log_stream(id, terminal_log_lines).await?).keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        ),
+    )
 }
 
 async fn list_runs(
@@ -1373,61 +1481,12 @@ async fn list_runs(
     let limit = query.limit.clamp(1, 500);
     let configured_log_lines = state.inner.config.read().await.settings.terminal_log_lines;
     let log_lines = effective_log_lines(configured_log_lines, query.log_lines);
-    Ok(Json(
-        state
-            .inner
-            .db
-            .list_runs(query.command_id.as_deref(), limit, log_lines)?,
-    ))
-}
-
-async fn runs_stream(
-    State(state): State<AppState>,
-    Query(query): Query<ListRunsQuery>,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    // Same subscribe-then-snapshot ordering as the other streams. The snapshot
-    // payload mirrors GET /api/runs (limit 200) and honors the same log-line
-    // cap as the regular history query.
-    let mut rx = state.inner.runs.subscribe();
-    let configured_log_lines = state.inner.config.read().await.settings.terminal_log_lines;
-    let log_lines = effective_log_lines(configured_log_lines, query.log_lines);
-    let snapshot = state
-        .inner
-        .db
-        .list_runs(query.command_id.as_deref(), 200, log_lines)
-        .unwrap_or_default();
-    let stream = async_stream::stream! {
-        match serde_json::to_string(&snapshot) {
-            Ok(payload) => {
-                let evt = Event::default().event("snapshot").data(payload);
-                yield Ok::<_, axum::Error>(evt);
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "runs stream snapshot serialize failed");
-            }
-        }
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let sse_event = Event::default()
-                        .event("delta")
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().event("delta").data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "runs stream broadcast lagged");
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
+    let db = state.inner.db.clone();
+    let command_id = query.command_id.clone();
+    let records =
+        tokio::task::spawn_blocking(move || db.list_runs(command_id.as_deref(), limit, log_lines))
+            .await??;
+    Ok(Json(records))
 }
 
 async fn ingest_probe_event(
@@ -1477,35 +1536,6 @@ async fn list_probe_sessions(
     ))
 }
 
-async fn probe_events_stream(
-    State(state): State<AppState>,
-    Query(query): Query<ProbeEventsStreamQuery>,
-) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    let mut rx = state.inner.probe.subscribe();
-    let stream = async_stream::stream! {
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    if !query.matches(&event) {
-                        continue;
-                    }
-                    let sse_event = Event::default()
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    )
-}
-
 async fn create_session(
     State(state): State<AppState>,
     Json(req): Json<CreateSessionRequest>,
@@ -1546,32 +1576,6 @@ async fn delete_session(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     state.inner.sessions.destroy(&id).await?;
     Ok(Json(json!({ "ok": true })))
-}
-
-async fn session_events(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, ApiError> {
-    let mut rx = state.inner.sessions.subscribe(&id).await?;
-    let stream = async_stream::stream! {
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    let sse_event = Event::default()
-                        .json_data(event)
-                        .unwrap_or_else(|_| Event::default().data("{}"));
-                    yield Ok::<_, axum::Error>(sse_event);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    };
-    Ok(Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keepalive"),
-    ))
 }
 
 #[derive(Debug)]
@@ -1622,6 +1626,9 @@ pub(crate) fn action_from_request(
         }
     }
     let existing = existing.cloned();
+    let existing_user_credential_id = existing
+        .as_ref()
+        .and_then(|action| action.user_credential_id.clone());
     Ok(CommandDefinition {
         id,
         name: req.name.trim().to_string(),
@@ -1643,6 +1650,7 @@ pub(crate) fn action_from_request(
         parser: existing
             .map(|action| action.parser)
             .unwrap_or(ParserDefinition::Raw),
+        user_credential_id: existing_user_credential_id.clone(),
     })
 }
 
@@ -1706,9 +1714,347 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+impl From<tokio::task::JoinError> for ApiError {
+    fn from(value: tokio::task::JoinError) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("background task failed: {value}"),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(json!({ "error": self.message }))).into_response()
     }
 }
 
+// =============================================================================
+// User credential management endpoints (POSIX only).
+//
+// These are intentionally platform-gated: on Windows the handlers below
+// are compiled as 404 stubs so the router stays symmetric and the frontend
+// can use the platform field to decide whether to render the UI at all.
+// =============================================================================
+
+#[derive(Debug, Serialize)]
+struct CredentialView {
+    id: String,
+    username: String,
+    display_name: Option<String>,
+    last_verified_at: Option<u64>,
+    /// True iff the underlying credential has a non-empty `password`.
+    /// Always surfaced so the UI can render the eye toggle correctly.
+    password_set: bool,
+}
+
+impl CredentialView {
+    fn from_credential(c: &crate::credentials::Credential) -> Self {
+        Self {
+            id: c.id.clone(),
+            username: c.username.clone(),
+            display_name: c.display_name.clone(),
+            last_verified_at: c.last_verified_at,
+            password_set: !c.password.is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct UsersListResponse {
+    credentials: Vec<CredentialView>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CredentialInput {
+    id: String,
+    username: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+impl CredentialInput {
+    fn into_credential(self, existing_password: Option<String>) -> crate::credentials::Credential {
+        let password = self
+            .password
+            .unwrap_or_else(|| existing_password.unwrap_or_default());
+        crate::credentials::Credential {
+            id: self.id,
+            username: self.username,
+            password,
+            display_name: self.display_name,
+            last_verified_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UsersPutRequest {
+    credentials: Vec<CredentialInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserVerifyRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    password: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PlatformInfo {
+    platform: &'static str,
+    runtime_uid: u32,
+}
+
+#[cfg(unix)]
+async fn get_users(State(state): State<AppState>) -> Result<Json<UsersListResponse>, ApiError> {
+    let guard = state.inner.credentials.read().await;
+    let file = guard.as_ref();
+    let credentials = match file {
+        Some(f) => f
+            .credentials
+            .iter()
+            .map(CredentialView::from_credential)
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok(Json(UsersListResponse { credentials }))
+}
+
+#[cfg(not(unix))]
+async fn get_users() -> Result<Json<UsersListResponse>, ApiError> {
+    Err(ApiError::not_found(
+        "credentials are not supported on this platform",
+    ))
+}
+
+#[cfg(unix)]
+async fn put_users(
+    State(state): State<AppState>,
+    Json(req): Json<UsersPutRequest>,
+) -> Result<Json<UsersListResponse>, ApiError> {
+    // Snapshot the on-file credentials once so the validator can tell
+    // "edit existing entry, keep its password" from "brand new entry,
+    // must supply a password".
+    let (existing_ids, existing_pw) = {
+        let guard = state.inner.credentials.read().await;
+        let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut pws: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        if let Some(file) = guard.as_ref() {
+            for c in &file.credentials {
+                ids.insert(c.id.clone());
+                pws.insert(c.id.clone(), c.password.clone());
+            }
+        }
+        (ids, pws)
+    };
+
+    crate::credentials::validate_credentials(
+        &req.credentials
+            .iter()
+            .map(|c| crate::credentials::Credential {
+                id: c.id.clone(),
+                username: c.username.clone(),
+                password: c.password.clone().unwrap_or_default(),
+                display_name: c.display_name.clone(),
+                last_verified_at: None,
+            })
+            .collect::<Vec<_>>(),
+        &existing_ids,
+    )
+    .map_err(|err| ApiError::bad_request(&err.to_string()))?;
+
+    // `existing_pw` carries the previously stored passwords for any ids
+    // that omitted one in this PUT body — see `CredentialInput::into_credential`.
+
+    let mut new_file = crate::credentials::CredentialsFile {
+        version: crate::credentials::CREDENTIALS_FILE_VERSION,
+        credentials: req
+            .credentials
+            .into_iter()
+            .map(|c| {
+                let existing = existing_pw.get(&c.id).cloned();
+                c.into_credential(existing)
+            })
+            .collect(),
+    };
+    new_file.sanitise_for_update();
+    new_file
+        .save(&state.inner.credentials_path)
+        .map_err(|err| {
+            tracing::warn!(error = %err, "failed to persist credentials file");
+            ApiError::bad_request(&err.to_string())
+        })?;
+
+    let view: Vec<CredentialView> = new_file
+        .credentials
+        .iter()
+        .map(CredentialView::from_credential)
+        .collect();
+    let mut guard = state.inner.credentials.write().await;
+    *guard = Some(new_file);
+    Ok(Json(UsersListResponse { credentials: view }))
+}
+
+#[cfg(not(unix))]
+async fn put_users() -> Result<Json<UsersListResponse>, ApiError> {
+    Err(ApiError::not_found(
+        "credentials are not supported on this platform",
+    ))
+}
+
+#[cfg(unix)]
+async fn delete_user(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut guard = state.inner.credentials.write().await;
+    let file = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::not_found("credentials file not loaded"))?;
+    if !file.remove(&id) {
+        return Err(ApiError::not_found("credential not found"));
+    }
+    file.save(&state.inner.credentials_path).map_err(|err| {
+        tracing::warn!(error = %err, "failed to persist credentials file");
+        ApiError::bad_request(&err.to_string())
+    })?;
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+#[cfg(not(unix))]
+async fn delete_user(
+    _state: State<AppState>,
+    _id: Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Err(ApiError::not_found(
+        "credentials are not supported on this platform",
+    ))
+}
+
+#[cfg(unix)]
+async fn verify_user(
+    State(state): State<AppState>,
+    Json(req): Json<UserVerifyRequest>,
+) -> Result<Json<crate::credentials::VerifyResult>, ApiError> {
+    let (id_for_mark, username) = match (req.id.as_deref(), req.username.as_deref()) {
+        (Some(id), _) => {
+            // Resolve id -> username from the in-memory copy so the client
+            // doesn't need to send both fields.
+            let guard = state.inner.credentials.read().await;
+            let file = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::not_found("credentials file not loaded"))?;
+            let cred = file
+                .find(id)
+                .ok_or_else(|| ApiError::not_found("credential not found"))?;
+            (Some(id.to_string()), cred.username.clone())
+        }
+        (None, Some(user)) => (None, user.to_string()),
+        (None, None) => {
+            return Err(ApiError::bad_request(
+                "verify request requires either `id` or `username`",
+            ))
+        }
+    };
+
+    let result = crate::credentials::verify_credential(&username, &req.password).await;
+
+    if result.ok {
+        if let Some(id) = id_for_mark.as_deref() {
+            let mut guard = state.inner.credentials.write().await;
+            if let Some(file) = guard.as_mut() {
+                file.mark_verified(
+                    id,
+                    result
+                        .verified_at
+                        .unwrap_or_else(crate::credentials::unix_now_secs),
+                );
+                let _ = file.save(&state.inner.credentials_path);
+            }
+        }
+    }
+    Ok(Json(result))
+}
+
+#[cfg(not(unix))]
+async fn verify_user(
+    _state: State<AppState>,
+    _req: Json<UserVerifyRequest>,
+) -> Result<Json<crate::credentials::VerifyResult>, ApiError> {
+    Err(ApiError::not_found(
+        "credentials are not supported on this platform",
+    ))
+}
+
+async fn get_platform(State(state): State<AppState>) -> Json<PlatformInfo> {
+    let (platform, uid) = platform_info(&state);
+    Json(PlatformInfo {
+        platform,
+        runtime_uid: uid,
+    })
+}
+
+#[cfg(unix)]
+fn platform_info(_state: &AppState) -> (&'static str, u32) {
+    let platform = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "unix"
+    };
+    let uid = unsafe { libc::geteuid() } as u32;
+    (platform, uid)
+}
+
+#[cfg(not(unix))]
+fn platform_info(_state: &AppState) -> (&'static str, u32) {
+    ("windows", 0)
+}
+
+// ---------------- Coding Tools: 本地工具 ----------------
+
+async fn list_tools(State(_state): State<AppState>) -> Json<Vec<crate::tools::ToolDescriptor>> {
+    Json(crate::tools::list_tools())
+}
+
+async fn list_listening_ports_handler(
+    State(_state): State<AppState>,
+) -> Result<Json<Vec<crate::tools::ListeningPort>>, ApiError> {
+    match crate::tools::list_listening_ports().await {
+        Ok(entries) => Ok(Json(entries)),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to list listening ports");
+            Err(err.into())
+        }
+    }
+}
+
+async fn stop_listening_process_handler(
+    State(_state): State<AppState>,
+    Path(pid): Path<u32>,
+    Json(req): Json<crate::tools::StopProcessRequest>,
+) -> Result<Json<crate::tools::StopProcessResult>, ApiError> {
+    match crate::tools::stop_process(pid, req).await {
+        Ok(result) => Ok(Json(result)),
+        Err(err) => {
+            tracing::warn!(pid, error = %err, "failed to stop process");
+            Err(err.into())
+        }
+    }
+}
+
+async fn run_sql_query_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::tools::SqlQueryRequest>,
+) -> Result<Json<crate::db::SqlQueryResult>, ApiError> {
+    match crate::tools::run_sql_query(state.inner.db.clone(), req).await {
+        Ok(result) => Ok(Json(result)),
+        Err(err) => Err(err.into()),
+    }
+}

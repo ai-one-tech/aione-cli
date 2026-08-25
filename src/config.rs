@@ -12,6 +12,11 @@ pub struct Paths {
     pub home: PathBuf,
     pub config: PathBuf,
     pub database: PathBuf,
+    /// Path to the credentials file (e.g. `<home>/credentials.json`).
+    /// Holds OS-user credentials used to switch the active user when running
+    /// an Action. Stored separately from `config.yaml` so the file can be
+    /// locked down to mode 0600 without affecting the rest of the config.
+    pub credentials: PathBuf,
 }
 
 impl Paths {
@@ -22,6 +27,7 @@ impl Paths {
         Ok(Self {
             config: config.unwrap_or_else(|| home.join("config.yaml")),
             database: database.unwrap_or_else(|| home.join("aione.sqlite")),
+            credentials: home.join("credentials.json"),
             home,
         })
     }
@@ -32,11 +38,39 @@ pub struct AppConfig {
     #[serde(default)]
     pub auth: AuthConfig,
     #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
     pub settings: AppSettings,
     #[serde(default)]
     pub commands: Vec<CommandDefinition>,
     #[serde(default)]
     pub term_grid_links: Vec<TermGridLink>,
+}
+
+/// Multi-process worker configuration for the `serve` command.
+///
+/// `workers` controls how many OS-level worker processes the master forks
+/// after binding to the listening port via `SO_REUSEPORT`. Each worker
+/// independently runs the full axum startup path so they share no mutable
+/// state. Defaults to 4 to replace ad-hoc external multi-instance launches
+/// (PM2 / shell loops) that historically pinned RSS at ~48 GB.
+/// `worker_stop_grace_secs` bounds the graceful shutdown window when the
+/// master forwards SIGTERM to its workers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_workers")]
+    pub workers: u32,
+    #[serde(default = "default_worker_stop_grace_secs")]
+    pub worker_stop_grace_secs: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            workers: default_workers(),
+            worker_stop_grace_secs: default_worker_stop_grace_secs(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +116,13 @@ pub struct AppSettings {
     /// misleads the frontend UI.
     #[serde(default = "default_runs_reconcile_grace_secs")]
     pub runs_reconcile_grace_secs: u64,
+    /// 跨重启存活：开启后 `action run` 启动的子进程用 `setsid()` /
+    /// `DETACHED_PROCESS` 从 aione-cli 进程组剥离，stdout/stderr 写入
+    /// `<data_dir>/runs/<run_id>.log`，重启后通过 `kill(pid, 0)` 探活
+    /// 重新挂载。关闭时回到旧的"重启即 abandoned"语义。
+    /// 默认 `true`，便于灰度回滚。
+    #[serde(default = "default_runs_detached")]
+    pub runs_detached: bool,
     /// How often the `Pm2Manager` reconcile task runs `pm2 jlist` to detect
     /// processes that were killed or restarted outside of aione-cli. Lower =
     /// faster detection, higher CPU. Default 30s.
@@ -91,6 +132,20 @@ pub struct AppSettings {
     /// `.term-grid/*.tg` files to detect external edits. Default 10s.
     #[serde(default = "default_term_grid_poll_interval_secs")]
     pub term_grid_poll_interval_secs: u64,
+    /// Sampling interval for the diagnostics history ring buffer. Each
+    /// sampler tick records RSS / CPU usage / active task count into the
+    /// rolling buffer served by `GET /api/diagnostics/history`.
+    #[serde(default = "default_sample_interval_secs")]
+    pub sample_interval_secs: u64,
+    /// Maximum number of historical samples retained in memory. Bounded to
+    /// `[1, 10000]` by `load_config`; the sampler drops the oldest entry
+    /// once the buffer is full.
+    #[serde(default = "default_history_capacity")]
+    pub history_capacity: usize,
+    /// 服务启动后延时多久开始执行自启动任务（秒）。给 Web UI / SSE 一个
+    /// 连接窗口，避免 CLI 刚起来就把一堆 action 一起跑掉。
+    #[serde(default = "default_auto_start_delay_secs")]
+    pub auto_start_delay_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -103,8 +158,12 @@ impl Default for AppSettings {
             probe_retention_days: default_probe_retention_days(),
             runs_retention_days: default_runs_retention_days(),
             runs_reconcile_grace_secs: default_runs_reconcile_grace_secs(),
+            runs_detached: default_runs_detached(),
             pm2_poll_interval_secs: default_pm2_poll_interval_secs(),
             term_grid_poll_interval_secs: default_term_grid_poll_interval_secs(),
+            sample_interval_secs: default_sample_interval_secs(),
+            history_capacity: default_history_capacity(),
+            auto_start_delay_secs: default_auto_start_delay_secs(),
         }
     }
 }
@@ -145,6 +204,33 @@ pub fn default_runs_reconcile_grace_secs() -> u64 {
     0
 }
 
+pub fn default_auto_start_delay_secs() -> u64 {
+    3
+}
+
+/// Default worker count for the multi-process server. 4 replaces the ad-hoc
+/// 30-instance launches that pushed the host into swap.
+pub fn default_workers() -> u32 {
+    4
+}
+
+/// Default graceful-shutdown grace window for worker processes.
+pub fn default_worker_stop_grace_secs() -> u64 {
+    10
+}
+
+/// Default sampling interval (seconds) for the diagnostics history ring
+/// buffer.
+pub fn default_sample_interval_secs() -> u64 {
+    5
+}
+
+/// Default capacity of the diagnostics history ring buffer. At 5 s per
+/// sample this covers ~1 hour of history.
+pub fn default_history_capacity() -> usize {
+    720
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthConfig {
     #[serde(default)]
@@ -176,6 +262,13 @@ pub struct CommandDefinition {
     pub params: BTreeMap<String, ParamDefinition>,
     #[serde(default)]
     pub parser: ParserDefinition,
+    /// Optional UUID v4 referencing an entry in the credentials file.
+    /// When set, the spawned Action shell child is switched to that OS user
+    /// identity before exec (POSIX only; ignored on Windows). The
+    /// credential lookup happens at spawn time — see `action::run` and
+    /// `credentials::CredentialsFile`.
+    #[serde(default)]
+    pub user_credential_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,7 +341,20 @@ pub fn load_config(config: Option<PathBuf>) -> anyhow::Result<(Paths, AppConfig)
         .with_context(|| format!("reading config {}", paths.config.display()))?;
     let parsed: AppConfig = serde_yaml::from_str(&content)
         .with_context(|| format!("parsing config {}", paths.config.display()))?;
+    validate_config(&parsed)?;
     Ok((paths, parsed))
+}
+
+fn validate_config(config: &AppConfig) -> anyhow::Result<()> {
+    let workers = config.server.workers;
+    if workers < 1 || workers > 64 {
+        anyhow::bail!("server.workers must be in [1, 64], got {workers}");
+    }
+    let capacity = config.settings.history_capacity;
+    if capacity < 1 || capacity > 10000 {
+        anyhow::bail!("settings.history_capacity must be in [1, 10000], got {capacity}");
+    }
+    Ok(())
 }
 
 pub fn save_config(path: &Path, config: &AppConfig) -> anyhow::Result<()> {
@@ -295,4 +401,8 @@ mod tests {
             vec![PathBuf::from(".env.local")]
         );
     }
+}
+
+pub fn default_runs_detached() -> bool {
+    true
 }

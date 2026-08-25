@@ -61,9 +61,7 @@ fn detect_default_shell() -> PathBuf {
         find_windows_executable("pwsh.exe")
             .or_else(|| find_windows_executable("powershell.exe"))
             .unwrap_or_else(|| {
-                PathBuf::from(
-                    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-                )
+                PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
             })
     } else {
         find_windows_executable("cmd.exe")

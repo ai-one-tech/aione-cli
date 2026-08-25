@@ -9,9 +9,15 @@ export type ActionDefinition = {
   env_file?: string
   env_files?: string[]
   command: string
+  /**
+   * UUID v4 of an entry in the credentials file. When set, the spawned
+   * Action shell child is switched to the OS user described by that
+   * credential before exec (POSIX only). Ignored on Windows.
+   */
+  user_credential_id?: string | null
 }
 
-export type ActionRunStatus = 'running' | 'exited' | 'failed' | 'stopped' | 'abandoned'
+export type ActionRunStatus = 'running' | 'stopping' | 'exited' | 'failed' | 'stopped' | 'abandoned'
 export type ActionStatusFilter = ActionRunStatus | 'not_run'
 export type ActivePanel = 'actions' | 'pm2' | 'probe' | `term-grid:${string}`
 export type ToastTone = 'success' | 'error'
@@ -31,6 +37,15 @@ export type AppSettings = {
   runs_retention_days: number
   pm2_poll_interval_secs: number
   term_grid_poll_interval_secs: number
+  auto_start_delay_secs: number
+}
+
+export type AutoStartEntry = {
+  target_kind: 'action' | 'term_grid'
+  target_id: string
+  enabled: boolean
+  created_at: string
+  updated_at: string
 }
 
 export type ProbeEvent = {
@@ -63,11 +78,15 @@ export type McpInfo = {
 export type ActionRunEvent = {
   run_id: string
   action_id: string
-  kind: 'log' | 'status'
+  kind: 'log' | 'status' | 'created' | 'removed'
   stream: string
   data: string
   status?: ActionRunStatus
   created_at: string
+  /** 已运行秒数(已规范化:任意 kind 的事件帧都可能在 run 处于 running 状态时由服务端 push_event / push_op_event / push_created_event 共享的 compute_uptime_secs 填入,其它状态保持 undefined;后端 skip_serializing_if 会省略该字段)。
+   *  这样 ActionCard 拿到任意一条 running 期间的事件都能立刻把最新秒数同步进 cache。
+   */
+  uptime_secs?: number
 }
 
 export type ActionRun = {
@@ -89,6 +108,14 @@ export type ActionRun = {
   logs?: ActionRunEvent[]
 }
 
+/**
+ * 方案 B (PR 4): 后端 RunRecord 不再携带 stdout / stderr 字段,
+ * 前端 ActionHistoryDialog 也不再读 record.stdout/stderr. 详情日志
+ * 走 `/api/action-runs/:id/logs?offset=N&limit=M` (useLogPagination).
+ *
+ * 这里保留两个字段为可选 + `unknown` 占位, 仅用于兼容老版本后端响应
+ * (如果有缓存的 JSON 反序列化). 新代码不要再读这两个字段.
+ */
 export type ActionHistoryRecord = {
   id: string
   command_id: string
@@ -96,8 +123,10 @@ export type ActionHistoryRecord = {
   group?: string
   rendered_command: string
   cwd?: string
-  stdout: string
-  stderr: string
+  /** @deprecated 后端已删除字段, 仅保留类型占位. */
+  stdout?: unknown
+  /** @deprecated 后端已删除字段, 仅保留类型占位. */
+  stderr?: unknown
   status: number
   state: ActionRunStatus | string
   created_at: string
@@ -132,6 +161,7 @@ export type ActionFormState = {
   envText: string
   envFile: string
   command: string
+  userCredentialId: string
 }
 
 export type TermGridLink = {
@@ -159,6 +189,7 @@ export const emptyForm: ActionFormState = {
   envText: '',
   envFile: '',
   command: '',
+  userCredentialId: '',
 }
 
 export const emptyTermGridLinkForm: TermGridLinkFormState = {
@@ -170,4 +201,39 @@ export const emptyPm2Form: Pm2FormState = {
   namespace: '',
   cwd: '',
   command: '',
+}
+
+// --- User credential types (POSIX only; see backend credentials module) ---
+
+export type CredentialInput = {
+  id: string
+  username: string
+  /** Optional; when omitted in a PUT body the server keeps the existing password. */
+  password?: string
+  display_name?: string | null
+  /** Server-managed; clients should round-trip it but the server always overwrites. */
+  last_verified_at?: number | null
+}
+
+export type Credential = {
+  id: string
+  username: string
+  display_name?: string | null
+  last_verified_at?: number | null
+  password_set: boolean
+}
+
+export type CredentialListResponse = {
+  credentials: Credential[]
+}
+
+export type VerifyResult = {
+  ok: boolean
+  reason: string | null
+  verified_at: number | null
+}
+
+export type PlatformInfo = {
+  platform: 'linux' | 'macos' | 'windows' | 'unix' | 'other'
+  runtime_uid: number
 }

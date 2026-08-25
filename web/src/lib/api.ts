@@ -60,3 +60,99 @@ export function logout() {
 export function mcpInfo(signal?: AbortSignal) {
   return api<McpInfo>('/api/mcp/info', { signal })
 }
+
+// --- User credential management (POSIX only) ---
+
+import type {
+  Credential,
+  CredentialInput,
+  CredentialListResponse,
+  PlatformInfo,
+  VerifyResult,
+} from '../types'
+
+export function listCredentials(signal?: AbortSignal) {
+  return api<CredentialListResponse>('/api/settings/users', { signal })
+}
+
+export function putCredentials(credentials: CredentialInput[]) {
+  return api<CredentialListResponse>('/api/settings/users', {
+    method: 'PUT',
+    body: JSON.stringify({ credentials }),
+  })
+}
+
+export function deleteCredential(id: string) {
+  return api<{ ok: boolean; id: string }>(`/api/settings/users/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+}
+
+export function verifyCredential(body: { id?: string; username?: string; password: string }) {
+  return api<VerifyResult>('/api/settings/users/verify', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function getPlatformInfo(signal?: AbortSignal) {
+  return api<PlatformInfo>('/api/settings/platform', { signal })
+}
+
+// --- Coding Tools: 本地工具 ---
+
+export type LocalToolDescriptor = {
+  id: string
+  name: string
+  description: string
+}
+
+export type ListeningPort = {
+  protocol: 'tcp' | 'udp' | string
+  address: string
+  port: string
+  pid: number
+  process_name: string | null
+  exe_path: string | null
+}
+
+export type StopProcessResult = {
+  pid: number
+  force: boolean
+  stopped: boolean
+  note: string
+}
+
+export function listLocalTools(signal?: AbortSignal) {
+  return api<LocalToolDescriptor[]>('/api/tools', { signal })
+}
+
+export function listListeningPorts(signal?: AbortSignal) {
+  return api<ListeningPort[]>('/api/tools/local-ports/listening', { signal })
+}
+
+export function stopListeningProcess(pid: number, force: boolean) {
+  return api<StopProcessResult>(
+    `/api/tools/local-ports/processes/${encodeURIComponent(String(pid))}/stop`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    },
+  )
+}
+
+export type SqlQueryResult = {
+  columns: string[]
+  rows: Array<Array<string | number | boolean | null>>
+  row_count: number
+  truncated: boolean
+  elapsed_ms: number
+}
+
+export function runSqlQuery(sql: string, signal?: AbortSignal) {
+  return api<SqlQueryResult>('/api/tools/sql-query', {
+    method: 'POST',
+    body: JSON.stringify({ sql }),
+    signal,
+  })
+}
