@@ -215,7 +215,7 @@ export function useLogPagination({
   // stack additional scroll listeners and fire `loadOlder` several
   // times per scroll event.
   const boundElementRef = useRef<HTMLDivElement | null>(null)
-  const boundListenerRef = useRef<(() => void) | null>(null)
+  const boundListenerRef = useRef<((event: Event) => void) | null>(null)
 
   const attach = useCallback(
     (element: HTMLDivElement | null) => {
@@ -269,7 +269,7 @@ export function useLogPagination({
   return { olderLogs, loadingMore, error, hasMore, attach, loadOlder }
 }
 
-type LogEvent = {
+export type LogEvent = {
   kind: string
   stream: string
   data: string

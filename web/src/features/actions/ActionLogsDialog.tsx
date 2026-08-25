@@ -8,6 +8,7 @@ import { Dialog } from '../../components/ui/dialog'
 import { Button } from '../../components/ui/button'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import { useLogPagination } from '../../lib/useLogPagination'
+import type { LogEvent } from '../../lib/useLogPagination'
 import type { ActionDefinition, ActionRun, ActionRunEvent } from '../../types'
 import { useI18n } from '../../i18n'
 
@@ -90,7 +91,7 @@ export function ActionLogsDialog({
     initialBeforeCreatedAt,
     resetKey: clearEpoch,
   })
-  const logs: ActionRunEvent[] = olderLogs.length > 0
+  const logs: (ActionRunEvent | LogEvent)[] = olderLogs.length > 0
     ? [...olderLogs, ...liveLogs.slice(-pageSize)]
     : liveLogs.slice(-pageSize)
   const hasLogs = Boolean(logs.length)

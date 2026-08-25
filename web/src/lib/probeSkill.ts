@@ -42,7 +42,7 @@ export type ProbeIntegrationSection = {
 
 export type ProbeIntegrationEndpoint = {
   id: string
-  method: 'GET' | 'POST'
+  method: 'GET' | 'POST' | 'WS'
   path: string
   summary: string
   auth: string

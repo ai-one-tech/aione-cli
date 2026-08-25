@@ -19,6 +19,7 @@ import { statusTone } from '../../lib/actions'
 import { formatDuration } from '../../lib/duration'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import { useLogPagination } from '../../lib/useLogPagination'
+import type { LogEvent } from '../../lib/useLogPagination'
 import type { ActionDefinition, ActionRun, ActionRunEvent } from '../../types'
 import { statusLabel, useI18n } from '../../i18n'
 
@@ -116,7 +117,7 @@ export function ActionCard({
   // Compose the visible list: older prepended rows (chronologically
   // earlier) + the live tail (chronologically later). Live tail is
   // capped at logLineLimit so we slice it after splicing.
-  const logs: ActionRunEvent[] = olderLogs.length > 0
+  const logs: (ActionRunEvent | LogEvent)[] = olderLogs.length > 0
     ? [...olderLogs, ...liveLogs.slice(-pageSize)]
     : liveLogs.slice(-pageSize)
   // 服务端在 snapshot / heartbeat / log / status 帧里都携带当下 uptime_secs

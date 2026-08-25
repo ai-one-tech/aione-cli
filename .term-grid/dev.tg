@@ -44,8 +44,8 @@ layout:
     - 50
   cols: 2
   rowHeights:
-    - 80.31589526027147
-    - 19.68410473972853
+    - 46.79130509633705
+    - 53.20869490366296
   rows: 2
 maxOutputLines: 5000
 mergedCells: []
