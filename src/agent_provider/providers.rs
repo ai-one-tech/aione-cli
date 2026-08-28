@@ -3,12 +3,10 @@
 //! Provider 是"上游 LLM 服务"的抽象：拥有 name / protocol / base_url / api_key，
 //! 1 个 Provider 可被多个 agent 绑定。
 //!
-//! 本文件的全部公开 API（[`list_providers`] / [`get_provider`] / [`create_provider`] /
+//! 本文件的公开 API（[`list_providers`] / [`get_provider`] / [`create_provider`] /
 //! [`update_provider`] / [`delete_provider`]）将在后续任务（HTTP API、agent 绑定、
-//! 一键切换 Provider）中接入生产路径；当前仅单元测试引用，因此整体加
-//! `#[allow(dead_code)]` 抑制 rustc 噪声。
-
-#![allow(dead_code)]
+//! 一键切换 Provider）中接入生产路径；当前仅单元测试引用，每个函数单独标
+//! `#[allow(dead_code)]` 以抑制 rustc 噪声。
 
 use crate::db::Database;
 use serde::{Deserialize, Serialize};
@@ -76,30 +74,37 @@ pub struct UpdateProvider {
     pub notes: Option<String>,
 }
 
+// --- helpers ---
+
+/// 从 `ap_providers` 行解码 `Provider`，集中处理 9 字段映射和 `Protocol::parse` 提升。
+fn map_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provider> {
+    let protocol: String = row.get(2)?;
+    let protocol = Protocol::parse(&protocol).map_err(|e| {
+        let msg = format!("invalid protocol in ap_providers row: {e}");
+        rusqlite::Error::ToSqlConversionFailure(msg.into())
+    })?;
+    Ok(Provider {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        protocol,
+        base_url: row.get(3)?,
+        api_key: row.get(4)?,
+        website: row.get(5)?,
+        notes: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+// Wired in Task 11: HTTP API layer.
+#[allow(dead_code)]
 pub fn list_providers(db: &Database) -> anyhow::Result<Vec<Provider>> {
     let conn = db.conn()?;
     let mut stmt = conn.prepare(
         "select id, name, protocol, base_url, api_key, website, notes, created_at, updated_at \
-         from ap_providers order by created_at asc",
+         from ap_providers order by created_at desc",
     )?;
-    let rows = stmt.query_map([], |r| {
-        let protocol: String = r.get(2)?;
-        let protocol = Protocol::parse(&protocol).map_err(|e| {
-            let msg = format!("invalid protocol in ap_providers row: {e}");
-            rusqlite::Error::ToSqlConversionFailure(msg.into())
-        })?;
-        Ok(Provider {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            protocol,
-            base_url: r.get(3)?,
-            api_key: r.get(4)?,
-            website: r.get(5)?,
-            notes: r.get(6)?,
-            created_at: r.get(7)?,
-            updated_at: r.get(8)?,
-        })
-    })?;
+    let rows = stmt.query_map([], map_provider)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
@@ -107,34 +112,21 @@ pub fn list_providers(db: &Database) -> anyhow::Result<Vec<Provider>> {
     Ok(out)
 }
 
+// Wired in Task 11: HTTP API layer.
+#[allow(dead_code)]
 pub fn get_provider(db: &Database, id: &str) -> anyhow::Result<Provider> {
     let conn = db.conn()?;
     conn.query_row(
         "select id, name, protocol, base_url, api_key, website, notes, created_at, updated_at \
          from ap_providers where id = ?1",
         [id],
-        |r| {
-            let protocol: String = r.get(2)?;
-            let protocol = Protocol::parse(&protocol).map_err(|e| {
-                let msg = format!("invalid protocol in ap_providers row: {e}");
-                rusqlite::Error::ToSqlConversionFailure(msg.into())
-            })?;
-            Ok(Provider {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                protocol,
-                base_url: r.get(3)?,
-                api_key: r.get(4)?,
-                website: r.get(5)?,
-                notes: r.get(6)?,
-                created_at: r.get(7)?,
-                updated_at: r.get(8)?,
-            })
-        },
+        map_provider,
     )
     .map_err(Into::into)
 }
 
+// Wired in Task 11: HTTP API layer.
+#[allow(dead_code)]
 pub fn create_provider(db: &Database, new: NewProvider) -> anyhow::Result<Provider> {
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
@@ -156,6 +148,8 @@ pub fn create_provider(db: &Database, new: NewProvider) -> anyhow::Result<Provid
     get_provider(db, &id)
 }
 
+// Wired in Task 11: HTTP API layer.
+#[allow(dead_code)]
 pub fn update_provider(db: &Database, id: &str, patch: UpdateProvider) -> anyhow::Result<Provider> {
     let now = chrono::Utc::now().to_rfc3339();
     let conn = db.conn()?;
@@ -172,7 +166,7 @@ pub fn update_provider(db: &Database, id: &str, patch: UpdateProvider) -> anyhow
     push_opt!("name", patch.name.clone());
     if let Some(p) = &patch.protocol {
         sets.push("protocol = ?");
-        values.push(Box::new(Protocol::parse(p)?.as_str().to_string()));
+        values.push(Box::new(Protocol::parse(p)?.as_str()));
     }
     push_opt!("base_url", patch.base_url.clone());
     push_opt!("api_key", patch.api_key.clone());
@@ -192,6 +186,8 @@ pub fn update_provider(db: &Database, id: &str, patch: UpdateProvider) -> anyhow
     get_provider(db, id)
 }
 
+// Wired in Task 11: HTTP API layer.
+#[allow(dead_code)]
 pub fn delete_provider(db: &Database, id: &str) -> anyhow::Result<()> {
     let conn = db.conn()?;
     conn.execute("delete from ap_providers where id = ?1", [id])?;
@@ -202,7 +198,7 @@ pub fn delete_provider(db: &Database, id: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    fn db() -> (tempfile::TempDir, Database) {
+    fn test_db() -> (tempfile::TempDir, Database) {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
         (dir, db)
@@ -210,7 +206,7 @@ mod tests {
 
     #[test]
     fn create_and_get_provider_round_trip() {
-        let (_d, db) = db();
+        let (_d, db) = test_db();
         let p = create_provider(
             &db,
             NewProvider {
@@ -234,7 +230,7 @@ mod tests {
 
     #[test]
     fn update_provider_patches_fields() {
-        let (_d, db) = db();
+        let (_d, db) = test_db();
         let p = create_provider(
             &db,
             NewProvider {
@@ -264,7 +260,7 @@ mod tests {
 
     #[test]
     fn delete_provider_removes_row() {
-        let (_d, db) = db();
+        let (_d, db) = test_db();
         let p = create_provider(
             &db,
             NewProvider {
