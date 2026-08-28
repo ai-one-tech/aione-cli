@@ -1106,16 +1106,25 @@ impl ActionRunManager {
         } else {
             // 仅磁盘分支: clear_run_logs_v2 已经清空了 `run_log_chunks`,
             // 这里读到的 log_slice 必为空, snapshot 的 logs 自然为空.
-            // 该 run 已不在内存，没有 sender 可用 broadcast；前端 onSuccess
-            // 已经能拿到这个 snapshot（status 为终端态、logs 为空），所以
-            // 这里不需要额外推 op_logs_cleared 帧。
+            // 该 run 已不在内存，没有 ManagedActionRun sender 可用 broadcast；
+            // 但前端依赖 WS 的 op_logs_cleared 事件来清空日志 UI，
+            // 所以这里用 ActionRunManager 的 all_sender 广播事件。
             let record = on_disk.expect("checked above");
             let log_slice = self.db.load_run_logs(&record.id, None, 1)?;
-            Ok(snapshot_from_record(
-                &record,
-                LogInclusion::Full,
-                &log_slice,
-            ))
+            let snapshot = snapshot_from_record(&record, LogInclusion::Full, &log_slice);
+            // 为已停止的 run 也广播 op_logs_cleared 事件，确保前端 UI 同步。
+            let event = ActionRunEvent {
+                run_id: record.id.clone(),
+                action_id: record.command_id.clone(),
+                kind: "op_logs_cleared".to_string(),
+                stream: String::new(),
+                data: String::new(),
+                status: Some(parse_status(&record.state)),
+                created_at: Utc::now(),
+                uptime_secs: None,
+            };
+            let _ = self.all_sender.send(event);
+            Ok(snapshot)
         }
     }
 

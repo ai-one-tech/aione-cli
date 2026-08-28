@@ -28,7 +28,7 @@ cells:
     order: 3
     title: package:linux
   - command:
-      default: cargo update
+      default: cargo check
     cwd: .
     delay: 0
     env: {}
