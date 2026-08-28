@@ -55,7 +55,16 @@ where
             let tx = event_tx.clone();
             let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
                 if let Ok(event) = res {
-                    if event.paths.iter().any(|p| p == &target) {
+                    // The Linux inotify backend's default watch mask
+                    // includes OPEN/CLOSE(NOWRITE) — i.e. `drain`'s own
+                    // read-only `File::open` of this same path is itself
+                    // an event. Forwarding those unfiltered turned this
+                    // into a self-sustaining feedback loop (open to read →
+                    // OPEN event → wake up → open to read → ...) that
+                    // spins as fast as the scheduler allows instead of
+                    // waiting for real content changes. Only forward
+                    // events that mean the file's content actually moved.
+                    if !event.kind.is_access() && event.paths.iter().any(|p| p == &target) {
                         let _ = tx.send(());
                     }
                 }

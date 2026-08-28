@@ -131,8 +131,8 @@ impl ProbeEventManager {
                 tokio::time::interval(std::time::Duration::from_secs(interval_secs.max(1)));
             ticker.tick().await; // skip immediate fire
             loop {
-                let started = std::time::Instant::now();
                 ticker.tick().await;
+                let started = std::time::Instant::now();
                 match db.delete_probe_events_older_than(retention_days) {
                     Ok(n) => {
                         if n > 0 {

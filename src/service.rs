@@ -212,6 +212,7 @@ EnvironmentFile=-{environment_file}
 ExecStart={exec_start}
 Restart=on-failure
 RestartSec=2
+KillMode=process
 
 [Install]
 WantedBy=default.target
@@ -251,6 +252,32 @@ WantedBy=default.target
             assert_eq!(
                 systemd_escape_arg(Path::new("/tmp/aione cli").as_os_str()),
                 "'/tmp/aione cli'"
+            );
+        }
+
+        /// 回归测试：unit 文件必须显式声明 `KillMode=process`，否则
+        /// `systemctl --user stop`（`aione-cli stop`/`uninstall` 都会触发）
+        /// 默认走 `KillMode=control-group`，把 cgroup 里所有子孙进程一并
+        /// 杀掉——包括通过 `setsid()` 脱离会话的 action run 子进程和 pm2
+        /// 守护进程/被管理进程，即使它们本意是"跨重启存活"。已用真实
+        /// systemd --user 服务实测确认：缺省 KillMode 会杀掉 setsid 出去
+        /// 的子进程，加上 `KillMode=process` 后子进程能在 stop 后存活。
+        #[test]
+        fn service_file_sets_kill_mode_process_so_stop_does_not_kill_child_processes() {
+            let options = ServiceInstallOptions {
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+                config: None,
+                database: None,
+                auth_token: None,
+            };
+            let content = service_file_content(&options).unwrap();
+            assert!(
+                content.contains("KillMode=process"),
+                "unit file must set KillMode=process, otherwise `systemctl stop` \
+                 (systemd default KillMode=control-group) kills every process in \
+                 the service's cgroup, including detached action-run children and \
+                 the pm2 daemon/managed processes:\n{content}"
             );
         }
     }

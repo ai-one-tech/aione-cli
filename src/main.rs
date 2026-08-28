@@ -213,12 +213,48 @@ async fn serve(
     }
     let auth_token = resolve_auth_token(auth_token);
     let printed_auth_token = auth_token.clone();
-    // Clone the args we are about to hand to AppState::new so we still
-    // own a copy for the run_master fork branch below.
-    let config_for_master = config.clone();
-    let database_for_master = database.clone();
-    let auth_token_for_master = auth_token.clone();
+
+    // ---- Multi-worker fork decision -------------------------------------
+    //
+    // Resolve `server.workers` from a cheap config read (no DB open, no
+    // background tasks spawned) so the master can fork its workers *before*
+    // paying for a full `AppState::new()`. The master itself never serves
+    // HTTP requests and must not end up running its own copy of the
+    // pm2/term-grid/probe/sampler background pollers — that used to happen
+    // because `AppState::new()` ran unconditionally ahead of this decision.
+    let is_child = std::env::var_os("AIONE_WORKER_CHILD").is_some();
+    let (_, precheck_config) = config::load_config(config.clone())?;
+    let (workers_source, workers_value) = match workers_override {
+        Some(n) => ("--workers", n),
+        None => ("config", precheck_config.server.workers),
+    };
+    println!(
+        "aione-cli workers: {} (from {})",
+        workers_value, workers_source
+    );
+    if workers_value > 1 && !is_child {
+        return run_master(
+            host,
+            port,
+            config,
+            database,
+            auth_token,
+            workers_value,
+            precheck_config.server.worker_stop_grace_secs,
+        )
+        .await;
+    }
+    if is_child {
+        eprintln!(
+            "aione-cli worker child process started (pid {})",
+            std::process::id()
+        );
+    }
+
     let state = api::AppState::new(config, database, auth_token).await?;
+    if let Some(n) = workers_override {
+        state.inner.config.write().await.server.workers = n;
+    }
     // Startup check: if the credentials file is present, the service MUST be
     // running as root. Spawning an Action child as a different uid is only
     // possible for a privileged parent. We deliberately panic (not warn)
@@ -227,23 +263,6 @@ async fn serve(
     // the kind of surprise operators should see immediately.
     enforce_credentials_root_requirement(&state);
     load_credentials_into_state(&state).await;
-    // Apply CLI override for server.workers, then log the resolved value
-    // plus its source so operators can tell where the worker count came
-    // from without re-reading the YAML.
-    let (workers_source, workers_value) = match workers_override {
-        Some(n) => {
-            state.inner.config.write().await.server.workers = n;
-            ("--workers", n)
-        }
-        None => {
-            let n = state.inner.config.read().await.server.workers;
-            ("config", n)
-        }
-    };
-    println!(
-        "aione-cli workers: {} (from {})",
-        workers_value, workers_source
-    );
     // Startup orphan reconciler: a hard service restart (panic / OOM /
     // SIGKILL) can leave `runs` rows in `state='running'` because
     // `finish_run` never had a chance to record a terminal status. Mark
@@ -448,48 +467,13 @@ async fn serve(
         }
     });
 
-    // ---- Multi-worker fork decision -------------------------------------
-    //
-    // When `server.workers > 1` and we are not already a forked child,
-    // this process becomes the master: it forks N-1 worker subprocesses
-    // (each of which re-enters `serve()` with `AIONE_WORKER_CHILD=1`) and
-    // then supervises them. The master itself never serves HTTP requests.
-    let worker_count = workers_value;
-    let is_child = std::env::var_os("AIONE_WORKER_CHILD").is_some();
-    if worker_count > 1 && !is_child {
-        // Clone the path-ish args we have already moved into AppState so
-        // the master can re-spawn workers with the same overrides.
-        return run_master(
-            host,
-            port,
-            config_for_master,
-            database_for_master,
-            auth_token_for_master,
-            worker_count,
-            state
-                .inner
-                .config
-                .read()
-                .await
-                .server
-                .worker_stop_grace_secs,
-        )
-        .await;
-    }
-    if is_child {
-        eprintln!(
-            "aione-cli worker child process started (pid {})",
-            std::process::id()
-        );
-    }
-
     let app = api::router(state).layer(TraceLayer::new_for_http());
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     // SO_REUSEPORT lets every worker bind the same address simultaneously;
     // the kernel load-balances new connections across them.
     let std_listener = match reuseport::build_reuseport_listener(addr) {
         Ok(l) => l,
-        Err(err) if worker_count > 1 => {
+        Err(err) if workers_value > 1 => {
             tracing::warn!(
                 error = %err,
                 "SO_REUSEPORT bind failed; first worker wins, others will hit EADDRINUSE"

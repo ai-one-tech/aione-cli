@@ -208,10 +208,12 @@ pub fn default_auto_start_delay_secs() -> u64 {
     3
 }
 
-/// Default worker count for the multi-process server. 4 replaces the ad-hoc
-/// 30-instance launches that pushed the host into swap.
+/// Default worker count for the multi-process server. Single-process by
+/// default — each additional worker is a full copy of the app (own tokio
+/// runtime + its own pm2/term-grid/probe/sampler polling loops), so bump
+/// this only when you actually need multi-process HTTP fan-out.
 pub fn default_workers() -> u32 {
-    4
+    1
 }
 
 /// Default graceful-shutdown grace window for worker processes.

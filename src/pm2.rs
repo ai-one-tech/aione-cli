@@ -180,8 +180,8 @@ impl Pm2Manager {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.tick().await; // skip the immediate fire (already synced above)
             loop {
-                let tick_started = std::time::Instant::now();
                 ticker.tick().await;
+                let tick_started = std::time::Instant::now();
                 match Self::run_jlist_static().await {
                     Ok(processes) => {
                         let mut cache_write = cache.write().await;

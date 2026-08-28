@@ -110,8 +110,8 @@ impl TermGridManager {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.tick().await; // skip immediate fire
             loop {
-                let started = std::time::Instant::now();
                 ticker.tick().await;
+                let started = std::time::Instant::now();
                 let links = config.read().await.term_grid_links.clone();
                 for link in &links {
                     let actions = match Self::read_actions_static(link) {

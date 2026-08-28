@@ -36,17 +36,31 @@ cells:
     id: cell-1-1
     order: 4
     title: update lock
+  - command:
+      default: |-
+        chmod +x ./aione-cli
+        ./aione-cli start
+    cwd: ./target/x86_64-unknown-linux-gnu/release
+    delay: 0
+    env: {}
+    envFiles: []
+    id: cell-2-0
+    order: 5
+    title: "build: start"
+  - command:
+      default: ./aione-cli stop
+    cwd: ./target/x86_64-unknown-linux-gnu/release
+    delay: 0
+    env: {}
+    envFiles: []
+    id: cell-2-1
+    order: 6
+    title: "build: stop"
 initialDelay: 2000
 language: zh
 layout:
-  colWidths:
-    - 50
-    - 50
   cols: 2
-  rowHeights:
-    - 46.79130509633705
-    - 53.20869490366296
-  rows: 2
+  rows: 3
 maxOutputLines: 5000
 mergedCells: []
 name: default
