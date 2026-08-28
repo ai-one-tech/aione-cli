@@ -137,7 +137,9 @@ export interface Installation {
   agent_id: string
   kind: 'install' | 'upgrade'
   action_run_id: string | null
-  status: 'running' | 'success' | 'failed'
+  // Status transition ('running' → 'success' | 'failed') is out of scope for this PR.
+  // Rust only writes 'running'; the final status is set by the action_runs system externally.
+  status: 'running'
   started_at: string
   finished_at: string | null
 }
