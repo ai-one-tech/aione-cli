@@ -259,6 +259,11 @@ async fn serve(
     // 启动 agent_provider 定时备份 + 清理
     {
         let db = state.inner.db.clone();
+        // Seed the builtin agent registry on startup. Idempotent
+        // (insert ... on conflict do update).
+        if let Err(err) = crate::agent_provider::agents::sync_registry_to_db(&db) {
+            tracing::warn!(error = %err, "failed to sync agent registry on startup");
+        }
         // Task 1 fix: cleanup_old_backups is a free function in
         // `agent_provider::backups` (the `AgentProviderDb` trait was removed).
         crate::agent_provider::backups::cleanup_old_backups(&db).ok();
