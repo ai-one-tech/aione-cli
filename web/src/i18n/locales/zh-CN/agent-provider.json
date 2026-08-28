@@ -29,11 +29,17 @@
       "installed": "已安装",
       "notInstalled": "未安装"
     },
+    "mappings": {
+      "add": "+ 新增映射",
+      "sourceModel": "源模型",
+      "targetModel": "目标模型"
+    },
     "binding": {
       "title": "当前绑定",
       "switch": "一键切换",
       "selectProvider": "选择提供商",
-      "selectModel": "选择默认模型"
+      "selectModel": "选择默认模型",
+      "applied": "切换完成，已落盘："
     },
     "backups": {
       "title": "备份历史",
@@ -43,6 +49,7 @@
     },
     "common": {
       "save": "保存",
+      "reset": "重置",
       "cancel": "取消",
       "delete": "删除",
       "loading": "加载中",
