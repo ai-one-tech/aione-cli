@@ -104,7 +104,7 @@ SQLite 是 Source of Truth；文件系统是 Derived（每次 apply 时由 db �
   - `current_binding_renders(db)`：重算所有 binding 当前应渲染的内容
   - 对每个 (agent_id, role, format, content) 调
     `record_backup(reason='scheduled')`，同样走同日幂等。
-- **清理**：启动期 `AgentProviderDb::cleanup_old_backups()` 删除
+- **清理**：启动期 `agent_provider::backups::cleanup_old_backups()` 删除
   `created_at < now - 30 days` 的记录。SQL 用 Rust 端 `to_rfc3339()` 算好
   截止时间传入，与生产代码写入的时间戳格式一致，避免跨格式比较陷阱。
 
