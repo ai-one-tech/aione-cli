@@ -178,6 +178,96 @@ create table if not exists runs_log_meta (
     stderr_tail       text not null default '',
     updated_at        text not null default ''
 );
+
+-- ---------------------------------------------------------------------------
+-- agent_provider module
+-- ---------------------------------------------------------------------------
+
+create table if not exists ap_agents (
+    id text primary key,
+    display_name text not null,
+    kind text not null,
+    binary_name text not null,
+    version_arg text not null default '--version',
+    website text,
+    created_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+create table if not exists ap_agent_configs (
+    id text primary key,
+    agent_id text not null references ap_agents(id) on delete cascade,
+    role text not null,
+    format text not null,
+    content text not null,
+    content_hash text not null,
+    version integer not null default 1,
+    updated_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    unique (agent_id, role)
+);
+create index if not exists idx_ap_agent_configs_agent on ap_agent_configs(agent_id);
+
+create table if not exists ap_providers (
+    id text primary key,
+    name text not null,
+    protocol text not null,
+    base_url text not null,
+    api_key text not null default '',
+    website text,
+    notes text,
+    created_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+create table if not exists ap_provider_models (
+    id text primary key,
+    provider_id text not null references ap_providers(id) on delete cascade,
+    model_id text not null,
+    label text,
+    enabled integer not null default 1,
+    last_seen_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    unique (provider_id, model_id)
+);
+create index if not exists idx_ap_provider_models_provider on ap_provider_models(provider_id);
+
+create table if not exists ap_agent_provider_bindings (
+    agent_id text primary key references ap_agents(id) on delete cascade,
+    provider_id text not null references ap_providers(id) on delete restrict,
+    default_model_id text not null,
+    updated_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+create table if not exists ap_agent_model_mappings (
+    id text primary key,
+    agent_id text not null references ap_agents(id) on delete cascade,
+    source_model text not null,
+    target_model text not null,
+    extra_params text,
+    unique (agent_id, source_model)
+);
+
+create table if not exists ap_config_backups (
+    id text primary key,
+    agent_id text not null references ap_agents(id) on delete cascade,
+    role text not null,
+    format text not null,
+    content text not null,
+    content_hash text not null,
+    reason text not null,
+    created_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+create index if not exists idx_ap_config_backups_lookup
+    on ap_config_backups(agent_id, role, created_at desc);
+
+create table if not exists ap_installations (
+    id text primary key,
+    agent_id text not null references ap_agents(id) on delete cascade,
+    kind text not null,
+    action_run_id text,
+    status text not null,
+    started_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    finished_at text
+);
 "#;
 
 /// Build the SQLite connection pool. WAL is enabled per-connection

@@ -1,4 +1,5 @@
 mod action;
+mod agent_provider;
 mod api;
 mod command;
 mod config;
