@@ -8,6 +8,7 @@ description = "Local-first CLI/session manager with a Web UI"
 [dependencies]
 anyhow = "1"
 async-stream = "0.3"
+async-trait = "0.1"
 axum = { version = "0.7", features = ["macros", "ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
