@@ -227,11 +227,20 @@ export function App() {
         }
         switch (kind) {
           case 'status':
-            // 生命周期变更 — 失效对应 scope，让 React Query 自动重拉。
-            // 同时把状态 / uptime_secs 合并进 cache,避免依赖下次 snapshot 才能
-            // 反映最新的 running 秒数（旧实现：status 帧从不携带 uptime，前端靠
-            // snapshot 才能刷新"已运行 X",本次改造后服务端 push_event 会把当下
-            // 秒数写进事件帧）。
+            // 生命周期变更 — 把状态 / uptime_secs 合并进 cache,避免依赖下次
+            // snapshot 才能反映最新的 running 秒数（旧实现：status 帧从不携带
+            // uptime，前端靠 snapshot 才能刷新"已运行 X",本次改造后服务端
+            // push_event 会把当下秒数写进事件帧）。
+            //
+            // 之前这里额外调用过 invalidateQueries(['action-runs'])"失效对应
+            // scope 让 React Query 自动重拉"，但列表接口默认 include_logs=none，
+            // 重拉结果会把这个 scope 下**所有** run（不只是状态变化的这一个）
+            // 缓存里刚累积的实时日志整体替换成 undefined —— 对一个跑了几秒就
+            // 被点停止的 run，表现为"点停止，日志立刻被清空"。exit_code /
+            // finished_at 这两个 WS 帧不携带、真正需要靠 invalidate 才能刷新
+            // 的字段，在 ActionCard / ActionLogsDialog 里都没有被读取（只有
+            // 独立拉取数据的 ActionHistoryDialog 用到），所以直接去掉这次
+            // invalidate 是安全的。
             if (runId) {
               writeAll((list) =>
                 list.map((run) => {
@@ -244,7 +253,6 @@ export function App() {
                 }),
               )
             }
-            void queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
             break
           case 'log': {
             // Append a single stdout/stderr line to the cached run. Immutably
@@ -1002,8 +1010,14 @@ export function App() {
       // 依赖子进程真正终结带来的 status=stopped 帧。
       const next: ActionRun = { ...snapshot, status: 'stopping' as ActionRun['status'] }
       upsertRunByIdInCache(queryClient, next, [runsQueryKeyValue])
-      // 兜底：等子进程真正终结后 invalidate 一次，确保 status 字段被权威值覆盖。
-      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
+      // 之前这里还有一次「兜底」invalidateQueries(['action-runs'])，等子进程
+      // 真正终结后重拉一次确保 status 字段被权威值覆盖。但这个 invalidate 几
+      // 乎是与本次 stop 点击同时触发的（onSuccess 里同步调用，不等 WS）,
+      // 列表接口默认 include_logs=none, 重拉结果会把 `next` 刚写进 cache 的
+      // 完整 logs（上面这次 stop 请求的响应本身就是 LogInclusion::Full）整体
+      // 替换成 undefined —— 这正是"点了停止、日志立刻被清空"的直接触发点。
+      // 真正的终态 status 会由 WS 的 'status' 事件另行合并进 cache（见上面
+      // useRealtimeTopic 的 delta 处理），不需要在这里再重拉一次整张列表。
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.stopFailed'))
@@ -1469,6 +1483,32 @@ export function App() {
     setForm(formFromAction(action))
   }
 
+  // 把 ActionCard 上展示的 cwd / env / env_file 字段值复制到剪贴板并 toast 提示。
+  // - env 复制为 KEY=VALUE 换行拼成的字符串（与 ActionFormDialog textarea 兼容）。
+  // - env_file 复制所有 path, 用换行分隔。
+  // - 复制失败（如无权限）时弹 error toast, 不静默。
+  async function copyField(action: ActionDefinition, field: 'cwd' | 'env' | 'env_file') {
+    let value = ''
+    if (field === 'cwd') {
+      value = action.cwd ?? ''
+    } else if (field === 'env') {
+      value = Object.entries(action.env ?? {})
+        .map(([key, val]) => `${key}=${val}`)
+        .join('\n')
+    } else {
+      value = [action.env_file, ...(action.env_files ?? [])]
+        .filter((path): path is string => Boolean(path))
+        .join('\n')
+    }
+    const label = t(`action.copyField.${field}`)
+    try {
+      await navigator.clipboard.writeText(value)
+      showToast('success', t('action.copyField.copied', { field: label }))
+    } catch (error) {
+      showToast('error', (error as Error)?.message ?? String(error))
+    }
+  }
+
   function submitForm(event: React.FormEvent) {
     event.preventDefault()
     setError(null)
@@ -1750,6 +1790,7 @@ export function App() {
               if (run) setSelectedRunId(run.id)
             }}
             onEditAction={openEdit}
+            onCopyField={copyField}
             onViewAction={setViewingAction}
             onDeleteAction={(action) => {
               setError(null)
@@ -1866,6 +1907,7 @@ export function App() {
               if (run) setSelectedRunId(run.id)
             }}
             onEditAction={() => undefined}
+            onCopyField={copyField}
             onViewAction={setViewingAction}
             onDeleteAction={() => undefined}
             onRunAction={(actionId) => runMutation.mutate(actionId)}

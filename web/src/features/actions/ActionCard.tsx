@@ -31,6 +31,7 @@ export function ActionCard({
   clearLogsPending,
   logLineLimit,
   onSelect,
+  onCopyField,
   onEdit,
   onView,
   onDelete,
@@ -51,6 +52,7 @@ export function ActionCard({
   clearLogsPending: boolean
   logLineLimit: number
   onSelect: (action: ActionDefinition, run?: ActionRun) => void
+  onCopyField: (action: ActionDefinition, field: 'cwd' | 'env' | 'env_file') => void
   onEdit: (action: ActionDefinition) => void
   onView: (action: ActionDefinition) => void
   onDelete: (action: ActionDefinition) => void
@@ -223,6 +225,7 @@ export function ActionCard({
           className="absolute right-1 top-1 h-8 w-8 px-0"
           onClick={(event) => {
             event.stopPropagation()
+            console.log('action.command', action.command)
             void navigator.clipboard?.writeText(action.command)
           }}
           aria-label={t('action.copyCommand')}
@@ -232,9 +235,54 @@ export function ActionCard({
         </Button>
       </div>
       <div className="grid shrink-0 gap-1 text-xs text-muted-foreground sm:grid-cols-2">
-        <p className="truncate" title={action.cwd || '-'}>cwd: {action.cwd || '-'}</p>
-        <p className="truncate" title={Object.entries(action.env ?? {}).map(([key, value]) => `${key}=${value}`).join(', ') || '-'}>env: {Object.keys(action.env ?? {}).length ? Object.keys(action.env).join(', ') : '-'}</p>
-        <p className="truncate sm:col-span-2" title={[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}>env file: {[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}</p>
+        <div className="flex min-w-0 items-center gap-1">
+          <p className="truncate" title={action.cwd || '-'}>cwd: {action.cwd || '-'}</p>
+          <Button
+            variant="ghost"
+            className="h-6 w-6 shrink-0 px-0"
+            disabled={readOnly || !action.cwd}
+            onClick={(event) => {
+              event.stopPropagation()
+              onCopyField(action, 'cwd')
+            }}
+            aria-label={t('action.copyField.cwd')}
+            title={t('action.copyField.cwd')}
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+        <div className="flex min-w-0 items-center gap-1">
+          <p className="truncate" title={Object.entries(action.env ?? {}).map(([key, value]) => `${key}=${value}`).join(', ') || '-'}>env: {Object.keys(action.env ?? {}).length ? Object.keys(action.env).join(', ') : '-'}</p>
+          <Button
+            variant="ghost"
+            className="h-6 w-6 shrink-0 px-0"
+            disabled={readOnly || !Object.keys(action.env ?? {}).length}
+            onClick={(event) => {
+              event.stopPropagation()
+              onCopyField(action, 'env')
+            }}
+            aria-label={t('action.copyField.env')}
+            title={t('action.copyField.env')}
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+        <div className="flex min-w-0 items-center gap-1 sm:col-span-2">
+          <p className="truncate" title={[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}>env file: {[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}</p>
+          <Button
+            variant="ghost"
+            className="h-6 w-6 shrink-0 px-0"
+            disabled={readOnly || !(action.env_file || (action.env_files ?? []).length)}
+            onClick={(event) => {
+              event.stopPropagation()
+              onCopyField(action, 'env_file')
+            }}
+            aria-label={t('action.copyField.envFile')}
+            title={t('action.copyField.envFile')}
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </Button>
+        </div>
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-2">

@@ -209,6 +209,19 @@ export function useLogPagination({
     }
   }, [runId, pageSize, beforeCreatedAt, hasMore, signal])
 
+  // 挂载 / 重置(resetKey 变化)时，如果此刻还没有任何实时行可看
+  // (initialBeforeCreatedAtRef.current === null —— 例如列表/WS 快照默认
+  // `include_logs=none` 不带 logs，或者一个只跑了几秒就已经结束的 run)，
+  // 就主动补拉一页历史。不能指望用户把日志框滚到顶部去触发 loadOlder ——
+  // 内容本来就没填满容器时压根不会出现滚动条，历史就永远拉不到，UI 会一
+  // 直卡在"暂无日志输出"，即便 SQLite 里其实已经有记录。
+  useEffect(() => {
+    if (!runId) return
+    if (initialBeforeCreatedAtRef.current != null) return
+    void loadOlder()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runId, resetKey])
+
   // Track the currently-attached element + listener so we can detach
   // before swapping to a new one. Without this, re-running the parent
   // effect (e.g. on a different runId or when the dialog opens) would

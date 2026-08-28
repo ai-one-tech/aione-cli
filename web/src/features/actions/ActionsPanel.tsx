@@ -27,6 +27,7 @@ export function ActionsPanel({
   onToggleStatus,
   onClearStatuses,
   onSelectAction,
+  onCopyField,
   onEditAction,
   onViewAction,
   onDeleteAction,
@@ -65,6 +66,7 @@ export function ActionsPanel({
   onToggleStatus: (status: ActionStatusFilter) => void
   onClearStatuses: () => void
   onSelectAction: (action: ActionDefinition, run?: ActionRun) => void
+  onCopyField: (action: ActionDefinition, field: 'cwd' | 'env' | 'env_file') => void
   onEditAction: (action: ActionDefinition) => void
   onViewAction: (action: ActionDefinition) => void
   onDeleteAction: (action: ActionDefinition) => void
@@ -189,6 +191,7 @@ export function ActionsPanel({
             clearLogsPending={clearLogsPending}
             logLineLimit={logLineLimit}
             onSelect={onSelectAction}
+            onCopyField={onCopyField}
             onEdit={onEditAction}
             onView={onViewAction}
             onDelete={onDeleteAction}
