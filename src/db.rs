@@ -182,6 +182,12 @@ create table if not exists runs_log_meta (
 -- ---------------------------------------------------------------------------
 -- agent_provider module
 -- ---------------------------------------------------------------------------
+-- 时间戳一律由 Rust 端用 `chrono::Utc::now().to_rfc3339()` 写入, 不在 DDL
+-- 里用 `strftime(...)` DEFAULT: 两者格式不一致 (一个 `2026-08-28T13:37:19.531Z`,
+-- 一个 `2026-08-28T13:37:19.531456+00:00`), 同瞬间在字符串严格小于比较下
+-- 排序颠倒, 会让 `idx_ap_config_backups_lookup` 的 (created_at desc) 排序
+-- 与 `cleanup_old_backups` 的保留期判断出现"DB 写入时间戳漂移"的诡异 bug。
+-- 列定义 `not null` 由 Rust 端 `insert_*` 路径保证, 这里不挂 DEFAULT。
 
 create table if not exists ap_agents (
     id text primary key,
@@ -190,8 +196,8 @@ create table if not exists ap_agents (
     binary_name text not null,
     version_arg text not null default '--version',
     website text,
-    created_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    updated_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    created_at text not null,
+    updated_at text not null
 );
 
 create table if not exists ap_agent_configs (
@@ -202,10 +208,9 @@ create table if not exists ap_agent_configs (
     content text not null,
     content_hash text not null,
     version integer not null default 1,
-    updated_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at text not null,
     unique (agent_id, role)
 );
-create index if not exists idx_ap_agent_configs_agent on ap_agent_configs(agent_id);
 
 create table if not exists ap_providers (
     id text primary key,
@@ -215,8 +220,8 @@ create table if not exists ap_providers (
     api_key text not null default '',
     website text,
     notes text,
-    created_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    updated_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    created_at text not null,
+    updated_at text not null
 );
 
 create table if not exists ap_provider_models (
@@ -225,17 +230,20 @@ create table if not exists ap_provider_models (
     model_id text not null,
     label text,
     enabled integer not null default 1,
-    last_seen_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    last_seen_at text not null,
     unique (provider_id, model_id)
 );
-create index if not exists idx_ap_provider_models_provider on ap_provider_models(provider_id);
 
+-- ap_agent_provider_bindings.provider_id 上的 `on delete restrict` 在删除
+-- Provider 时需要先扫 bindings, 给该列建索引避免全表扫描。
 create table if not exists ap_agent_provider_bindings (
     agent_id text primary key references ap_agents(id) on delete cascade,
     provider_id text not null references ap_providers(id) on delete restrict,
     default_model_id text not null,
-    updated_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    updated_at text not null
 );
+create index if not exists idx_ap_agent_provider_bindings_provider
+    on ap_agent_provider_bindings(provider_id);
 
 create table if not exists ap_agent_model_mappings (
     id text primary key,
@@ -243,6 +251,8 @@ create table if not exists ap_agent_model_mappings (
     source_model text not null,
     target_model text not null,
     extra_params text,
+    created_at text not null,
+    updated_at text not null,
     unique (agent_id, source_model)
 );
 
@@ -254,7 +264,7 @@ create table if not exists ap_config_backups (
     content text not null,
     content_hash text not null,
     reason text not null,
-    created_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    created_at text not null
 );
 create index if not exists idx_ap_config_backups_lookup
     on ap_config_backups(agent_id, role, created_at desc);
@@ -265,9 +275,11 @@ create table if not exists ap_installations (
     kind text not null,
     action_run_id text,
     status text not null,
-    started_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    started_at text not null,
     finished_at text
 );
+-- list_installations(db, agent_id) 按 agent_id 过滤时用得到。
+create index if not exists idx_ap_installations_agent on ap_installations(agent_id);
 "#;
 
 /// Build the SQLite connection pool. WAL is enabled per-connection

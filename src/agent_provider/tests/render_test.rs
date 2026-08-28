@@ -1,2 +1,2 @@
-// Placeholder for Task 2: agent rendering tests.
+// Placeholder for Task 6: agent config rendering tests.
 // Will be implemented in a later task.
