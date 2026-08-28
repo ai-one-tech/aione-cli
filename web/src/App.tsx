@@ -16,6 +16,7 @@ import { ActionHistoryDialog } from './features/actions/ActionHistoryDialog'
 import { ActionLogsDialog } from './features/actions/ActionLogsDialog'
 import { ActionViewDialog } from './features/actions/ActionViewDialog'
 import { ActionsModulePage } from './features/actions/ActionsModulePage'
+import { AgentProviderModulePage } from './features/agent-provider/AgentProviderModulePage'
 import { DeleteActionDialog } from './features/actions/DeleteActionDialog'
 import { DeletePm2Dialog } from './features/pm2/DeletePm2Dialog'
 import { Pm2FormDialog } from './features/pm2/Pm2FormDialog'
@@ -91,7 +92,14 @@ function savedActivePanel(): ActivePanel {
   if (typeof window === 'undefined') return 'actions'
 
   const saved = localStorage.getItem(activePanelStorageKey)
-  if (saved === 'actions' || saved === 'pm2' || saved === 'probe' || saved?.startsWith('term-grid:')) return saved as ActivePanel
+  if (
+    saved === 'actions' ||
+    saved === 'pm2' ||
+    saved === 'probe' ||
+    saved === 'agent-provider' ||
+    saved?.startsWith('term-grid:')
+  )
+    return saved as ActivePanel
   return 'actions'
 }
 
@@ -894,7 +902,9 @@ export function App() {
         ? pm2Query.isLoading
         : activePanel === 'probe'
           ? probeEventsQuery.isLoading
-          : termGridLinksQuery.isLoading || termGridActionsQuery.isLoading
+          : activePanel === 'agent-provider'
+            ? false
+            : termGridLinksQuery.isLoading || termGridActionsQuery.isLoading
     if (panelContentIsLoading) return
 
     const frame = requestAnimationFrame(() => {
@@ -1703,6 +1713,12 @@ export function App() {
             <TabsTrigger active={currentModule === 'probe'} onClick={() => selectPanel('probe')}>
               {t('app.probe')}
             </TabsTrigger>
+            <TabsTrigger
+              active={currentModule === 'agentProvider'}
+              onClick={() => selectPanel('agent-provider')}
+            >
+              {t('agentProvider.menuLabel')}
+            </TabsTrigger>
           </TabsList>
           <div className="flex items-center gap-2">
             <RealtimeStatusIndicator
@@ -1871,6 +1887,8 @@ export function App() {
             onOpenDetail={(event) => setSelectedProbeEventId(event.id)}
           />
         )}
+
+        {currentModule === 'agentProvider' && <AgentProviderModulePage />}
 
         {currentModule === 'termGrid' && (
           <TermGridModulePage

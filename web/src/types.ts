@@ -19,7 +19,12 @@ export type ActionDefinition = {
 
 export type ActionRunStatus = 'running' | 'stopping' | 'exited' | 'failed' | 'stopped' | 'abandoned'
 export type ActionStatusFilter = ActionRunStatus | 'not_run'
-export type ActivePanel = 'actions' | 'pm2' | 'probe' | `term-grid:${string}`
+export type ActivePanel =
+  | 'actions'
+  | 'pm2'
+  | 'probe'
+  | 'agent-provider'
+  | `term-grid:${string}`
 export type ToastTone = 'success' | 'error'
 
 export type ToastMessage = {
