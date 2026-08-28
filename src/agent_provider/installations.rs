@@ -1,1 +1,154 @@
-// Placeholder. Filled in by later task.
+//! 白名单安装/升级。
+//!
+//! 复用 `state.inner.action_runs.run(...)`：把 install_cmd 包装成
+//! `CommandDefinition { command, env, cwd }`，跑完整子进程生命周期。
+//! 期间把每次"安装/升级"事件写到 `ap_installations`，关联 action_run_id。
+//!
+//! 本期只支持白名单（`AGENT_REGISTRY` 中存在的 builtin agent）；custom
+//! agent 的 install/upgrade 由用户在前端填好 command 后再触发（不在本任务范围）。
+//! `trigger_install` 由 Task 11 的 HTTP API 触发；当前仅测试间接覆盖 db 写入逻辑。
+
+use crate::action::{ActionRunManager, ActionRunRequest};
+use crate::config::{ActionType, CommandDefinition, ParserDefinition};
+use crate::db::Database;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+use super::agents::{AgentSpec, AGENT_REGISTRY};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Installation {
+    pub id: String,
+    pub agent_id: String,
+    pub kind: String,
+    pub action_run_id: Option<String>,
+    pub status: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstallRequest {
+    pub kind: InstallKind,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallKind {
+    Install,
+    Upgrade,
+}
+
+// Wired in Task 11: HTTP API (install_agent / upgrade_agent).
+#[allow(dead_code)]
+fn spec_for(agent_id: &str) -> Option<&'static AgentSpec> {
+    AGENT_REGISTRY.iter().find(|s| s.id == agent_id)
+}
+
+// Wired in Task 11: HTTP API (install_agent / upgrade_agent).
+#[allow(dead_code)]
+fn command_def_for(spec: &AgentSpec) -> CommandDefinition {
+    CommandDefinition {
+        id: format!("ap-install-{}", spec.id),
+        name: format!("Install/Upgrade {}", spec.display_name),
+        group: "agent_provider".into(),
+        action_type: ActionType::Shell,
+        description: spec.website.into(),
+        cwd: None,
+        env: BTreeMap::new(),
+        env_file: None,
+        env_files: Vec::new(),
+        command: spec.install_cmd.join(" "),
+        params: BTreeMap::new(),
+        parser: ParserDefinition::default(),
+        user_credential_id: None,
+    }
+}
+
+// Wired in Task 11: HTTP API (install_agent / upgrade_agent).
+#[allow(dead_code)]
+pub async fn trigger_install(
+    db: &Database,
+    runs: &ActionRunManager,
+    agent_id: &str,
+    req: InstallRequest,
+) -> anyhow::Result<Installation> {
+    let spec = spec_for(agent_id).ok_or_else(|| anyhow::anyhow!("unknown agent '{agent_id}'"))?;
+    let def = command_def_for(spec);
+    let started = runs.run(def, ActionRunRequest::default()).await?;
+
+    let id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    let kind_str = match req.kind {
+        InstallKind::Install => "install",
+        InstallKind::Upgrade => "upgrade",
+    };
+    db.conn()?.execute(
+        "insert into ap_installations (id, agent_id, kind, action_run_id, status, started_at) \
+         values (?1, ?2, ?3, ?4, 'running', ?5)",
+        rusqlite::params![id, agent_id, kind_str, started.meta.id, now],
+    )?;
+
+    Ok(Installation {
+        id,
+        agent_id: agent_id.into(),
+        kind: kind_str.into(),
+        action_run_id: Some(started.meta.id),
+        status: "running".into(),
+        started_at: now,
+        finished_at: None,
+    })
+}
+
+// Wired in Task 11: HTTP API (list installations for an agent).
+#[allow(dead_code)]
+pub fn list_installations(db: &Database, agent_id: &str) -> anyhow::Result<Vec<Installation>> {
+    let conn = db.conn()?;
+    let mut stmt = conn.prepare(
+        "select id, agent_id, kind, action_run_id, status, started_at, finished_at \
+         from ap_installations where agent_id = ?1 order by started_at desc",
+    )?;
+    let rows = stmt.query_map([agent_id], |r| {
+        Ok(Installation {
+            id: r.get(0)?,
+            agent_id: r.get(1)?,
+            kind: r.get(2)?,
+            action_run_id: r.get(3)?,
+            status: r.get(4)?,
+            started_at: r.get(5)?,
+            finished_at: r.get(6)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_provider::agents::sync_registry_to_db;
+
+    fn db_with_agent() -> (tempfile::TempDir, Database) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
+        sync_registry_to_db(&db).unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn list_installations_empty_initially() {
+        let (_d, db) = db_with_agent();
+        let list = list_installations(&db, "claude-code").unwrap();
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn spec_for_known_and_unknown() {
+        assert!(spec_for("claude-code").is_some());
+        assert!(spec_for("unknown-agent-xyz").is_none());
+    }
+}
