@@ -272,6 +272,23 @@ export function App() {
             // auto-start "立刻启动" button may have inserted milliseconds
             // earlier.
             appendCreatedRunToCache(queryClient, raw)
+            // `appendCreatedRunToCache` 只写了 ACTION_RUNS_QUERY_KEY 和
+            // runsQueryKey(scope)，没有写 runsQueryKeyValue（当前面板派生
+            // cache）。补写这一层，使 React Query 感知 cache 变化并触发
+            // 重渲染，让其他 tab 的 ActionCard 立即显示新 run。
+            const runId = typeof (raw as { run_id?: unknown }).run_id === 'string'
+              ? ((raw as { run_id?: string }).run_id as string) : null
+            if (runId) {
+              const all = queryClient.getQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY) ?? []
+              const created = all.find((r) => r.id === runId)
+              if (created) {
+                queryClient.setQueryData<ActionRun[]>(runsQueryKeyValue, (prev) => {
+                  if (!prev) return [created]
+                  if (prev.some((r) => r.id === runId)) return prev
+                  return [...prev, created]
+                })
+              }
+            }
             break
           }
           case 'removed': {
