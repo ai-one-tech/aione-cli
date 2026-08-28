@@ -334,10 +334,16 @@ export function App() {
             // 点击清空日志后由 ActionRunManager::clear_logs 主动广播，使所有
             // tab / panel 的 logs 缓存立即清零（无需 invalidate 重拉）。运行中
             // 子进程后续真实日志稍后会继续 append。
+            // logsClearedAt 自增：终态 run 的 logs 可能早就因为 'status' 分支
+            // 的 invalidateQueries 变成 []，仅靠 logs.length 的 0 不足以让
+            // ActionCard 侦测到"这次点击确实清空了"，必须给一个单调递增的
+            // 显式信号。
             if (!runId) return
             writeAll((list) =>
               list.map((run) =>
-                run.id === runId ? { ...run, logs: [] } : run,
+                run.id === runId
+                  ? { ...run, logs: [], logsClearedAt: (run.logsClearedAt ?? 0) + 1 }
+                  : run,
               ),
             )
             break
@@ -1034,9 +1040,14 @@ export function App() {
       // op_logs_cleared 给所有 tab，让其它打开同一页面的用户也立即看到清空。
       if (snapshot.logs !== undefined) {
         const clearedLogs = snapshot.logs as ActionRunEvent[]
+        // logsClearedAt 自增，见 'op_logs_cleared' WS 分支同款注释：终态 run
+        // 的 logs 缓存可能早已是 [], 仅靠 logs.length 无法让 ActionCard 侦测
+        // 到这次点击确实清空了历史, 必须给一个单调递增的显式信号。
         const applyClear = (prev: ActionRun[] | undefined): ActionRun[] =>
           (prev ?? []).map((run) =>
-            run.id === runId ? { ...run, logs: clearedLogs } : run,
+            run.id === runId
+              ? { ...run, logs: clearedLogs, logsClearedAt: (run.logsClearedAt ?? 0) + 1 }
+              : run,
           )
         queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, applyClear)
         queryClient.setQueryData<ActionRun[]>(runsQueryKeyValue, applyClear)

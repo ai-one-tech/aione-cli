@@ -80,25 +80,31 @@ export function ActionCard({
   // "appended live rows" (preserve scrollTop so the sticky-bottom UX
   // keeps the user pinned to the latest output).
   const tailGrew = liveLogs.length
-  // clear-logs 完成后父组件清空 cache 中的 run.logs, 此 effect 侦测到
-  // 「同 runId 下 logs 从非空变为空」时自增 clearEpoch, 让 useLogPagination
+  // clear-logs 完成后父组件给 run.logsClearedAt 自增, 此 effect 侦测到
+  // 「同 runId 下 logsClearedAt 变化」时自增 clearEpoch, 让 useLogPagination
   // 立即丢弃 prepended olderLogs / cursor / hasMore, 让 UI 与清空后的
   // run_log_chunks 表保持一致, 无需刷新页面。runId 切换走 hook 自身的
   // reset 分支。
+  // 不能靠"logs 从非空变为空"这个长度跳变来判断——run 进入终态后,
+  // App.tsx 的 'status' 分支会 invalidateQueries(['action-runs']),
+  // 触发的 summary 重拉对不在内存里的 run 永远返回 logs: []（见
+  // action.rs ActionRunManager::list 的方案 B PR4 注释), 这会让
+  // liveLogs 在用户点"清空日志"之前就已经变成 0——再点一次清空时
+  // 0 -> 0 不会触发跳变, olderLogs 里翻页缓存的历史行就永远清不掉。
   const [clearEpoch, setClearEpoch] = useState(0)
-  const prevLiveLogsLengthRef = useRef(liveLogs.length)
+  const prevLogsClearedAtRef = useRef(run?.logsClearedAt)
   const prevRunIdRef = useRef<string | null | undefined>(run?.id ?? null)
   useEffect(() => {
     if (
       run?.id === prevRunIdRef.current &&
-      prevLiveLogsLengthRef.current > 0 &&
-      liveLogs.length === 0
+      run?.logsClearedAt !== undefined &&
+      run.logsClearedAt !== prevLogsClearedAtRef.current
     ) {
       setClearEpoch((e) => e + 1)
     }
-    prevLiveLogsLengthRef.current = liveLogs.length
+    prevLogsClearedAtRef.current = run?.logsClearedAt
     prevRunIdRef.current = run?.id ?? null
-  }, [run?.id, liveLogs.length])
+  }, [run?.id, run?.logsClearedAt])
   // 方案 B (PR 5): 把 liveLogs 中最小的 created_at 作为 before_created_at
   // 游标初值 —— 严格小于比较保证历史分页跳过"已通过 WS 实时推送看到的行".
   const initialBeforeCreatedAt = liveLogs.length > 0

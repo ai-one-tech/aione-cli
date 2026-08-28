@@ -106,6 +106,14 @@ export type ActionRun = {
   /** May be omitted entirely when the list endpoint was called with
    *  `include_logs=none`. Callers should treat undefined as "not requested". */
   logs?: ActionRunEvent[]
+  /** 前端本地字段（后端从不下发）。每次一次真正的「清空日志」操作
+   *  （WS `op_logs_cleared` 帧或 clear-logs mutation 成功）落到这个
+   *  run 上时自增。ActionCard / ActionLogsDialog 用它的变化驱动
+   *  useLogPagination 的 resetKey —— 不能用 `logs.length` 从非空变
+   *  空来推断，因为该 run 进入终态后 `logs` 早就可能已经因为
+   *  `invalidateQueries(['action-runs'])` 触发的 summary 重拉变成
+   *  空数组，此时再点清空,`logs.length` 不会再发生 0→0 之外的变化。 */
+  logsClearedAt?: number
 }
 
 /**
