@@ -251,17 +251,18 @@ async fn fetch_provider_models(
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
     let url = agent_provider::test_runner::list_models_url(&provider.base_url, &provider.protocol);
     let transport = agent_provider::test_runner::HttpTransport::default();
-    // `Transport::get_json` takes `Vec<(&str, &str)>`; leak the auth header so
-    // it lives for the call. Each request leaks ~one short string — acceptable
-    // for the operator-facing tool surface and matches the plan verbatim.
-    let headers: Vec<(&str, &str)> = if provider.api_key.is_empty() {
-        vec![]
+    // `Transport::get_json` takes `Vec<(&str, &str)>`; keep the auth header
+    // string alive in this function scope so `headers` can borrow it for the
+    // duration of the request (no leaking).
+    let bearer = if provider.api_key.is_empty() {
+        None
     } else {
-        vec![(
-            "Authorization",
-            Box::leak(format!("Bearer {}", provider.api_key).into_boxed_str()),
-        )]
+        Some(format!("Bearer {}", provider.api_key))
     };
+    let headers: Vec<(&str, &str)> = bearer
+        .as_deref()
+        .map(|s| vec![("Authorization", s)])
+        .unwrap_or_default();
     let payload = transport.get_json(&url, headers).await.map_err(|e| {
         tracing::warn!(error = %e, "fetch models failed");
         axum::http::StatusCode::BAD_GATEWAY
