@@ -451,6 +451,7 @@ pub fn router(state: AppState) -> Router {
             post(stop_listening_process_handler),
         )
         .route("/api/tools/sql-query", post(run_sql_query_handler))
+        .merge(crate::agent_provider::api::router())
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let cors = CorsLayer::new()

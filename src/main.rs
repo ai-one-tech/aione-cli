@@ -256,6 +256,14 @@ async fn serve(
     if let Some(n) = workers_override {
         state.inner.config.write().await.server.workers = n;
     }
+    // 启动 agent_provider 定时备份 + 清理
+    {
+        let db = state.inner.db.clone();
+        // Task 1 fix: cleanup_old_backups is a free function in
+        // `agent_provider::backups` (the `AgentProviderDb` trait was removed).
+        crate::agent_provider::backups::cleanup_old_backups(&db).ok();
+        crate::agent_provider::backups::spawn_scheduled_backup_loop(db);
+    }
     // Startup check: if the credentials file is present, the service MUST be
     // running as root. Spawning an Action child as a different uid is only
     // possible for a privileged parent. We deliberately panic (not warn)
