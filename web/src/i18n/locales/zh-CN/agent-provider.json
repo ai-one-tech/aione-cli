@@ -1,0 +1,52 @@
+{
+  "agentProvider": {
+    "title": "Agent Provider",
+    "menuLabel": "Agent Provider",
+    "providers": {
+      "title": "LLM 提供商",
+      "add": "新增提供商",
+      "edit": "编辑提供商",
+      "delete": "删除提供商",
+      "fetchModels": "获取模型列表",
+      "test": "测试连通性",
+      "fields": {
+        "name": "提供商名称",
+        "protocol": "协议",
+        "baseUrl": "请求地址",
+        "apiKey": "API Key",
+        "website": "官网链接",
+        "notes": "备注"
+      }
+    },
+    "agents": {
+      "title": "本地智能体",
+      "refresh": "刷新扫描",
+      "install": "安装",
+      "upgrade": "升级",
+      "addCustom": "添加自定义",
+      "configs": "配置文件",
+      "mappings": "模型映射",
+      "installed": "已安装",
+      "notInstalled": "未安装"
+    },
+    "binding": {
+      "title": "当前绑定",
+      "switch": "一键切换",
+      "selectProvider": "选择提供商",
+      "selectModel": "选择默认模型"
+    },
+    "backups": {
+      "title": "备份历史",
+      "restore": "恢复此版本",
+      "reasonSwitch": "切换触发",
+      "reasonScheduled": "定时备份"
+    },
+    "common": {
+      "save": "保存",
+      "cancel": "取消",
+      "delete": "删除",
+      "loading": "加载中",
+      "empty": "暂无数据"
+    }
+  }
+}

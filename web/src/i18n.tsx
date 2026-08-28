@@ -1,9 +1,28 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import agentProviderZh from './i18n/locales/zh-CN/agent-provider.json'
 
 export type Language = 'zh-CN' | 'en-US'
 
 type TranslationValues = Record<string, string | number>
 type Translate = (key: string, values?: TranslationValues) => string
+
+type NestedTranslations = Record<string, unknown>
+
+function flattenTranslations(
+  source: NestedTranslations,
+  prefix = '',
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(source)) {
+    const nextKey = prefix ? `${prefix}.${key}` : key
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      Object.assign(out, flattenTranslations(value as NestedTranslations, nextKey))
+    } else if (typeof value === 'string') {
+      out[nextKey] = value
+    }
+  }
+  return out
+}
 
 const translations: Record<Language, Record<string, string>> = {
   'zh-CN': {
@@ -615,6 +634,13 @@ const translations: Record<Language, Record<string, string>> = {
     'status.launching': 'Launching',
   },
 }
+
+// 将外部 JSON locale 文件（嵌套结构）展开后合并进 zh-CN translations。
+// 顶层 key（如 `agentProvider`）作为命名空间，避免与其他模块冲突。
+Object.assign(
+  translations['zh-CN'],
+  flattenTranslations(agentProviderZh as NestedTranslations),
+)
 
 const I18nContext = createContext<{
   language: Language

@@ -1,0 +1,150 @@
+// web/src/features/agent-provider/types.ts
+// 与 Rust 端 serde 序列化的结构保持一致。
+
+export type Protocol = 'openai' | 'anthropic' | 'gemini' | 'custom'
+
+export interface Provider {
+  id: string
+  name: string
+  protocol: Protocol
+  base_url: string
+  api_key: string
+  website: string | null
+  notes: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface NewProvider {
+  name: string
+  protocol: Protocol
+  base_url: string
+  api_key?: string
+  website?: string
+  notes?: string
+}
+
+export interface UpdateProvider {
+  name?: string
+  protocol?: Protocol
+  base_url?: string
+  api_key?: string
+  website?: string
+  notes?: string
+}
+
+export interface ProviderModel {
+  id: string
+  provider_id: string
+  model_id: string
+  label: string | null
+  enabled: boolean
+  last_seen_at: string
+}
+
+export type AgentKind = 'builtin' | 'custom'
+
+export interface Agent {
+  id: string
+  display_name: string
+  kind: AgentKind
+  binary_name: string
+  version_arg: string
+  website: string | null
+  installed_version: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface NewCustomAgent {
+  id?: string
+  display_name: string
+  binary_name: string
+  version_arg?: string
+  website?: string
+}
+
+export type ConfigFormat = 'json' | 'toml'
+
+export interface AgentConfig {
+  id: string
+  agent_id: string
+  role: string
+  format: ConfigFormat
+  content: string
+  content_hash: string
+  version: number
+  updated_at: string
+}
+
+export interface UpsertConfig {
+  role: string
+  format: ConfigFormat
+  content: string
+  expected_version?: number
+}
+
+export interface Binding {
+  agent_id: string
+  provider_id: string
+  default_model_id: string
+  updated_at: string
+}
+
+export interface ApplyBindingRequest {
+  provider_id: string
+  default_model_id: string
+}
+
+export interface RenderedFile {
+  role: string
+  path: string
+  content_hash: string
+}
+
+export interface ApplyBindingResult {
+  binding: Binding
+  rendered_files: RenderedFile[]
+}
+
+export interface ModelMapping {
+  id: string
+  agent_id: string
+  source_model: string
+  target_model: string
+  extra_params: Record<string, unknown> | null
+}
+
+export interface NewMapping {
+  source_model: string
+  target_model: string
+  extra_params?: Record<string, unknown>
+}
+
+export interface Backup {
+  id: string
+  agent_id: string
+  role: string
+  format: string
+  content: string
+  content_hash: string
+  reason: 'switch' | 'scheduled'
+  created_at: string
+}
+
+export interface Installation {
+  id: string
+  agent_id: string
+  kind: 'install' | 'upgrade'
+  action_run_id: string | null
+  status: 'running' | 'success' | 'failed'
+  started_at: string
+  finished_at: string | null
+}
+
+export interface TestReport {
+  list_ok: boolean
+  chat_ok: boolean
+  latency_ms: number
+  error: string | null
+}

@@ -1,0 +1,104 @@
+// web/src/features/agent-provider/api.ts
+import { api } from '../../lib/api'
+import type {
+  Agent,
+  AgentConfig,
+  ApplyBindingRequest,
+  ApplyBindingResult,
+  Backup,
+  Binding,
+  Installation,
+  ModelMapping,
+  NewCustomAgent,
+  NewMapping,
+  NewProvider,
+  Provider,
+  ProviderModel,
+  TestReport,
+  UpdateProvider,
+  UpsertConfig,
+} from './types'
+
+export const agentProviderApi = {
+  // agents
+  listAgents: () => api<Agent[]>('/api/agent-provider/agents'),
+  createCustomAgent: (req: NewCustomAgent) =>
+    api<Agent>('/api/agent-provider/agents', { method: 'POST', body: JSON.stringify(req) }),
+  deleteCustomAgent: (id: string) =>
+    api<{ ok: true }>(`/api/agent-provider/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  refreshAgents: () =>
+    api<Agent[]>('/api/agent-provider/agents/refresh', { method: 'POST' }),
+
+  listAgentConfigs: (agentId: string) =>
+    api<AgentConfig[]>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/configs`),
+  updateAgentConfig: (agentId: string, role: string, req: UpsertConfig) =>
+    api<AgentConfig>(
+      `/api/agent-provider/agents/${encodeURIComponent(agentId)}/configs/${encodeURIComponent(role)}`,
+      { method: 'PUT', body: JSON.stringify(req) },
+    ),
+
+  installAgent: (agentId: string) =>
+    api<Installation>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/install`, { method: 'POST' }),
+  upgradeAgent: (agentId: string) =>
+    api<Installation>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/upgrade`, { method: 'POST' }),
+
+  getBinding: (agentId: string) =>
+    api<Binding | null>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/binding`),
+  setBinding: (agentId: string, req: ApplyBindingRequest) =>
+    api<ApplyBindingResult>(
+      `/api/agent-provider/agents/${encodeURIComponent(agentId)}/binding`,
+      { method: 'PUT', body: JSON.stringify(req) },
+    ),
+
+  listMappings: (agentId: string) =>
+    api<ModelMapping[]>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/mappings`),
+  replaceMappings: (agentId: string, mappings: NewMapping[]) =>
+    api<ModelMapping[]>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/mappings`, {
+      method: 'PUT',
+      body: JSON.stringify(mappings),
+    }),
+
+  // providers
+  listProviders: () => api<Provider[]>('/api/agent-provider/providers'),
+  createProvider: (req: NewProvider) =>
+    api<Provider>('/api/agent-provider/providers', { method: 'POST', body: JSON.stringify(req) }),
+  getProvider: (id: string) =>
+    api<Provider>(`/api/agent-provider/providers/${encodeURIComponent(id)}`),
+  updateProvider: (id: string, req: UpdateProvider) =>
+    api<Provider>(`/api/agent-provider/providers/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    }),
+  deleteProvider: (id: string) =>
+    api<{ ok: true }>(`/api/agent-provider/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  fetchProviderModels: (id: string) =>
+    api<{ upserted: number }>(
+      `/api/agent-provider/providers/${encodeURIComponent(id)}/fetch-models`,
+      { method: 'POST' },
+    ),
+  listProviderModels: (id: string) =>
+    api<ProviderModel[]>(`/api/agent-provider/providers/${encodeURIComponent(id)}/models`),
+  setProviderModelEnabled: (id: string, modelId: string, enabled: boolean) =>
+    api<{ ok: true }>(
+      `/api/agent-provider/providers/${encodeURIComponent(id)}/models/${encodeURIComponent(modelId)}`,
+      { method: 'PUT', body: JSON.stringify({ enabled }) },
+    ),
+  testProvider: (id: string, modelId: string) =>
+    api<TestReport>(`/api/agent-provider/providers/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify({ model_id: modelId }),
+    }),
+
+  // backups
+  listBackups: (agentId: string, role?: string) => {
+    const params = new URLSearchParams({ agent_id: agentId })
+    if (role) params.set('role', role)
+    return api<Backup[]>(`/api/agent-provider/backups?${params.toString()}`)
+  },
+  restoreBackup: (id: string) =>
+    api<{ ok: true; config: AgentConfig }>(
+      `/api/agent-provider/backups/${encodeURIComponent(id)}/restore`,
+      { method: 'POST' },
+    ),
+}
