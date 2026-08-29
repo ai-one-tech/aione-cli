@@ -12,6 +12,15 @@
 //!
 //! builtin agent 的目标路径写在 [`builtin_target_paths`]，与 cc-switch /
 //! aione-cli 习惯一致；`target_path_for` 是为未来"自定义路径"留的钩子。
+//!
+//! 路径解析的形态有三种，**按调用场景选**：
+//! - [`builtin_target_paths`] — 写**当前用户**的 home（`dirs::home_dir()`）。
+//!   单用户流（API 落盘、daily backup）用这个。
+//! - [`builtin_target_paths_unix`] / [`builtin_target_paths_windows`] —
+//!   接受一个 `&Path` 作为 home 根，PR1 引入，给 per-user 流复用。
+//! - [`target_path_for_user`] — 直接传用户名，内部走
+//!   [`crate::agent_provider::os_users::resolve_home_dir`]，
+//!   给出多用户 apply 的入口。
 
 use crate::agent_provider::backups::{record_backup, NewBackup};
 use crate::agent_provider::configs::{
@@ -21,6 +30,7 @@ use crate::agent_provider::mappings::{list_mappings, mappings_to_lookup};
 use crate::agent_provider::providers::get_provider;
 use crate::db::Database;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Binding {
@@ -242,20 +252,75 @@ pub fn apply_binding(
 ///
 /// 使用 `dirs::home_dir()` 解析 `~`，尊重 `$HOME`（测试可通过 `set_var("HOME", tmp)`
 /// 隔离落盘路径）。
+///
+/// 平台分支是**实现细节**：返回值与 OS 约定一致（`/` on unix，`\` on
+/// windows）；调用方永远拿字符串。
 // Wired in Task 11: HTTP API layer (path preview for UI).
 #[allow(dead_code)]
 pub fn builtin_target_paths(agent_id: &str, role: &str) -> Option<String> {
     let home = dirs::home_dir()?;
-    let home = home.to_str()?;
-    let path = match (agent_id, role) {
-        ("claude-code", "settings") => format!("{home}/.claude/settings.json"),
-        ("codex", "auth") => format!("{home}/.codex/auth.json"),
-        ("codex", "config") => format!("{home}/.codex/config.toml"),
-        ("gemini-cli", "settings") => format!("{home}/.gemini/settings.json"),
-        ("hermes", "config") => format!("{home}/.hermes/config.json"),
-        _ => return None,
-    };
-    Some(path)
+    builtin_target_paths_for(agent_id, role, &home)
+}
+
+/// Resolve `(agent_id, role)` against a caller-provided home directory.
+/// Unix builds use `/` separators; Windows builds use `\`. The
+/// `(agent_id, role) → relative-suffix` table is the same on both
+/// platforms — only the join separator changes.
+#[allow(dead_code)] // consumed by PR2's multi-user apply path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn builtin_target_paths_unix(
+    agent_id: &str,
+    role: &str,
+    user_home: &Path,
+) -> Option<String> {
+    let rel = builtin_target_relpath(agent_id, role)?;
+    let home = user_home.to_str()?;
+    Some(format!("{home}/{rel}"))
+}
+
+#[allow(dead_code)] // consumed by PR2's multi-user apply path.
+#[cfg(target_os = "windows")]
+pub fn builtin_target_paths_windows(
+    agent_id: &str,
+    role: &str,
+    user_home: &Path,
+) -> Option<String> {
+    let rel = builtin_target_relpath(agent_id, role)?;
+    let home = user_home.to_str()?;
+    Some(format!("{home}\\{rel}"))
+}
+
+/// `(agent_id, role) → relative-path-suffix` mapping. Single source
+/// of truth used by every variant of `builtin_target_paths*`. The
+/// platform-specific variants append either `/` (POSIX) or `\`
+/// (Win32) when joining the home directory and this suffix.
+fn builtin_target_relpath(agent_id: &str, role: &str) -> Option<&'static str> {
+    match (agent_id, role) {
+        ("claude-code", "settings") => Some(".claude/settings.json"),
+        ("codex", "auth") => Some(".codex/auth.json"),
+        ("codex", "config") => Some(".codex/config.toml"),
+        ("gemini-cli", "settings") => Some(".gemini/settings.json"),
+        ("hermes", "config") => Some(".hermes/config.json"),
+        _ => None,
+    }
+}
+
+/// Single dispatch point for `builtin_target_paths` and the per-OS
+/// per-home helpers. Keeps the cfg-branching in one place so adding a
+/// new OS later is a one-liner.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn builtin_target_paths_for(agent_id: &str, role: &str, home: &Path) -> Option<String> {
+    builtin_target_paths_unix(agent_id, role, home)
+}
+
+#[cfg(target_os = "windows")]
+fn builtin_target_paths_for(agent_id: &str, role: &str, home: &Path) -> Option<String> {
+    builtin_target_paths_windows(agent_id, role, home)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn builtin_target_paths_for(_agent_id: &str, _role: &str, _home: &Path) -> Option<String> {
+    None
 }
 
 /// 找 (agent_id, role) 的目标路径：优先 builtin，无则返回 None。
@@ -265,6 +330,24 @@ pub fn builtin_target_paths(agent_id: &str, role: &str) -> Option<String> {
 #[allow(dead_code)]
 pub fn target_path_for(agent_id: &str, role: &str) -> Option<String> {
     builtin_target_paths(agent_id, role)
+}
+
+/// 找 `(agent_id, role)` 对**指定 OS 用户**的 builtin 目标路径。
+///
+/// 这条路径给多用户 apply 流用：操作员在前端选了 N 个 username，
+/// 每个 username 都用这个函数独立解析 → 写盘。`resolve_home_dir`
+/// 的错误（用户不存在 / 没权限 / 平台不支持）被合并成 `None`，由
+/// 调用方决定是跳过、报错还是隐藏 UI。
+///
+/// 路径分隔符跟随平台（`/` on unix，`\` on windows）。
+#[allow(dead_code)] // consumed by PR2's multi-user apply path.
+pub fn target_path_for_user(
+    agent_id: &str,
+    role: &str,
+    username: &str,
+) -> Option<String> {
+    let home = crate::agent_provider::os_users::resolve_home_dir(username).ok()?;
+    builtin_target_paths_for(agent_id, role, &home)
 }
 
 #[cfg(test)]
@@ -366,5 +449,60 @@ mod tests {
             builtin_target_paths("claude-code", "settings")
         );
         assert!(target_path_for("nope", "settings").is_none());
+    }
+
+    /// per-OS per-home helper: 给一个 tmpdir 作为 "home"，把
+    /// builtin 表里的每个 (agent_id, role) 都走一遍，确认路径
+    /// 前缀 + 后缀的拼接正确。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn builtin_target_paths_unix_appends_with_posix_separator() {
+        let home = Path::new("/tmp/aione-cli-fake-home");
+        let p = builtin_target_paths_unix("claude-code", "settings", home).unwrap();
+        assert_eq!(p, "/tmp/aione-cli-fake-home/.claude/settings.json");
+
+        let p = builtin_target_paths_unix("codex", "auth", home).unwrap();
+        assert_eq!(p, "/tmp/aione-cli-fake-home/.codex/auth.json");
+
+        // 未知组合 → None
+        assert!(builtin_target_paths_unix("nope", "settings", home).is_none());
+        // 已知 agent + 未知 role → None
+        assert!(builtin_target_paths_unix("claude-code", "auth", home).is_none());
+    }
+
+    /// per-OS per-home helper on Windows: same shape, backslash
+    /// separator.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn builtin_target_paths_windows_appends_with_backslash() {
+        let home = Path::new(r"C:\Users\fake");
+        let p = builtin_target_paths_windows("claude-code", "settings", home).unwrap();
+        assert_eq!(p, r"C:\Users\fake\.claude\settings.json");
+    }
+
+    /// target_path_for_user: 给一个已知存在的 OS 用户（unix 上用
+    /// `root`），能解析到一个绝对路径并以正确的 builtin 后缀结尾。
+    /// 不存在的用户 → None（错误被合并，不传染到 apply 路径）。
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn target_path_for_user_resolves_known_user() {
+        // 先确认当前环境确实有 root（任何 Linux dev box 都该有）。
+        if crate::agent_provider::os_users::resolve_home_dir("root").is_err() {
+            // 容器里 root 被禁的情况——跳过。
+            return;
+        }
+        let p = target_path_for_user("claude-code", "settings", "root").unwrap();
+        assert!(
+            p.ends_with("/.claude/settings.json"),
+            "expected .claude/settings.json suffix, got: {p}"
+        );
+        assert!(p.starts_with('/'), "expected absolute path, got: {p}");
+
+        // 不存在的用户：None 而不是 panic
+        assert!(
+            target_path_for_user("claude-code", "settings", "nope-aione-cli-test").is_none()
+        );
+        // 已知 user + 未知 (agent, role): None
+        assert!(target_path_for_user("nope", "settings", "root").is_none());
     }
 }

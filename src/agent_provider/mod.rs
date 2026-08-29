@@ -10,6 +10,7 @@ pub mod bindings;
 pub mod configs;
 pub mod installations;
 pub mod mappings;
+pub mod os_users;
 pub mod provider_models;
 pub mod providers;
 pub mod test_runner;
