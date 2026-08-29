@@ -3,6 +3,7 @@
 //! 所有路由挂到现有 protected 子路由组（带 auth middleware）。
 //! 端点命名稳定，便于未来 remote 服务端远程调用同一组 API。
 
+use crate::action::ActionRunStatus;
 use crate::agent_provider;
 use crate::api::AppState;
 // Bring the `Transport` trait into scope so `transport.get_json(...)` and
@@ -10,10 +11,13 @@ use crate::api::AppState;
 use crate::agent_provider::test_runner::Transport;
 use axum::{
     extract::{Path, State},
+    response::sse::{Event, KeepAlive, Sse},
     routing::{delete, get, post, put},
     Json, Router,
 };
+use futures_util::Stream;
 use serde_json::json;
+use std::time::Duration;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -45,6 +49,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/agent-provider/agents/:id/installations",
             get(list_installations),
+        )
+        .route(
+            "/api/agent-provider/installations/:installation_id/logs/events",
+            get(stream_installation_logs),
         )
         .route(
             "/api/agent-provider/agents/:id/upgrade",
@@ -403,4 +411,173 @@ async fn restore_backup(
             .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
     }
     Ok(Json(json!({"ok": true, "config": cfg})))
+}
+
+// ---------------- installation SSE logs ----------------
+
+/// `GET /api/agent-provider/installations/:installation_id/logs/events`
+///
+/// Streams installation log lines and status changes. The first frame
+/// is a `snapshot` carrying the current tail of the run log + current
+/// status; subsequent frames are `log` (new tail chunks) and `status`
+/// (state transitions).  We close the stream once the status goes
+/// terminal and persist the final status to `ap_installations` via
+/// `mark_finished` so the page can navigate away safely.
+async fn stream_installation_logs(
+    State(s): State<AppState>,
+    Path(installation_id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, axum::http::StatusCode> {
+    let installation =
+        match agent_provider::installations::get_installation(&s.inner.db, &installation_id) {
+            Ok(Some(i)) => i,
+            Ok(None) => return Err(axum::http::StatusCode::NOT_FOUND),
+            Err(_) => return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+        };
+    let action_run_id = match installation.action_run_id {
+        Some(id) => id,
+        None => return Err(axum::http::StatusCode::NOT_FOUND),
+    };
+
+    let mut rx = s.inner.action_runs.subscribe_all();
+    let db = s.inner.db.clone();
+    let installation_id_for_stream = installation_id.clone();
+
+    let stream = async_stream::stream! {
+        // Initial snapshot: emit whatever tail has already been persisted
+        // for the run plus the live status read from SQLite. Frontend
+        // bootstraps its log buffer from this frame.
+        let initial_slice = match db.load_run_logs(&action_run_id, None, 5000) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(error = %e, "SSE initial snapshot failed");
+                return;
+            }
+        };
+        let initial_status = match db.get_run(&action_run_id) {
+            Ok(Some(record)) => status_to_ap_status(&status_from_state(&record.state)).to_string(),
+            Ok(None) => "running".to_string(),
+            Err(_) => "running".to_string(),
+        };
+        yield Ok::<_, axum::Error>(Event::default()
+            .event("snapshot")
+            .data(serde_json::json!({
+                "slice": initial_slice,
+                "status": initial_status,
+            }).to_string()));
+
+        let mut last_total = initial_slice.total_lines;
+        let mut current_status = initial_status;
+
+        if is_ap_status_terminal(&current_status) {
+            return;
+        }
+
+        loop {
+            // Wait up to 5s for the next broadcast event. Periodic
+            // timeouts let us re-read SQLite so a status change that
+            // happened while the broadcast lagged still surfaces a
+            // `status` frame.
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Ok(evt)) => {
+                    // Only events for our run are interesting; ignore
+                    // everything else that flies through the shared bus.
+                    if evt.run_id != action_run_id {
+                        continue;
+                    }
+
+                    if let Ok(slice) = db.load_run_logs(&action_run_id, None, 5000) {
+                        if slice.total_lines > last_total {
+                            yield Ok::<_, axum::Error>(Event::default()
+                                .event("log")
+                                .data(serde_json::json!({"slice": slice}).to_string()));
+                            last_total = slice.total_lines;
+                        }
+                    }
+
+                    if let Some(new_status) = evt.status {
+                        let new_status_str = status_to_ap_status(&new_status).to_string();
+                        if new_status_str != current_status {
+                            current_status = new_status_str.clone();
+                            yield Ok::<_, axum::Error>(Event::default()
+                                .event("status")
+                                .data(serde_json::json!({"status": current_status}).to_string()));
+                            if is_ap_status_terminal(&current_status) {
+                                let _ = agent_provider::installations::mark_finished(
+                                    &db,
+                                    &installation_id_for_stream,
+                                    &current_status,
+                                    &chrono::Utc::now().to_rfc3339(),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+                Ok(Err(_recv_err)) => {
+                    // Receiver errored (closed / lagged). Drop out so the
+                    // client doesn't sit on a dead feed.
+                    return;
+                }
+                Err(_timeout) => {
+                    // Poll SQLite directly for status transitions that
+                    // didn't come through as broadcast events (e.g.
+                    // service restart / cleaned buses).
+                    if let Ok(Some(record)) = db.get_run(&action_run_id) {
+                        let new_status =
+                            status_to_ap_status(&status_from_state(&record.state)).to_string();
+                        if new_status != current_status {
+                            current_status = new_status.clone();
+                            yield Ok::<_, axum::Error>(Event::default()
+                                .event("status")
+                                .data(serde_json::json!({"status": current_status}).to_string()));
+                            if is_ap_status_terminal(&current_status) {
+                                let _ = agent_provider::installations::mark_finished(
+                                    &db,
+                                    &installation_id_for_stream,
+                                    &current_status,
+                                    &chrono::Utc::now().to_rfc3339(),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    ))
+}
+
+/// Map an `ActionRunStatus` to the public installation status string
+/// the front-end consumes. Mirrors the `state` mapping written by
+/// `finish_persist_run` in `action.rs`.
+fn status_to_ap_status(s: &ActionRunStatus) -> &'static str {
+    match s {
+        ActionRunStatus::Running | ActionRunStatus::Stopping => "running",
+        ActionRunStatus::Exited => "success",
+        ActionRunStatus::Failed => "failed",
+        ActionRunStatus::Stopped => "stopped",
+        ActionRunStatus::Abandoned => "failed",
+    }
+}
+
+/// Convert the `state` column written to `runs` (mirrors
+/// `action::parse_status`) into an `ActionRunStatus`.
+fn status_from_state(state: &str) -> ActionRunStatus {
+    match state {
+        "running" => ActionRunStatus::Running,
+        "stopped" => ActionRunStatus::Stopped,
+        "failed" => ActionRunStatus::Failed,
+        "abandoned" => ActionRunStatus::Abandoned,
+        _ => ActionRunStatus::Exited,
+    }
+}
+
+fn is_ap_status_terminal(s: &str) -> bool {
+    matches!(s, "success" | "failed" | "stopped")
 }
