@@ -127,6 +127,25 @@ pub fn list_installations(db: &Database, agent_id: &str) -> anyhow::Result<Vec<I
     Ok(out)
 }
 
+// Wired in Task 11: HTTP API (set installation status on completion).
+#[allow(dead_code)]
+pub fn mark_finished(
+    db: &Database,
+    installation_id: &str,
+    status: &str,
+    finished_at: &str,
+) -> anyhow::Result<()> {
+    let conn = db.conn()?;
+    let n = conn.execute(
+        "update ap_installations set status = ?2, finished_at = ?3 where id = ?1",
+        rusqlite::params![installation_id, status, finished_at],
+    )?;
+    if n == 0 {
+        anyhow::bail!("installation '{installation_id}' not found");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +169,29 @@ mod tests {
     fn spec_for_known_and_unknown() {
         assert!(spec_for("claude-code").is_some());
         assert!(spec_for("unknown-agent-xyz").is_none());
+    }
+
+    #[test]
+    fn mark_finished_writes_status_and_finished_at() {
+        let (_d, db) = db_with_agent();
+        // 先插一行 running installation
+        let inst_id = "inst-1".to_string();
+        db.conn().unwrap().execute(
+            "insert into ap_installations (id, agent_id, kind, action_run_id, status, started_at) \
+             values (?1, 'claude-code', 'install', 'run-1', 'running', '2026-08-29T00:00:00Z')",
+            rusqlite::params![inst_id],
+        ).unwrap();
+
+        mark_finished(&db, &inst_id, "success", "2026-08-29T00:01:00Z").unwrap();
+
+        let (status, finished_at): (String, Option<String>) = db.conn().unwrap()
+            .query_row(
+                "select status, finished_at from ap_installations where id = ?1",
+                rusqlite::params![inst_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "success");
+        assert_eq!(finished_at.as_deref(), Some("2026-08-29T00:01:00Z"));
     }
 }
