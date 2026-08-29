@@ -41,10 +41,16 @@
 
 #### 2. `src/agent_provider/api.rs`
 
-新增路由：
+新增两个路由：
+
+**(a) GET 列表（与 SSE 共用 path，前缀不同）**
 
 ```rust
 .route("/api/agent-provider/agents/:id/installations", get(list_installations))
+.route(
+    "/api/agent-provider/installations/:installation_id/logs/events",
+    get(stream_installation_logs),
+)
 ```
 
 handler：
@@ -60,10 +66,163 @@ async fn list_installations(
 }
 ```
 
+**(b) GET SSE 日志流（专用端点，不走现有 `/api/realtime` WebSocket）**
+
+```rust
+use axum::response::sse::{Sse, Event, KeepAlive};
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio_stream::StreamExt;
+
+async fn stream_installation_logs(
+    State(s): State<AppState>,
+    Path(installation_id): Path<String>,
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    // 1. 查 installation → 拿 action_run_id（404 如果 installation 不存在）
+    let installation = installations::get_installation(&s.inner.db, &installation_id)?;
+    let action_run_id = installation
+        .action_run_id
+        .ok_or_else(|| ApiError::not_found("installation has no action_run_id yet"))?;
+
+    // 2. 订阅 action_runs 内部 broadcast channel
+    let mut rx = s.inner.action_runs.subscribe_all();
+    let db = s.inner.db.clone();
+
+    let stream = async_stream::stream! {
+        // 初始快照：拉全部 chunks + 当前 status
+        let initial_slice = match db.load_run_logs(&action_run_id, None, 5000) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(error = %e, "SSE initial snapshot failed");
+                return;
+            }
+        };
+        let initial_status = match db.get_run_meta(&action_run_id) {
+            Ok(m) => status_to_ap_status(&m.status),
+            Err(_) => "running".to_string(),
+        };
+        yield Ok(Event::default()
+            .event("snapshot")
+            .data(serde_json::json!({
+                "slice": initial_slice,
+                "status": initial_status,
+            }).to_string()));
+
+        let mut last_total = initial_slice.total_lines;
+        let mut current_status = initial_status;
+
+        // 终态后主动结束流
+        if is_terminal_status(&current_status) {
+            return;
+        }
+
+        loop {
+            // 等 broadcast，超时也重读一次防止 missed event
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Ok(snapshots)) => {
+                    // 过滤到当前 run
+                    let matched = snapshots.into_iter()
+                        .find(|s| s.meta.id == action_run_id);
+                    let Some(snap) = matched else { continue };
+
+                    // 拉新 chunks（diff via total_lines）
+                    if let Ok(slice) = db.load_run_logs(&action_run_id, None, 5000) {
+                        if slice.total_lines > last_total {
+                            // 取 last_total 之后的行；实现上重读全量再 skip N
+                            // 简化：返回全量，前端按 seq 去重
+                            let new_payload = serde_json::json!({
+                                "slice": slice,
+                            });
+                            yield Ok(Event::default()
+                                .event("log")
+                                .data(new_payload.to_string()));
+                            last_total = slice.total_lines;
+                        }
+                    }
+
+                    let new_status = status_to_ap_status(&snap.meta.status);
+                    if new_status != current_status {
+                        current_status = new_status.clone();
+                        yield Ok(Event::default()
+                            .event("status")
+                            .data(serde_json::json!({"status": current_status}).to_string()));
+                        if is_terminal_status(&current_status) {
+                            // 终态 → flush mark_finished → 关流
+                            let _ = installations::mark_finished(
+                                &db,
+                                &installation_id,
+                                &current_status,
+                                &chrono::Utc::now().to_rfc3339(),
+                            );
+                            return;
+                        }
+                    }
+                }
+                Ok(Err(_recv_err)) => {
+                    // broadcast lagged/closed：继续轮询 DB
+                }
+                Err(_timeout) => {
+                    // 5s 没事件 → 主动检查 status 兜底（防止 broadcast miss）
+                    if let Ok(m) = db.get_run_meta(&action_run_id) {
+                        let new_status = status_to_ap_status(&m.status);
+                        if new_status != current_status {
+                            current_status = new_status.clone();
+                            yield Ok(Event::default()
+                                .event("status")
+                                .data(serde_json::json!({"status": current_status}).to_string()));
+                            if is_terminal_status(&current_status) {
+                                let _ = installations::mark_finished(
+                                    &db,
+                                    &installation_id,
+                                    &current_status,
+                                    &chrono::Utc::now().to_rfc3339(),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new().interval(Duration::from_secs(15))
+    ))
+}
+
+// ActionRunStatus → ap_installations.status 字符串
+fn status_to_ap_status(s: &ActionRunStatus) -> String {
+    match s {
+        ActionRunStatus::Running | ActionRunStatus::Stopping => "running".into(),
+        ActionRunStatus::Exited => "success".into(),
+        ActionRunStatus::Failed => "failed".into(),
+        ActionRunStatus::Stopped => "stopped".into(),
+        ActionRunStatus::Abandoned => "failed".into(),
+    }
+}
+
+fn is_terminal_status(s: &str) -> bool {
+    matches!(s, "success" | "failed" | "stopped")
+}
+```
+
+**事件类型**（3 种 SSE 事件名）：
+- `snapshot` —— 包含 `{ slice: RunLogSlice, status: string }`，连接成功立即发一次
+- `log` —— `{ slice: RunLogSlice }`，含自上次 snapshot/log 以来新增的所有行；前端按 seq 全量替换去重
+- `status` —— `{ status: 'running' | 'success' | 'failed' | 'stopped' }`，状态变化时发；终态时是最后一帧
+
+**实现要点**：
+- SSE 是单独的端点，**不**复用现有 `/api/realtime` WebSocket
+- 用 axum 0.7 的 `axum::response::sse::Sse` + `async_stream`（项目 Cargo.toml 需确认有这俩；如缺则补 `async-stream = "1"`）
+- 鉴权：和现有 SSE 一致，handler 在 `protected` router 后面
+- 客户端断开：SSE 流随 request 自动 drop，无需显式 cancel
+
 #### 3. 数据契约
 
 - 后端写入 `ap_installations.status` 的合法值：`running | success | failed | stopped`
 - `finished_at` 仅在终态写入（仍可为 null 表示 running）
+- SSE 事件 schema：见上面 `snapshot/log/status` 定义，前端用强类型 `InstallationLogEvent` 表达
 
 ---
 
@@ -144,17 +303,19 @@ onSuccess: (data) => {
 
 Props：`{ agent: Agent; installation: Installation; open: boolean; onClose: () => void }`
 
-**初始日志加载**：
-- dialog 打开 + installation.status === 'running' 时：
-  - 调 `actionRunsApi.getActionRunLogs(runId, { limit: 2000 })` 拿历史
-  - 合并成 `LogLine[]`（带 `seq`, `created_at`, `stream`, `data`）
-- 如果 installation 已经处于终态，直接展示后端给的 logs（不再实时）
+**SSE 订阅**（dialog 打开期间生效）：
+- 用原生 `new EventSource(url, { withCredentials: true })`，url = `/api/agent-provider/installations/${installation.id}/logs/events`
+- `withCredentials: true` 与 `web/src/lib/api.ts` 的 `api()` 一致，保持 cookie 鉴权
+- 监听三个事件：
 
-**Realtime 订阅**（仅 status === 'running' 时启用）：
-- `useRealtimeTopic<ActionRunSnapshot[]>('action_runs', handlers, enabled)`
-- handlers.delta：从 delta 中找 `meta.action_id === 'ap-install-' + agent.id` 且 `meta.id === installation.action_run_id` 的 run
-- 解析其 `logs[]` 追加到本地 `lines`
-- 解析 `meta.status`：进入终态时把 `installation.status` 切换，并触发一次 `qc.invalidateQueries(['action-runs'])` 让 react-query 重拉 status（防止状态在 dialog 外不同步）
+| 事件名 | 处理 |
+|---|---|
+| `snapshot` | `setLines(buildLinesFromSlice(payload.slice))`，重置滚动到底；同时 `setStatus(payload.status)` |
+| `log` | 用 `payload.slice.stdout_lines` 与 `stderr_lines` 按 seq 合并到本地 `lines`（去重：seq 已经在的不再加入） |
+| `status` | `setStatus(payload.status)`；若新 status 终态，关闭 EventSource 让 dialog 进入只看历史状态 |
+
+- `useEffect` 的 cleanup：`es.close()` 防组件卸载后泄漏
+- `onerror`：EventSource 出错时尝试一次 `es.close()` 后不重连（避免后端 status worker 写库后 SSE 关流前客户端还在重试），仅显示"连接断开"提示
 
 **渲染**：
 - 用 `web/src/components/ui/dialog.tsx` 的 `Dialog` 组件
@@ -162,19 +323,19 @@ Props：`{ agent: Agent; installation: Installation; open: boolean; onClose: () 
 - body：scrollable `<div ref={logRef}>`，逐行渲染 `lines`：
   - stdout 用 `text-foreground`
   - stderr 用 `text-destructive`
-  - 用 `stripAnsi` 去掉 ANSI 控制符
-- 自动滚到底：参考 `web/src/features/actions/ActionLogsDialog.tsx` 的 `stickToBottomRef` 模式
+  - 用 `web/src/lib/logs.ts` 的 `stripAnsi` 去掉 ANSI 控制符
+- 自动滚到底：用 `web/src/lib/logs.ts` 的 `scrollElementToBottom` + `isScrolledToBottom`，参考 `ActionLogsDialog` 的 sticky-bottom 模式
 - footer：
   - 左侧 status 徽标（running 显示 spinner，终态显示文字 + 颜色）
-  - 右侧：`停止` 按钮（仅 `installation.status === 'running'` 可见，调用 `actionRunsApi.stopActionRun(runId)`）+ `关闭` 按钮
+  - 右侧：`停止` 按钮（仅 `status === 'running'` 可见，调用 `actionRunsApi.stopActionRun(runId)`；成功后等待后端 SSE 推 `status: 'stopped'` 事件）+ `关闭` 按钮
 
 **dialog 关闭语义**：
-- 仅 `onClose()` 把 `openInstall` 置 null；安装仍在后台跑，下次点按钮还能再打开 dialog
+- 仅 `onClose()` 把 `openInstall` 置 null；安装仍在后台跑，下次点按钮还能再打开 dialog（此时 SSE 会从 snapshot 开始重连）
 
 #### 6. `web/src/features/agent-provider/api.ts` 复用
 
-- 日志：`actionRunsApi.getActionRunLogs`（已存在）
 - 停止：`actionRunsApi.stopActionRun`（已存在）
+- 日志不再走 `getActionRunLogs`（统一从 SSE 流里拿，避免两套机制并存）
 
 #### 7. i18n
 
@@ -207,21 +368,26 @@ Props：`{ agent: Agent; installation: Installation; open: boolean; onClose: () 
 ## 关键设计决策
 
 - **幂等性靠后端守护**：用户在 button 上做了"已 running 不重复启动"的兜底，但后端 `trigger_install` 也做同样的检查，防前端被绕过（curl、MCP、外部脚本）
-- **status worker 用 tokio::spawn 而非 broadcast 订阅**：保持 installations 模块不依赖 action_runs 内部事件总线；轮询 1s 在「罕见长任务」场景完全可接受（npm install -g 也就几秒到几分钟），代码简单
-- **轮询而非 SSE 全量推送**：installation 是低频事件（一次安装最多一条记录），2s 轮询开销忽略；用现有 realtime WS 反而要订阅全量 action_runs 主题过滤，复杂度更高
+- **status worker 用 tokio::spawn 轮询**：保持 installations 模块不依赖 action_runs 内部事件总线；轮询 1s 在「罕见长任务」场景完全可接受（npm install -g 也就几秒到几分钟），代码简单
+- **installation 列表用 2s 轮询**：是低频事件（一次安装最多一条记录），轮询开销忽略；SSE 留给日志流
+- **日志走专用 SSE 端点**：不复用现有 `/api/realtime` WebSocket（用户明确要求 SSE）；新端点 `/api/agent-provider/installations/:id/logs/events` 单向推送，日志和状态合并在同一条流里
+- **SSE 事件合并快照+增量**：首次连接发 `snapshot`（含全部历史），后续发 `log`（增量），状态变化发 `status`；前端按 seq 去重，无需维护游标
+- **SSE 终态后主动 mark_finished + 关闭流**：避免遗留 status='running' 的 installation 行；与 status worker 形成双保险（worker 兜底，stream 即时）
 - **单例弹窗**：用户已确认接受
-- **首屏历史 + 实时 tail**：复用现有 `useLogPagination` hook（`web/src/lib/useLogPagination.ts`），参照 `ActionLogsDialog` 的混合模式
-- **Realtime 通道说明**：项目里"实时推送"是 WebSocket（`/api/realtime`，单一端点替换旧的 5 条 SSE，见 `src/realtime.rs:494` 注释）。前端通过 `useRealtime` / `useRealtimeTopic` 抽象使用，本文档后续写"SSE"都指这套机制。
+- **dialog 重开语义**：SSE 在 dialog 重新打开时自动重连（snapshot → log → status），无需前端记忆状态
 
 ---
 
 ## 关键 API 函数引用（spec 实现阶段须沿用）
 
 后端已有，前端通过 `web/src/lib/api.ts` 的 `actionRunsApi`（或类似聚合对象）暴露：
-- `getActionRunLogs(runId, { limit, beforeCreatedAt })` → `GET /api/action-runs/:id/logs` → `RunLogSlice { stdout_lines, stderr_lines, total_lines, has_more }`
 - `stopActionRun(runId)` → `POST /api/action-runs/:id/stop`
 
-实现阶段以 `web/src/lib/api.ts` 实际导出名为准。如不存在聚合对象，则按现有调用模式新增 `agentProviderApi.getActionRunLogs` / `stopActionRun`。
+实现阶段以 `web/src/lib/api.ts` 实际导出名为准。日志**不**复用 `getActionRunLogs`，统一从 SSE 端点拿。
+
+新增后端端点：
+- `GET /api/agent-provider/agents/:id/installations` → `Vec<Installation>`
+- `GET /api/agent-provider/installations/:id/logs/events` → SSE 流（`text/event-stream`，事件名 `snapshot`/`log`/`status`）
 
 ---
 
@@ -246,7 +412,8 @@ Props：`{ agent: Agent; installation: Installation; open: boolean; onClose: () 
 ### 后端
 1. 单元测试 `trigger_install_idempotent_when_already_running`：连续两次 `trigger_install` 同一个 agent_id+kind，只产生 1 个 action run
 2. 单元测试 `mark_finished_writes_status_and_finished_at`：模拟 worker 调 `mark_finished`，验证 `ap_installations.status` 写入
-3. 集成测试（手测）：手动触发 install，等终态后 `sqlite3 ... 'select status, finished_at from ap_installations order by started_at desc limit 1'`
+3. SSE 端点手测：`curl -N -b cookies.txt http://127.0.0.1:37891/api/agent-provider/installations/<id>/logs/events`，观察事件流（snapshot → log → status → 流关闭）
+4. 集成测试（手测）：手动触发 install，等终态后 `sqlite3 ... 'select status, finished_at from ap_installations order by started_at desc limit 1'`
 
 ### 前端
 1. UI 手测：
@@ -263,4 +430,5 @@ Props：`{ agent: Agent; installation: Installation; open: boolean; onClose: () 
 - 删除安装历史记录
 - 并发安装不同 agent 的并行弹窗
 - 安装失败时的自动重试
-- 把 `ap_installations` 状态变化也通过 realtime 推送给其它面板（只在本模块内通过轮询恢复）
+- 把 `ap_installations` 状态变化也通过 SSE 推送给其它面板（只在本 dialog 内通过 SSE 流恢复；外部 UI 靠 2s 轮询）
+- 升级现有 `/api/realtime` WebSocket 体系 —— 本次保持不动，只新增专用 SSE 端点
