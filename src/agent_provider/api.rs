@@ -18,16 +18,38 @@ use serde_json::json;
 pub fn router() -> Router<AppState> {
     Router::new()
         // agents
-        .route("/api/agent-provider/agents", get(list_agents).post(create_custom_agent))
-        .route("/api/agent-provider/agents/:id", delete(delete_custom_agent))
-        .route("/api/agent-provider/agents/:id/refresh", post(refresh_agents))
-        .route("/api/agent-provider/agents/:id/configs", get(list_agent_configs))
+        .route(
+            "/api/agent-provider/agents",
+            get(list_agents).post(create_custom_agent),
+        )
+        .route(
+            "/api/agent-provider/agents/:id",
+            delete(delete_custom_agent),
+        )
+        .route(
+            "/api/agent-provider/agents/:id/refresh",
+            post(refresh_agents),
+        )
+        .route(
+            "/api/agent-provider/agents/:id/configs",
+            get(list_agent_configs),
+        )
         .route(
             "/api/agent-provider/agents/:id/configs/:role",
             put(update_agent_config),
         )
-        .route("/api/agent-provider/agents/:id/install", post(install_agent))
-        .route("/api/agent-provider/agents/:id/upgrade", post(upgrade_agent))
+        .route(
+            "/api/agent-provider/agents/:id/install",
+            post(install_agent),
+        )
+        .route(
+            "/api/agent-provider/agents/:id/installations",
+            get(list_installations),
+        )
+        .route(
+            "/api/agent-provider/agents/:id/upgrade",
+            post(upgrade_agent),
+        )
         .route(
             "/api/agent-provider/agents/:id/binding",
             get(get_binding).put(set_binding),
@@ -43,7 +65,9 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/agent-provider/providers/:id",
-            get(get_provider).put(update_provider).delete(delete_provider),
+            get(get_provider)
+                .put(update_provider)
+                .delete(delete_provider),
         )
         .route(
             "/api/agent-provider/providers/:id/fetch-models",
@@ -57,7 +81,10 @@ pub fn router() -> Router<AppState> {
             "/api/agent-provider/providers/:id/models/:model_id",
             put(set_provider_model_enabled),
         )
-        .route("/api/agent-provider/providers/:id/test", post(test_provider))
+        .route(
+            "/api/agent-provider/providers/:id/test",
+            post(test_provider),
+        )
         // backups
         .route("/api/agent-provider/backups", get(list_backups))
         .route(
@@ -71,8 +98,7 @@ pub fn router() -> Router<AppState> {
 async fn list_agents(State(s): State<AppState>) -> Json<serde_json::Value> {
     let mut agents = agent_provider::agents::list_agents(&s.inner.db).unwrap_or_default();
     for a in &mut agents {
-        a.installed_version =
-            agent_provider::agents::probe_version(&a.binary_name, &a.version_arg);
+        a.installed_version = agent_provider::agents::probe_version(&a.binary_name, &a.version_arg);
     }
     Json(json!(agents))
 }
@@ -146,6 +172,15 @@ async fn install_agent(
     .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+async fn list_installations(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<agent_provider::installations::Installation>>, axum::http::StatusCode> {
+    agent_provider::installations::list_installations(&s.inner.db, &id)
+        .map(Json)
+        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 async fn upgrade_agent(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -163,10 +198,7 @@ async fn upgrade_agent(
     .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-async fn get_binding(
-    State(s): State<AppState>,
-    Path(id): Path<String>,
-) -> Json<serde_json::Value> {
+async fn get_binding(State(s): State<AppState>, Path(id): Path<String>) -> Json<serde_json::Value> {
     let b = agent_provider::bindings::get_binding(&s.inner.db, &id).unwrap_or(None);
     Json(json!(b))
 }
@@ -287,7 +319,10 @@ async fn set_provider_model_enabled(
     Path((id, model_id)): Path<(String, String)>,
     Json(req): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
-    let enabled = req.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let enabled = req
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let models = agent_provider::provider_models::list_models_for_provider(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
     let row = models
