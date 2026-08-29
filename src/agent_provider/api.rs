@@ -63,6 +63,10 @@ pub fn router() -> Router<AppState> {
             get(get_binding).put(set_binding),
         )
         .route(
+            "/api/agent-provider/agents/:id/binding/preview",
+            post(preview_binding),
+        )
+        .route(
             "/api/agent-provider/agents/:id/mappings",
             get(list_mappings).put(replace_mappings),
         )
@@ -219,6 +223,27 @@ async fn set_binding(
     agent_provider::bindings::apply_binding(&s.inner.db, &id, req)
         .map(Json)
         .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Dry-run preview of what `set_binding` (apply_binding) would produce for
+/// the current operator: rendered content + hash + target path per role,
+/// without writing to disk or mutating the binding table. The UI uses this
+/// to show a live preview as the operator picks a different provider or
+/// model — see `agent_provider::preview`.
+async fn preview_binding(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<agent_provider::preview::PreviewRequest>,
+) -> Result<Json<Vec<agent_provider::bindings::RenderedFile>>, axum::http::StatusCode> {
+    agent_provider::preview::preview(
+        &s.inner.db,
+        &agent_provider::preview::PreviewRequest {
+            agent_id: id,
+            ..req
+        },
+    )
+    .map(Json)
+    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn list_mappings(

@@ -104,6 +104,10 @@ export interface ApplyBindingRequest {
 export interface RenderedFile {
   role: string
   path: string
+  /** Rendered file content (after `{{KEY}}` substitution). Filled by both the
+   *  apply response and the dry-run preview endpoint; the front-end shows it
+   *  inline so the operator can sanity-check the JSON/TOML before applying. */
+  content: string
   content_hash: string
 }
 

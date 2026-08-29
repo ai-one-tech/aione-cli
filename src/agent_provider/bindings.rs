@@ -58,10 +58,18 @@ pub struct ApplyBindingResult {
 
 #[derive(Debug, Clone, Serialize)]
 // Wired in Task 11: HTTP API layer (rendered file preview in apply response).
+// `content` is populated by `apply_binding` (for the response payload) and by
+// `preview::render_configs` (for the dry-run preview endpoint); both paths
+// guarantee the field is set so serde consumers can rely on it being present.
 #[allow(dead_code)]
 pub struct RenderedFile {
     pub role: String,
     pub path: String,
+    /// Rendered file content (after `{{KEY}}` substitution). Included so the
+    /// front-end can show an inline preview without a second request. The
+    /// apply path stores this in `ap_agent_configs.content`; the preview path
+    /// computes it without touching disk.
+    pub content: String,
     pub content_hash: String,
 }
 
@@ -218,6 +226,7 @@ pub fn apply_binding(
         rendered_files.push(RenderedFile {
             role: cfg.role.clone(),
             path,
+            content: rendered,
             content_hash,
         });
     }
