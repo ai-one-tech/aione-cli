@@ -9,11 +9,14 @@ import type {
   Binding,
   Installation,
   ModelMapping,
+  MultiApplyRequest,
+  MultiApplyResult,
   NewCustomAgent,
   NewMapping,
   NewProvider,
   Provider,
   ProviderModel,
+  RenderedFile,
   TestReport,
   UpdateProvider,
   UpsertConfig,
@@ -50,6 +53,17 @@ export const agentProviderApi = {
     api<ApplyBindingResult>(
       `/api/agent-provider/agents/${encodeURIComponent(agentId)}/binding`,
       { method: 'PUT', body: JSON.stringify(req) },
+    ),
+
+  previewBinding: (agentId: string, req: { provider_id: string; default_model_id: string; roles?: string[] | null }) =>
+    api<RenderedFile[]>(
+      `/api/agent-provider/agents/${encodeURIComponent(agentId)}/binding/preview`,
+      { method: 'POST', body: JSON.stringify(req) },
+    ),
+  multiUserApply: (agentId: string, req: MultiApplyRequest) =>
+    api<MultiApplyResult>(
+      `/api/agent-provider/agents/${encodeURIComponent(agentId)}/binding/apply-multi`,
+      { method: 'POST', body: JSON.stringify(req) },
     ),
 
   listMappings: (agentId: string) =>
