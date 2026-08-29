@@ -138,6 +138,13 @@ export interface Backup {
   content: string
   content_hash: string
   reason: 'switch' | 'scheduled'
+  /**
+   * OS username this backup row belongs to. `null` for legacy single-user
+   * apply rows (pre-PR3) and for the daily scheduled backup. PR 3 multi-user
+   * apply rows carry `Some(username)` so two users with the same content
+   * still get separate restore points.
+   */
+  target_user: string | null
   created_at: string
 }
 
@@ -149,6 +156,39 @@ export interface Installation {
   status: 'running' | 'success' | 'failed' | 'stopped'
   started_at: string
   finished_at: string | null
+}
+
+/**
+ * Per-(user, role) outcome from POST /api/agent-provider/agents/:id/binding/apply-multi.
+ * `path` is the resolved builtin target (or empty string when the resolver
+ * returned `None`); `error` is populated only when `status === 'err'`.
+ */
+export type ApplyTargetStatus = 'ok' | 'err'
+
+export interface PerTargetResult {
+  username: string
+  role: string
+  path: string
+  status: ApplyTargetStatus
+  error: string | null
+}
+
+/**
+ * Body for POST /api/agent-provider/agents/:id/binding/apply-multi.
+ * `roles` follows the same semantics as `PreviewRequest.roles` (null /
+ * empty = "all roles"); `usernames` is the list of OS users whose home
+ * dirs the rendered content should be written into.
+ */
+export interface MultiApplyRequest {
+  provider_id: string
+  default_model_id: string
+  roles: string[] | null
+  usernames: string[]
+}
+
+export interface MultiApplyResult {
+  binding: Binding
+  per_target: PerTargetResult[]
 }
 
 export interface TestReport {

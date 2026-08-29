@@ -513,6 +513,16 @@ impl Database {
         // 升级路径跑了非 Database::open 的代码 (如本地 sqlite3 手动建老
         // 库) 会跳过 migrate, 这里再做一次防御性检查.
         self.ensure_chunk_tables(&conn)?;
+        // PR 3 (multi-user apply): 给 `ap_config_backups` 加 `target_user` 列 + 去重索引.
+        // 老库迁移路径: 列缺失则 ALTER, 索引 `create index if not exists` 自动幂等.
+        // 复用既有的"create index if not exists" 机制处理索引; 列的检查借
+        // `pragma table_info` 兜底(老表已经带 target_user 时 ALTER 会报错,
+        // 之前的 `ensure_runs_column` 也是相同套路).
+        self.ensure_ap_backups_target_user_column(&conn)?;
+        conn.execute_batch(
+            "create index if not exists idx_ap_backups_dedup
+                 on ap_config_backups(agent_id, role, target_user, content_hash);",
+        )?;
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "update runs set started_at = created_at where started_at = ''",
@@ -642,6 +652,32 @@ impl Database {
             &format!("alter table runs add column {name} {definition}"),
             [],
         )?;
+        Ok(())
+    }
+
+    /// PR 3: `ap_config_backups.target_user` 列. 老库迁移与
+    /// `ensure_runs_column` 共用同一套"读 pragma table_info, 缺失再 ALTER" 套路.
+    /// 列类型 `text` (nullable) 即可, NULL = 旧版单用户 apply 留下的行.
+    fn ensure_ap_backups_target_user_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_config_backups)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "target_user" {
+                return Ok(());
+            }
+        }
+        // `pragma table_info` 已经确认列不存在, ALTER 必然成功; 但 SQLite
+        // 老版本(< 3.35)不支持 ALTER TABLE ADD COLUMN 时仍可能报错, 走
+        // warning 兜底 (与 `drop_runs_legacy_log_columns` 同模式).
+        if let Err(err) =
+            conn.execute("alter table ap_config_backups add column target_user text", [])
+        {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_config_backups ADD COLUMN target_user failed; \
+                 multi-user apply (PR 3) will skip the per-user column"
+            );
+        }
         Ok(())
     }
 
@@ -2256,6 +2292,95 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row_count, 1, "runs 行本身应保留");
+    }
+
+    /// PR 3: 给 `ap_config_backups` 加 `target_user` 列 + `idx_ap_backups_dedup` 索引.
+    /// 重复跑 migrate 不应报错, 老库已有 `target_user` 列时也不应重复 ALTER.
+    #[test]
+    fn ensure_ap_backups_target_user_column_is_idempotent() {
+        let (_dir, db) = test_db();
+        // 第一次 migrate 时已经创建过; 再跑一次不应报错 / 不应重复 ALTER.
+        db.migrate().unwrap();
+        db.migrate().unwrap();
+        let conn = db.conn().unwrap();
+        let cols: Vec<String> = conn
+            .prepare("pragma table_info(ap_config_backups)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            cols.iter().any(|c| c == "target_user"),
+            "target_user 列应存在, 实际: {cols:?}"
+        );
+        // 列只应存在一次 (没有重复 ALTER).
+        let n = cols.iter().filter(|c| *c == "target_user").count();
+        assert_eq!(n, 1, "target_user 列不应重复, 实际: {cols:?}");
+
+        // 索引 `idx_ap_backups_dedup` 应当被创建.
+        let idx_names: HashSet<String> = conn
+            .prepare("select name from sqlite_master where type='index'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            idx_names.contains("idx_ap_backups_dedup"),
+            "idx_ap_backups_dedup 索引应存在, 实际: {idx_names:?}"
+        );
+    }
+
+    /// PR 3: 模拟一个"老库 schema" — `ap_config_backups` 不带 `target_user` 列.
+    /// 跑 migrate 后应当被 ALTER 加上.
+    #[test]
+    fn ensure_ap_backups_target_user_column_adds_to_legacy_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-backups.sqlite");
+        use rusqlite::Connection;
+        // 用裸 Connection 建一个不带 target_user 列的 `ap_config_backups`,
+        // 模拟升级前的老库. 不走 Database::open (会自动 migrate).
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "create table ap_agents (
+                id text primary key,
+                display_name text not null,
+                kind text not null,
+                binary_name text not null,
+                version_arg text not null default '--version',
+                website text,
+                created_at text not null,
+                updated_at text not null
+             );
+             create table ap_config_backups (
+                id text primary key,
+                agent_id text not null references ap_agents(id) on delete cascade,
+                role text not null,
+                format text not null,
+                content text not null,
+                content_hash text not null,
+                reason text not null,
+                created_at text not null
+             );",
+        )
+        .unwrap();
+        drop(conn);
+
+        // 通过 Database::open 触发 migrate.
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.conn().unwrap();
+        let cols: Vec<String> = conn
+            .prepare("pragma table_info(ap_config_backups)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            cols.iter().any(|c| c == "target_user"),
+            "migrate 后 target_user 列应被加上, 实际: {cols:?}"
+        );
     }
 
     #[test]

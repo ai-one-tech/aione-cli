@@ -183,6 +183,7 @@ pub fn apply_binding(
                 format: cfg.format.clone(),
                 content: cfg.content.clone(),
                 reason: "switch".into(),
+                target_user: None,
             },
         )?;
 

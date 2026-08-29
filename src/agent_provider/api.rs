@@ -67,6 +67,10 @@ pub fn router() -> Router<AppState> {
             post(preview_binding),
         )
         .route(
+            "/api/agent-provider/agents/:id/binding/apply-multi",
+            post(apply_multi_binding),
+        )
+        .route(
             "/api/agent-provider/agents/:id/mappings",
             get(list_mappings).put(replace_mappings),
         )
@@ -244,6 +248,28 @@ async fn preview_binding(
     )
     .map(Json)
     .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Multi-user apply: render once, write the rendered config to each
+/// (username, role) target. Per-(user, role) outcomes land in
+/// `MultiApplyResult.per_target` so the UI can render a result table;
+///
+/// `binding` is the canonical (provider, default_model) recorded in
+/// `ap_agent_provider_bindings` — same for every user. Partial failures
+/// (e.g. one user's home_dir resolves to None, or a write fails) do NOT
+/// abort the whole apply; each entry reports its own `status` and any
+/// `error` message. See `agent_provider::multi_user_apply`.
+async fn apply_multi_binding(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<agent_provider::multi_user_apply::MultiApplyRequest>,
+) -> Result<
+    Json<agent_provider::multi_user_apply::MultiApplyResult>,
+    axum::http::StatusCode,
+> {
+    agent_provider::multi_user_apply::apply_for_users(&s.inner.db, &id, req)
+        .map(Json)
+        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn list_mappings(
