@@ -147,6 +147,32 @@ pub fn mark_finished(
     Ok(())
 }
 
+// Wired in Task 5 (SSE stream_installation_logs handler).
+#[allow(dead_code)]
+pub fn get_installation(
+    db: &Database,
+    installation_id: &str,
+) -> anyhow::Result<Option<Installation>> {
+    let conn = db.conn()?;
+    let mut stmt = conn.prepare(
+        "select id, agent_id, kind, action_run_id, status, started_at, finished_at \
+         from ap_installations where id = ?1",
+    )?;
+    let mut rows = stmt.query([installation_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(Installation {
+        id: row.get(0)?,
+        agent_id: row.get(1)?,
+        kind: row.get(2)?,
+        action_run_id: row.get(3)?,
+        status: row.get(4)?,
+        started_at: row.get(5)?,
+        finished_at: row.get(6)?,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +239,24 @@ mod tests {
         ).unwrap();
         let err2 = mark_finished(&db, "done", "failed", "2026-08-29T00:01:00Z").unwrap_err();
         assert!(err2.to_string().contains("done"), "err msg: {err2}");
+    }
+
+    #[test]
+    fn get_installation_returns_row_or_none() {
+        let (_d, db) = db_with_agent();
+        // 不存在
+        assert!(get_installation(&db, "missing").unwrap().is_none());
+
+        // 插入后能查到
+        db.conn().unwrap().execute(
+            "insert into ap_installations (id, agent_id, kind, action_run_id, status, started_at) \
+             values ('inst-x', 'claude-code', 'install', 'run-x', 'running', '2026-08-29T00:00:00Z')",
+            [],
+        ).unwrap();
+
+        let got = get_installation(&db, "inst-x").unwrap().unwrap();
+        assert_eq!(got.id, "inst-x");
+        assert_eq!(got.status, "running");
+        assert_eq!(got.action_run_id.as_deref(), Some("run-x"));
     }
 }
