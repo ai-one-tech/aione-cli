@@ -39,6 +39,8 @@ export const agentProviderApi = {
 
   installAgent: (agentId: string) =>
     api<Installation>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/install`, { method: 'POST' }),
+  listInstallations: (agentId: string) =>
+    api<Installation[]>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/installations`),
   upgradeAgent: (agentId: string) =>
     api<Installation>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/upgrade`, { method: 'POST' }),
 
