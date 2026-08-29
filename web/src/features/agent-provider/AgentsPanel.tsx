@@ -10,7 +10,7 @@ import {
 } from './hooks/useAgents'
 import { AgentConfigEditor } from './AgentConfigEditor'
 import { AgentMappingsEditor } from './AgentMappingsEditor'
-import { AgentBindingCard } from './AgentBindingCard'
+import { AgentSettingsDialog } from './AgentSettingsDialog'
 import { InstallationDialog } from './InstallationDialog'
 import { Button } from '../../components/ui/button'
 import { useI18n } from '../../i18n'
@@ -25,6 +25,7 @@ export function AgentsPanel() {
   const [activeId, setActiveId] = useState<string | null>(null)
   const { data: configs = [] } = useAgentConfigs(activeId)
   const [openInstall, setOpenInstall] = useState<{ agent: Agent; installation: Installation } | null>(null)
+  const [settingsFor, setSettingsFor] = useState<string | null>(null)
 
   // 当 install/upgrade mutation 成功时，弹出对应 dialog。
   const lastInstallationId = installMut.data?.id ?? upgradeMut.data?.id
@@ -71,6 +72,7 @@ export function AgentsPanel() {
             onInstallClick={() => installMut.mutate(a.id)}
             onUpgradeClick={() => upgradeMut.mutate(a.id)}
             onOpenRunningInstall={(installation) => setOpenInstall({ agent: a, installation })}
+            onSettingsClick={() => setSettingsFor(a.id)}
           />
         ))}
       </ul>
@@ -80,7 +82,6 @@ export function AgentsPanel() {
           <AgentConfigEditor agentId={activeId} configs={configs} />
           <h3 className="text-base font-semibold">{t('agentProvider.agents.mappings')}</h3>
           <AgentMappingsEditor agentId={activeId} />
-          <AgentBindingCard agentId={activeId} />
         </div>
       )}
 
@@ -89,6 +90,12 @@ export function AgentsPanel() {
         agent={openInstall?.agent ?? null}
         installation={openInstall?.installation ?? null}
         onClose={() => setOpenInstall(null)}
+      />
+      <AgentSettingsDialog
+        open={settingsFor !== null}
+        agentId={settingsFor}
+        agent={agents.find((a) => a.id === settingsFor) ?? null}
+        onClose={() => setSettingsFor(null)}
       />
     </section>
   )
@@ -103,6 +110,7 @@ function AgentRow({
   onInstallClick,
   onUpgradeClick,
   onOpenRunningInstall,
+  onSettingsClick,
 }: {
   agent: Agent
   active: boolean
@@ -112,6 +120,7 @@ function AgentRow({
   onInstallClick: () => void
   onUpgradeClick: () => void
   onOpenRunningInstall: (installation: Installation) => void
+  onSettingsClick: () => void
 }) {
   const { t } = useI18n()
   const { data: installations = [] } = useInstallations(a.kind === 'builtin' ? a.id : null)
@@ -168,6 +177,15 @@ function AgentRow({
                 {t('agentProvider.agents.upgrade')}
               </Button>
             )}
+            <Button
+              variant="outline"
+              onClick={(e) => {
+                e.stopPropagation()
+                onSettingsClick()
+              }}
+            >
+              {t('agentProvider.settings.button')}
+            </Button>
           </div>
         )}
       </div>

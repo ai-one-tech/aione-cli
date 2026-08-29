@@ -68,6 +68,48 @@
       "delete": "删除",
       "loading": "加载中",
       "empty": "暂无数据"
+    },
+    "settings": {
+      "button": "设置",
+      "title": "设置 {agent}",
+      "provider": "服务商",
+      "providerPlaceholder": "请选择服务商",
+      "model": "模型",
+      "modelPlaceholder": "请选择模型",
+      "noProviders": "请先在「LLM 提供商」中添加服务商",
+      "roles": "配置文件",
+      "users": {
+        "title": "目标用户",
+        "selectAll": "全选",
+        "deselectAll": "全不选",
+        "empty": "尚未配置任何用户凭据，请先在「设置 → 用户凭据管理」中添加",
+        "applied": "应用到的用户",
+        "currentUserBadge": "当前用户",
+        "unsupportedPlatform": "当前平台不支持多用户 apply",
+        "nonRootHint": "非 root 模式下仅当前用户可写其他用户将被跳过",
+        "disabledHint": "当前条件下不可选择用户"
+      },
+      "preview": {
+        "loading": "渲染中…",
+        "empty": "请选择服务商和模型以预览配置",
+        "errorTitle": "预览失败",
+        "pathTemplate": "实际写入：<HOME>/{path}",
+        "noContent": "（空）"
+      },
+      "overwriteWarning": "将写入 {total} 个文件，部分可能覆盖现有内容；写错可在「备份历史」恢复",
+      "apply": {
+        "button": "应用到 {n} 个用户",
+        "running": "写入中…",
+        "resultTitle": "应用结果",
+        "successCount": "成功 {n} 项",
+        "failureCount": "失败 {n} 项",
+        "showErrors": "查看错误",
+        "hideErrors": "隐藏错误",
+        "dismiss": "完成",
+        "expandAll": "展开全部",
+        "collapseAll": "折叠全部"
+      },
+      "cancel": "取消"
     }
   }
 }
