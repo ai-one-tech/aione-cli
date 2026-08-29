@@ -66,7 +66,7 @@ fn command_def_for(spec: &AgentSpec) -> CommandDefinition {
     }
 }
 
-// Wired in Task 11: HTTP API (install_agent / upgrade_agent).
+// Wired in Task 11 (HTTP API install_agent/upgrade_agent). Task 3 added idempotency + status watcher.
 #[allow(dead_code)]
 pub async fn trigger_install(
     db: &Database,
@@ -75,20 +75,35 @@ pub async fn trigger_install(
     req: InstallRequest,
 ) -> anyhow::Result<Installation> {
     let spec = spec_for(agent_id).ok_or_else(|| anyhow::anyhow!("unknown agent '{agent_id}'"))?;
+    let kind_str = match req.kind {
+        InstallKind::Install => "install",
+        InstallKind::Upgrade => "upgrade",
+    };
+
+    // 幂等检查：同 agent_id + kind 已有 running → 直接返回
+    if let Some(existing) = find_running_installation(db, agent_id, kind_str)? {
+        return Ok(existing);
+    }
+
     let def = command_def_for(spec);
     let started = runs.run(def, ActionRunRequest::default()).await?;
 
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
-    let kind_str = match req.kind {
-        InstallKind::Install => "install",
-        InstallKind::Upgrade => "upgrade",
-    };
     db.conn()?.execute(
         "insert into ap_installations (id, agent_id, kind, action_run_id, status, started_at) \
          values (?1, ?2, ?3, ?4, 'running', ?5)",
         rusqlite::params![id, agent_id, kind_str, started.meta.id, now],
     )?;
+
+    // status worker：终态后写库（与 SSE handler 双保险）
+    let installation_id = id.clone();
+    let runs_clone = runs.clone();
+    let db_clone = db.clone();
+    let run_id = started.meta.id.clone();
+    tokio::spawn(async move {
+        status_watcher(runs_clone, db_clone, run_id, installation_id).await;
+    });
 
     Ok(Installation {
         id,
@@ -171,6 +186,68 @@ pub fn get_installation(
         started_at: row.get(5)?,
         finished_at: row.get(6)?,
     }))
+}
+
+fn find_running_installation(
+    db: &Database,
+    agent_id: &str,
+    kind: &str,
+) -> anyhow::Result<Option<Installation>> {
+    let conn = db.conn()?;
+    let mut stmt = conn.prepare(
+        "select id, agent_id, kind, action_run_id, status, started_at, finished_at \
+         from ap_installations \
+         where agent_id = ?1 and kind = ?2 and status = 'running' \
+         order by started_at desc limit 1",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![agent_id, kind])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some(Installation {
+        id: row.get(0)?,
+        agent_id: row.get(1)?,
+        kind: row.get(2)?,
+        action_run_id: row.get(3)?,
+        status: row.get(4)?,
+        started_at: row.get(5)?,
+        finished_at: row.get(6)?,
+    }))
+}
+
+async fn status_watcher(
+    runs: ActionRunManager,
+    db: Database,
+    run_id: String,
+    installation_id: String,
+) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let snap = match runs.get(&run_id, crate::action::LogInclusion::None).await {
+            Ok(s) => s,
+            Err(_) => {
+                // run 已不在内存（可能被清掉），break 让 SSE handler 兜底
+                break;
+            }
+        };
+        use crate::action::ActionRunStatus;
+        let ap_status = match snap.meta.status {
+            ActionRunStatus::Running | ActionRunStatus::Stopping => continue,
+            ActionRunStatus::Exited => "success",
+            ActionRunStatus::Failed => "failed",
+            ActionRunStatus::Stopped => "stopped",
+            ActionRunStatus::Abandoned => "failed",
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Err(e) = mark_finished(&db, &installation_id, ap_status, &now) {
+            tracing::warn!(
+                error = %e,
+                installation_id = %installation_id,
+                "status_watcher mark_finished failed"
+            );
+        }
+        break;
+    }
 }
 
 #[cfg(test)]
@@ -258,5 +335,45 @@ mod tests {
         assert_eq!(got.id, "inst-x");
         assert_eq!(got.status, "running");
         assert_eq!(got.action_run_id.as_deref(), Some("run-x"));
+    }
+
+    #[tokio::test]
+    async fn trigger_install_is_idempotent_when_running() {
+        use crate::action::ActionRunManager;
+
+        let (_d, db) = db_with_agent();
+        let runs = ActionRunManager::new_with_lines(db.clone(), 100);
+
+        // 第一次触发
+        let first = trigger_install(
+            &db,
+            &runs,
+            "claude-code",
+            InstallRequest {
+                kind: InstallKind::Install,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.status, "running");
+        let first_run_id = first.action_run_id.clone().unwrap();
+
+        // 第二次触发：应复用同一条 running 记录
+        let second = trigger_install(
+            &db,
+            &runs,
+            "claude-code",
+            InstallRequest {
+                kind: InstallKind::Install,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.id, first.id, "应当返回同一条 installation");
+        assert_eq!(
+            second.action_run_id,
+            Some(first_run_id.clone()),
+            "action_run_id 不变"
+        );
     }
 }
