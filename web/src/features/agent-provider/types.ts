@@ -52,6 +52,11 @@ export interface Agent {
   version_arg: string
   website: string | null
   installed_version: string | null
+  /**
+   * npm registry 上的最新版本号。后端拉取失败时为 null，前端据此隐藏升级按钮。
+   * 后端约定为严格的 semver 字符串（来自 `registry.npmjs.org/<pkg>/latest`）。
+   */
+  latest_version: string | null
   created_at: string
   updated_at: string
 }
