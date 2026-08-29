@@ -9,6 +9,7 @@ export const agentKeys = {
   configs: (id: string) => [...agentKeys.all, id, 'configs'] as const,
   mappings: (id: string) => [...agentKeys.all, id, 'mappings'] as const,
   binding: (id: string) => [...agentKeys.all, id, 'binding'] as const,
+  installations: (id: string) => [...agentKeys.all, id, 'installations'] as const,
 }
 
 export function useAgents() {
@@ -85,5 +86,18 @@ export function useReplaceMappings(agentId: string) {
   return useMutation({
     mutationFn: (mappings: NewMapping[]) => agentProviderApi.replaceMappings(agentId, mappings),
     onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.mappings(agentId) }),
+  })
+}
+
+export function useInstallations(agentId: string | null) {
+  return useQuery({
+    queryKey: agentId ? agentKeys.installations(agentId) : (['agent-provider', 'agents', 'noop'] as const),
+    queryFn: () =>
+      agentId ? agentProviderApi.listInstallations(agentId) : Promise.resolve([]),
+    enabled: !!agentId,
+    refetchInterval: (query) => {
+      const data = query.state.data as Array<{ status: string }> | undefined
+      return data?.some((i) => i.status === 'running') ? 2000 : false
+    },
   })
 }
