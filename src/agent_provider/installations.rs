@@ -127,7 +127,7 @@ pub fn list_installations(db: &Database, agent_id: &str) -> anyhow::Result<Vec<I
     Ok(out)
 }
 
-// Wired in Task 11: HTTP API (set installation status on completion).
+// Wired in Task 3 (status_watcher) and Task 5 (SSE stream_installation_logs).
 #[allow(dead_code)]
 pub fn mark_finished(
     db: &Database,
@@ -137,11 +137,12 @@ pub fn mark_finished(
 ) -> anyhow::Result<()> {
     let conn = db.conn()?;
     let n = conn.execute(
-        "update ap_installations set status = ?2, finished_at = ?3 where id = ?1",
+        "update ap_installations set status = ?2, finished_at = ?3 \
+         where id = ?1 and status = 'running'",
         rusqlite::params![installation_id, status, finished_at],
     )?;
     if n == 0 {
-        anyhow::bail!("installation '{installation_id}' not found");
+        anyhow::bail!("installation '{installation_id}' not found or already terminal");
     }
     Ok(())
 }
@@ -184,7 +185,9 @@ mod tests {
 
         mark_finished(&db, &inst_id, "success", "2026-08-29T00:01:00Z").unwrap();
 
-        let (status, finished_at): (String, Option<String>) = db.conn().unwrap()
+        let (status, finished_at): (String, Option<String>) = db
+            .conn()
+            .unwrap()
             .query_row(
                 "select status, finished_at from ap_installations where id = ?1",
                 rusqlite::params![inst_id],
@@ -193,5 +196,22 @@ mod tests {
             .unwrap();
         assert_eq!(status, "success");
         assert_eq!(finished_at.as_deref(), Some("2026-08-29T00:01:00Z"));
+    }
+
+    #[test]
+    fn mark_finished_errors_when_not_found_or_already_terminal() {
+        let (_d, db) = db_with_agent();
+        // 不存在的 id
+        let err = mark_finished(&db, "missing", "success", "2026-08-29T00:01:00Z").unwrap_err();
+        assert!(err.to_string().contains("missing"), "err msg: {err}");
+
+        // 已终态的行也不应再被改写
+        db.conn().unwrap().execute(
+            "insert into ap_installations (id, agent_id, kind, action_run_id, status, started_at, finished_at) \
+             values ('done', 'claude-code', 'install', 'run-done', 'success', '2026-08-29T00:00:00Z', '2026-08-29T00:00:30Z')",
+            [],
+        ).unwrap();
+        let err2 = mark_finished(&db, "done", "failed", "2026-08-29T00:01:00Z").unwrap_err();
+        assert!(err2.to_string().contains("done"), "err msg: {err2}");
     }
 }
