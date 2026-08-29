@@ -1,7 +1,7 @@
 {
   "agentProvider": {
     "title": "Agent Provider",
-    "menuLabel": "Agent Provider",
+    "menuLabel": "AI服务商",
     "providers": {
       "title": "LLM 提供商",
       "add": "新增提供商",

@@ -136,13 +136,25 @@ async fn realtime_connection(socket: WebSocket, state: AppState) {
 
     loop {
         tokio::select! {
-            // Inbound frames: only used to detect closure today. Reserved for
-            // future client-driven subscribe/unsubscribe if we ever want to
-            // narrow topics over a single WS connection.
+            // Inbound frames: respond to client ping probes with pong so the
+            // UI can measure RTT. Other frames are reserved for future
+            // client-driven subscribe/unsubscribe.
             incoming = rx.next() => {
                 match incoming {
                     None | Some(Ok(Message::Close(_))) => break,
                     Some(Err(_)) => break,
+                    Some(Ok(Message::Text(text))) => {
+                        if let Some(seq) = parse_ping_seq(&text) {
+                            let reply = json!({
+                                "type": "pong",
+                                "seq": seq,
+                                "server_time": chrono::Utc::now().to_rfc3339(),
+                            });
+                            if tx.send(Message::Text(reply.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -249,4 +261,16 @@ async fn forward_delta<T: Serialize>(
             "broadcast closed",
         ))),
     }
+}
+
+/// Cheap extractor for `{ "type": "ping", "seq": <number> }` payloads.
+/// Returns the sequence number if the frame is a client ping probe, else `None`.
+/// We don't use full serde here — the only producer is our own web client, so
+/// a minimal scan avoids touching the rest of the frame shape.
+fn parse_ping_seq(text: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    if v.get("type")?.as_str()? != "ping" {
+        return None;
+    }
+    v.get("seq")?.as_u64()
 }

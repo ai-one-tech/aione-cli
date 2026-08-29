@@ -27,12 +27,14 @@ export const REALTIME_TOPICS: readonly RealtimeTopic[] = [
   'probe_events',
 ]
 
-export type RealtimeFrameKind = 'snapshot' | 'delta' | 'ping'
+export type RealtimeFrameKind = 'snapshot' | 'delta' | 'ping' | 'pong'
 
 export interface RealtimeFrame<T = unknown> {
   readonly type: RealtimeFrameKind
   readonly topic?: RealtimeTopic
   readonly data?: T
+  readonly seq?: number
+  readonly server_time?: string
 }
 
 export type RealtimeConnectionState = 'connecting' | 'open' | 'closed'
@@ -59,6 +61,12 @@ export interface RealtimeDiagnostics {
   readonly reconnectAttempts: number
   /** True when the underlying socket is gone and a retry is scheduled. */
   readonly reconnectScheduled: boolean
+  /** RTT of the most recent completed client→server ping/pong round trip. `null` if no sample yet. */
+  readonly lastRttMs: number | null
+  /** Mean RTT over the most recent 10 samples. `null` if no sample yet. */
+  readonly avgRttMs: number | null
+  /** Number of completed ping/pong samples in the rolling window. Capped at 10. */
+  readonly probeCount: number
 }
 
 interface TopicRegistryEntry<T> {
@@ -87,9 +95,31 @@ class RealtimeClient {
     lastClosedAt: null,
     reconnectAttempts: 0,
     reconnectScheduled: false,
+    lastRttMs: null,
+    avgRttMs: null,
+    probeCount: 0,
   }
   private readonly diagnosticsListeners = new Set<() => void>()
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private pingTimer: ReturnType<typeof setInterval> | null = null
+  /** Outstanding ping sequence numbers → send timestamp (ms). Pongs look these up to compute RTT. */
+  private readonly pendingPings = new Map<number, number>()
+  /** Next ping sequence number; monotonic across reconnects. */
+  private nextPingSeq = 1
+  /** Rolling window of the most recent RTT samples. Older entries are evicted FIFO. */
+  private readonly rttWindow: number[] = []
+  /** Soft cap on the rolling window size. */
+  private static readonly RTT_WINDOW_SIZE = 10
+  /** Ping cadence. Aligned with the server's 15s heartbeat but slightly faster. */
+  private static readonly PING_INTERVAL_MS = 10_000
+  /**
+   * Hard ceiling on how long a single ping can sit unanswered before we treat
+   * the socket as half-open (TCP says OPEN, no RST, but the peer has stopped
+   * responding). Slightly larger than the server's heartbeat tick so a single
+   * slow round doesn't false-positive; small enough that the UI flips red
+   * within ~2 ping intervals of a real outage.
+   */
+  private static readonly PONG_TIMEOUT_MS = 15_000
   private explicitlyStopped = false
 
   /** Starts (or returns to) the connection. Safe to call repeatedly. */
@@ -111,10 +141,12 @@ class RealtimeClient {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
+    this.stopPingTimer()
     if (this.socket) {
       this.socket.close()
       this.socket = null
     }
+    this.resetProbeState()
     this.updateDiagnostics({ reconnectScheduled: false })
   }
 
@@ -194,6 +226,7 @@ class RealtimeClient {
         lastConnectedAt: Date.now(),
         reconnectScheduled: false,
       })
+      this.startPingTimer()
     }
     socket.onmessage = (event) => {
       this.handleFrame(event.data)
@@ -204,6 +237,8 @@ class RealtimeClient {
       this.updateDiagnostics({ state: 'closed' })
     }
     socket.onclose = () => {
+      this.stopPingTimer()
+      this.resetProbeState()
       this.socket = null
       this.updateDiagnostics({ state: 'closed', lastClosedAt: Date.now() })
       if (!this.explicitlyStopped) this.scheduleReconnect()
@@ -232,6 +267,10 @@ class RealtimeClient {
       return
     }
     if (frame.type === 'ping') return
+    if (frame.type === 'pong') {
+      this.recordPong(frame.seq)
+      return
+    }
     const topic = frame.topic
     if (!topic) return
     const entry = this.handlers.get(topic)
@@ -251,6 +290,104 @@ class RealtimeClient {
         }
       }
     }
+  }
+
+  /** Starts the 10s ping cadence. Idempotent — repeated calls reset the timer without doubling it. */
+  private startPingTimer(): void {
+    this.stopPingTimer()
+    // Fire one immediately so the UI gets an early RTT reading while the
+    // first heartbeat round-trip is still pending.
+    this.sendPing()
+    this.pingTimer = setInterval(() => this.sendPing(), RealtimeClient.PING_INTERVAL_MS)
+  }
+
+  private stopPingTimer(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer)
+      this.pingTimer = null
+    }
+  }
+
+  private sendPing(): void {
+    const socket = this.socket
+    if (!socket || socket.readyState !== WebSocket.OPEN) return
+    // Reap before sending — if a previous ping has been waiting past the
+    // timeout window, the socket is half-open (TCP says OPEN, peer is gone)
+    // and `close()` is the only way to surface that to `onclose`.
+    if (this.reapStalePings()) return
+    const seq = this.nextPingSeq++
+    this.pendingPings.set(seq, Date.now())
+    try {
+      socket.send(JSON.stringify({ type: 'ping', seq }))
+    } catch (err) {
+      // send() on a stale socket can throw — drop the entry so the map
+      // doesn't grow unbounded while we wait for an onclose that may never
+      // arrive.
+      this.pendingPings.delete(seq)
+      console.warn('realtime: ping send failed', err)
+    }
+  }
+
+  private recordPong(seq: number | undefined): void {
+    if (typeof seq !== 'number') return
+    const sentAt = this.pendingPings.get(seq)
+    if (sentAt === undefined) return
+    this.pendingPings.delete(seq)
+    const rtt = Math.max(0, Date.now() - sentAt)
+    this.pushRttSample(rtt)
+    // A late pong can reveal an even older unanswered ping — sweep after
+    // every ack so half-open is detected within one pong instead of waiting
+    // for the next ping-interval tick.
+    this.reapStalePings()
+  }
+
+  /**
+   * Drop any pings older than `PONG_TIMEOUT_MS` and, if we found any,
+   * force-close the socket so `onclose` runs the reconnect path.
+   *
+   * Returns `true` when the socket was forced closed.
+   */
+  private reapStalePings(): boolean {
+    const now = Date.now()
+    let foundStale = false
+    for (const [seq, sentAt] of this.pendingPings) {
+      if (now - sentAt > RealtimeClient.PONG_TIMEOUT_MS) {
+        this.pendingPings.delete(seq)
+        foundStale = true
+      }
+    }
+    if (!foundStale) return false
+    console.warn(
+      `realtime: pong timeout (>${RealtimeClient.PONG_TIMEOUT_MS}ms), forcing reconnect`,
+    )
+    // close() is synchronous; onclose fires asynchronously and will run
+    // scheduleReconnect because explicitlyStopped is still false.
+    this.socket?.close()
+    return true
+  }
+
+  private pushRttSample(rtt: number): void {
+    this.rttWindow.push(rtt)
+    while (this.rttWindow.length > RealtimeClient.RTT_WINDOW_SIZE) {
+      this.rttWindow.shift()
+    }
+    const avg = this.rttWindow.reduce((a, b) => a + b, 0) / this.rttWindow.length
+    this.updateDiagnostics({
+      lastRttMs: rtt,
+      avgRttMs: Math.round(avg),
+      probeCount: this.rttWindow.length,
+    })
+  }
+
+  /**
+   * Drop any in-flight pings and clear the RTT window when the socket closes.
+   * The next open starts the window fresh; otherwise stale samples from a
+   * dead socket would survive into the new connection.
+   */
+  private resetProbeState(): void {
+    this.pendingPings.clear()
+    this.rttWindow.length = 0
+    this.updateDiagnostics({ lastRttMs: null, avgRttMs: null, probeCount: 0 })
   }
 }
 
