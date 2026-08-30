@@ -11,6 +11,7 @@ pub mod configs;
 pub mod installations;
 pub mod mappings;
 pub mod multi_user_apply;
+pub mod official;
 pub mod os_users;
 pub mod preview;
 pub mod provider_models;
