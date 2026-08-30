@@ -47,6 +47,28 @@ export default {
           DEFAULT: 'hsl(var(--card))',
           foreground: 'hsl(var(--card-foreground))',
         },
+        protocol: {
+          anthropic: {
+            DEFAULT: 'hsl(var(--protocol-anthropic))',
+            fg: 'hsl(var(--protocol-anthropic-fg))',
+            border: 'hsl(var(--protocol-anthropic-border))',
+          },
+          openai: {
+            DEFAULT: 'hsl(var(--protocol-openai))',
+            fg: 'hsl(var(--protocol-openai-fg))',
+            border: 'hsl(var(--protocol-openai-border))',
+          },
+          gemini: {
+            DEFAULT: 'hsl(var(--protocol-gemini))',
+            fg: 'hsl(var(--protocol-gemini-fg))',
+            border: 'hsl(var(--protocol-gemini-border))',
+          },
+          custom: {
+            DEFAULT: 'hsl(var(--protocol-custom))',
+            fg: 'hsl(var(--protocol-custom-fg))',
+            border: 'hsl(var(--protocol-custom-border))',
+          },
+        },
       },
       borderRadius: {
         lg: 'var(--radius)',

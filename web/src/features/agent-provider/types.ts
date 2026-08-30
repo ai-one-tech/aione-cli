@@ -221,3 +221,19 @@ export interface TestProviderRequest {
   model_id: string
   protocol?: Protocol
 }
+
+/**
+ * POST /api/agent-provider/providers/:id/models body.
+ *
+ * 用户在 ProviderFormDialog 点 "+" 手动新增单条模型。
+ * - `model_id` 必填；空白会被后端拒绝。
+ * - `protocol` 可选：显式优先于后端启发式（claude → anthropic, gemini → gemini, 其他 → openai）。
+ * - `enabled` 可选：缺省 `false` —— 用户场景是"先添加再决定启用"。
+ */
+export interface AddProviderModelRequest {
+  model_id: string
+  label?: string
+  protocol?: Protocol
+  owned_by?: string
+  enabled?: boolean
+}

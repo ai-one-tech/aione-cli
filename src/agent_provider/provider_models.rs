@@ -89,6 +89,11 @@ pub fn get_model(db: &Database, id: &str) -> anyhow::Result<Option<ProviderModel
 }
 
 // Wired in Task 11: HTTP API layer.
+//
+// `enabled` 仅控制「新行 insert」的默认值。已存在的行 update 时不动 enabled
+// 字段 —— fetch-models 反复拉取同一模型时, 用户之前手动 toggle 过的开关
+// 必须保留. fetch_provider_models handler 传 `false` 让「拉取」路径默认
+// 不启用任何模型, 用户在 UI 上手动按需启用.
 #[allow(dead_code)]
 pub fn upsert_model(
     db: &Database,
@@ -97,10 +102,9 @@ pub fn upsert_model(
     label: Option<&str>,
     protocol: Option<&Protocol>,
     owned_by: Option<&str>,
+    enabled: bool,
 ) -> anyhow::Result<String> {
     let conn = db.conn()?;
-    // 已存在则更新 label + last_seen_at + protocol + owned_by；否则插入新行
-    // （id = uuid, enabled=1）
     let exists: Option<String> = conn
         .query_row(
             "select id from ap_provider_models where provider_id = ?1 and model_id = ?2",
@@ -122,13 +126,79 @@ pub fn upsert_model(
             let new_id = Uuid::new_v4().to_string();
             conn.execute(
                 "insert into ap_provider_models (id, provider_id, model_id, label, enabled, last_seen_at, protocol, owned_by) \
-                 values (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)",
-                rusqlite::params![new_id, provider_id, model_id, label, now, protocol_str, owned_by],
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    new_id,
+                    provider_id,
+                    model_id,
+                    label,
+                    enabled as i64,
+                    now,
+                    protocol_str,
+                    owned_by,
+                ],
             )?;
             new_id
         }
     };
     Ok(id)
+}
+
+/// 用户显式"新增单条模型"。与 `upsert_model` 的区别：
+///
+/// - `upsert_model` 是 fetch-models 的同步语义：已存在静默更新（不动 enabled），
+///   适合批量从上游拉取时合并去重。
+/// - `add_model` 是用户点 "+" 的语义：先探查 `(provider_id, model_id)` 是否
+///   已存在，已存在则直接 `Err("model already exists: ...")`，由 handler 映射
+///   为 409 让前端提示；不静默覆盖，避免用户误操作吞掉手动 toggle 的 enabled 状态。
+///
+/// `enabled` 由调用方显式传入（默认 false —— 用户场景是"先添加再决定启用"）。
+/// `protocol` 传 `None` 时写 SQL NULL（与 `upsert_model` 一致）；调用方若想做
+/// 启发式推断，请在 handler 层用 [`infer_protocol_from_model_id`] 解析后再传
+/// 入 `Some(&p)`，本函数不内置推断。
+///
+/// 返回新行的 `id`。
+#[allow(dead_code)]
+pub fn add_model(
+    db: &Database,
+    provider_id: &str,
+    model_id: &str,
+    label: Option<&str>,
+    protocol: Option<&Protocol>,
+    owned_by: Option<&str>,
+    enabled: bool,
+) -> anyhow::Result<String> {
+    let conn = db.conn()?;
+    // 探查唯一约束 (provider_id, model_id)，已存在时直接拒绝，
+    // 不走 upsert 静默更新路径，避免破坏 enabled / 用户的协议覆盖。
+    let exists: Option<String> = conn
+        .query_row(
+            "select id from ap_provider_models where provider_id = ?1 and model_id = ?2",
+            [provider_id, model_id],
+            |r| r.get(0),
+        )
+        .ok();
+    if exists.is_some() {
+        anyhow::bail!("model already exists: {model_id}");
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let protocol_str = protocol.map(|p| p.as_str());
+    let new_id = Uuid::new_v4().to_string();
+    conn.execute(
+        "insert into ap_provider_models (id, provider_id, model_id, label, enabled, last_seen_at, protocol, owned_by) \
+         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        rusqlite::params![
+            new_id,
+            provider_id,
+            model_id,
+            label,
+            enabled as i64,
+            now,
+            protocol_str,
+            owned_by,
+        ],
+    )?;
+    Ok(new_id)
 }
 
 // Wired in Task 11: HTTP API layer.
@@ -160,16 +230,29 @@ pub fn set_protocol(db: &Database, id: &str, protocol: &Protocol) -> anyhow::Res
 /// 入参 `models` 是 `(model_id, owned_by)` 元组列表：`owned_by` 对应上游
 /// `/v1/models` 响应里的 `owned_by` 字段 (例如 "openai" / "deepmind")，
 /// 上游缺省时传 `None`。落库后供前端列表第二行展示。
+///
+/// `enabled` 仅控制「首次插入」的新行默认是否启用。已存在行 update 时
+/// 不动 enabled (保留用户手动 toggle 过的状态). fetch_provider_models
+/// handler 固定传 `false`, 让「拉取」路径不自动启用任何模型.
 #[allow(dead_code)]
 pub fn upsert_models_from_list(
     db: &Database,
     provider_id: &str,
     models: Vec<(String, Option<String>)>,
     protocol: Option<&Protocol>,
+    enabled: bool,
 ) -> anyhow::Result<usize> {
     let mut n = 0;
     for (model_id, owned_by) in models {
-        upsert_model(db, provider_id, &model_id, None, protocol, owned_by.as_deref())?;
+        upsert_model(
+            db,
+            provider_id,
+            &model_id,
+            None,
+            protocol,
+            owned_by.as_deref(),
+            enabled,
+        )?;
         n += 1;
     }
     Ok(n)
@@ -229,6 +312,7 @@ mod tests {
                 ("gpt-3.5".into(), None),
             ],
             None,
+            false,
         )
         .unwrap();
         let models = list_models_for_provider(&db, &p.id).unwrap();
@@ -242,12 +326,13 @@ mod tests {
     #[test]
     fn upsert_dedups_same_model_id() {
         let (_d, db, p) = db_with_provider();
-        upsert_models_from_list(&db, &p.id, vec![("gpt-4o".into(), None)], None).unwrap();
+        upsert_models_from_list(&db, &p.id, vec![("gpt-4o".into(), None)], None, false).unwrap();
         upsert_models_from_list(
             &db,
             &p.id,
             vec![("gpt-4o".into(), Some("openai".into())), ("gpt-3.5".into(), None)],
             None,
+            false,
         )
         .unwrap();
         let models = list_models_for_provider(&db, &p.id).unwrap();
@@ -260,13 +345,31 @@ mod tests {
     #[test]
     fn set_enabled_toggles_flag() {
         let (_d, db, p) = db_with_provider();
-        upsert_models_from_list(&db, &p.id, vec![("gpt-4o".into(), None)], None).unwrap();
+        // fetch-models 默认不启用, 先 set_enabled(true) 模拟用户手动启用
+        upsert_models_from_list(&db, &p.id, vec![("gpt-4o".into(), None)], None, false).unwrap();
         let models = list_models_for_provider(&db, &p.id).unwrap();
         let id = &models[0].id;
-        assert!(models[0].enabled);
+        assert!(!models[0].enabled, "新行默认应为 disabled, 由用户手动 toggle");
+        set_enabled(&db, id, true).unwrap();
+        let on = list_models_for_provider(&db, &p.id).unwrap();
+        assert!(on[0].enabled);
         set_enabled(&db, id, false).unwrap();
         let after = list_models_for_provider(&db, &p.id).unwrap();
-        assert!(!after.is_empty() && !after[0].enabled);
+        assert!(!after[0].enabled);
+    }
+
+    #[test]
+    fn upsert_preserves_existing_enabled_flag() {
+        let (_d, db, p) = db_with_provider();
+        // 首次 fetch (默认 disabled)
+        upsert_models_from_list(&db, &p.id, vec![("gpt-4o".into(), None)], None, false).unwrap();
+        // 用户手动启用
+        let id = list_models_for_provider(&db, &p.id).unwrap()[0].id.clone();
+        set_enabled(&db, &id, true).unwrap();
+        // 再次 fetch 同一条模型 —— update 分支不动 enabled, 用户之前的选择必须保留
+        upsert_models_from_list(&db, &p.id, vec![("gpt-4o".into(), None)], None, true).unwrap();
+        let after = list_models_for_provider(&db, &p.id).unwrap();
+        assert!(after[0].enabled, "二次 fetch 不应 reset 用户手动 enable 的状态");
     }
 
     #[test]
@@ -280,6 +383,7 @@ mod tests {
                 ("claude-3.5-sonnet".into(), Some("anthropic".into())),
             ],
             Some(&Protocol::Anthropic),
+            false,
         )
         .unwrap();
         let models = list_models_for_provider(&db, &p.id).unwrap();
@@ -319,6 +423,7 @@ mod tests {
                 ("deepseek-v3".into(), Some("deepseek".into())),
             ],
             Some(&Protocol::Openai),
+            false,
         )
         .unwrap();
         let models = list_models_for_provider(&db, &p.id).unwrap();
@@ -358,12 +463,116 @@ mod tests {
     #[test]
     fn set_protocol_overrides_existing_value() {
         let (_d, db, p) = db_with_provider();
-        upsert_models_from_list(&db, &p.id, vec![("gpt-4o".into(), None)], None).unwrap();
+        upsert_models_from_list(&db, &p.id, vec![("gpt-4o".into(), None)], None, false).unwrap();
         let models = list_models_for_provider(&db, &p.id).unwrap();
         let id = &models[0].id;
         assert_eq!(models[0].protocol, None);
         set_protocol(&db, id, &Protocol::Anthropic).unwrap();
         let after = list_models_for_provider(&db, &p.id).unwrap();
         assert_eq!(after[0].protocol, Some(Protocol::Anthropic));
+    }
+
+    // ---------------- add_model ----------------
+
+    #[test]
+    fn add_model_inserts_new_row() {
+        let (_d, db, p) = db_with_provider();
+        let new_id = add_model(
+            &db,
+            &p.id,
+            "gpt-4o",
+            Some("GPT-4o"),
+            Some(&Protocol::Openai),
+            Some("openai"),
+            true,
+        )
+        .unwrap();
+        let models = list_models_for_provider(&db, &p.id).unwrap();
+        assert_eq!(models.len(), 1);
+        let m = &models[0];
+        assert_eq!(m.id, new_id);
+        assert_eq!(m.provider_id, p.id);
+        assert_eq!(m.model_id, "gpt-4o");
+        assert_eq!(m.label.as_deref(), Some("GPT-4o"));
+        assert!(m.enabled);
+        assert_eq!(m.protocol, Some(Protocol::Openai));
+        assert_eq!(m.owned_by.as_deref(), Some("openai"));
+        // last_seen_at 必须非空, 由 add_model 自动写入
+        assert!(!m.last_seen_at.is_empty());
+    }
+
+    #[test]
+    fn add_model_conflict_when_exists() {
+        let (_d, db, p) = db_with_provider();
+        // 先用 upsert_models_from_list 模拟"上游已经有这条模型"
+        upsert_models_from_list(&db, &p.id, vec![("gpt-4o".into(), None)], None, false).unwrap();
+        // 再用 add_model 加同一条, 应被拒绝
+        let err = add_model(
+            &db,
+            &p.id,
+            "gpt-4o",
+            None,
+            Some(&Protocol::Openai),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("already exists"),
+            "expected conflict, got: {err}"
+        );
+        // 列表行数应仍为 1, 且未被覆盖
+        let models = list_models_for_provider(&db, &p.id).unwrap();
+        assert_eq!(models.len(), 1);
+        assert!(!models[0].enabled, "add_model must not flip existing enabled (upsert 默认 disabled)");
+    }
+
+    #[test]
+    fn add_model_explicit_protocol_overrides_heuristic() {
+        let (_d, db, p) = db_with_provider();
+        // model_id 含 claude, 启发式会落到 Anthropic; 但显式传 Openai 应被尊重
+        add_model(
+            &db,
+            &p.id,
+            "my-claude-fork",
+            None,
+            Some(&Protocol::Openai),
+            None,
+            false,
+        )
+        .unwrap();
+        let models = list_models_for_provider(&db, &p.id).unwrap();
+        assert_eq!(models[0].protocol, Some(Protocol::Openai));
+    }
+
+    #[test]
+    fn add_model_heuristic_inference_when_protocol_none() {
+        let (_d, db, p) = db_with_provider();
+        // protocol=None 时, 入库 protocol 列写 NULL (与 upsert_model 对齐).
+        // 启发式推断应在 handler 层完成, 这里只验证 NULL 落库行为.
+        add_model(&db, &p.id, "anything", None, None, None, false).unwrap();
+        let models = list_models_for_provider(&db, &p.id).unwrap();
+        assert_eq!(models[0].protocol, None);
+    }
+
+    #[test]
+    fn add_model_default_enabled_false() {
+        let (_d, db, p) = db_with_provider();
+        add_model(&db, &p.id, "model-off", None, Some(&Protocol::Openai), None, false).unwrap();
+        add_model(&db, &p.id, "model-on", None, Some(&Protocol::Openai), None, true).unwrap();
+        let models = list_models_for_provider(&db, &p.id).unwrap();
+        let off = models.iter().find(|m| m.model_id == "model-off").unwrap();
+        let on = models.iter().find(|m| m.model_id == "model-on").unwrap();
+        assert!(!off.enabled);
+        assert!(on.enabled);
+    }
+
+    #[test]
+    fn add_model_label_owned_by_optional() {
+        let (_d, db, p) = db_with_provider();
+        add_model(&db, &p.id, "bare", None, Some(&Protocol::Openai), None, false).unwrap();
+        let models = list_models_for_provider(&db, &p.id).unwrap();
+        assert_eq!(models[0].label, None);
+        assert_eq!(models[0].owned_by, None);
     }
 }

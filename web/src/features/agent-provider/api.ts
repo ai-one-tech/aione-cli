@@ -1,6 +1,7 @@
 // web/src/features/agent-provider/api.ts
 import { api } from '../../lib/api'
 import type {
+  AddProviderModelRequest,
   Agent,
   AgentConfig,
   ApplyBindingRequest,
@@ -95,6 +96,11 @@ export const agentProviderApi = {
     ),
   listProviderModels: (id: string) =>
     api<ProviderModel[]>(`/api/agent-provider/providers/${encodeURIComponent(id)}/models`),
+  addProviderModel: (id: string, req: AddProviderModelRequest) =>
+    api<ProviderModel>(
+      `/api/agent-provider/providers/${encodeURIComponent(id)}/models`,
+      { method: 'POST', body: JSON.stringify(req) },
+    ),
   setProviderModelEnabled: (id: string, modelId: string, enabled: boolean) =>
     api<{ ok: true }>(
       `/api/agent-provider/providers/${encodeURIComponent(id)}/models/${encodeURIComponent(modelId)}`,

@@ -34,6 +34,26 @@
     --ring: 222.2 84% 4.9%;
 
     --radius: 0.5rem;
+
+    /* 协议品牌色：按各家官方主题色取色, 这里只给 hsl 三元组.
+       -H 是浅色背景（10–12% 饱和度, 90+% 亮度）;
+       -fg 是深色前景（约 50% 亮度, 30%+ 饱和度, 深色模式下抬到 70% 亮度）.
+       各协议互不重叠, 即使多个协议同 tag 一眼可分. */
+    --protocol-anthropic: 14 60% 92%;
+    --protocol-anthropic-fg: 14 60% 38%;
+    --protocol-anthropic-border: 14 60% 70%;
+
+    --protocol-openai: 158 60% 92%;
+    --protocol-openai-fg: 158 84% 28%;
+    --protocol-openai-border: 158 60% 60%;
+
+    --protocol-gemini: 217 90% 93%;
+    --protocol-gemini-fg: 217 91% 40%;
+    --protocol-gemini-border: 217 90% 70%;
+
+    --protocol-custom: 215 16% 92%;
+    --protocol-custom-fg: 215 16% 35%;
+    --protocol-custom-border: 215 16% 78%;
   }
 
   .dark {
@@ -65,6 +85,23 @@
     --border: 217 32% 17%;
     --input: 217 32% 17%;
     --ring: 212.7 26.8% 83.9%;
+
+    /* 暗色模式：把背景压暗、饱和度拉低, 前景提到 60%+ 亮度, 边框用 35% 亮度. */
+    --protocol-anthropic: 14 35% 18%;
+    --protocol-anthropic-fg: 14 70% 72%;
+    --protocol-anthropic-border: 14 50% 32%;
+
+    --protocol-openai: 158 40% 14%;
+    --protocol-openai-fg: 158 60% 65%;
+    --protocol-openai-border: 158 40% 28%;
+
+    --protocol-gemini: 217 50% 18%;
+    --protocol-gemini-fg: 217 90% 72%;
+    --protocol-gemini-border: 217 60% 32%;
+
+    --protocol-custom: 215 14% 18%;
+    --protocol-custom-fg: 215 14% 70%;
+    --protocol-custom-border: 215 14% 30%;
   }
 }
 

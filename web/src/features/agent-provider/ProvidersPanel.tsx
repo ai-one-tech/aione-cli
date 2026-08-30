@@ -1,29 +1,43 @@
 // web/src/features/agent-provider/ProvidersPanel.tsx
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   useProviders,
   useCreateProvider,
   useUpdateProvider,
   useDeleteProvider,
-  useProviderModels,
 } from './hooks/useProviders'
 import { ProviderFormDialog } from './ProviderFormDialog'
+import { DeleteProviderDialog } from './DeleteProviderDialog'
 import type { NewProvider, Protocol, Provider } from './types'
 import { Button } from '../../components/ui/button'
+import { Badge } from '../../components/ui/badge'
 import { useI18n } from '../../i18n'
 
 /**
- * 从 Provider 渲染出"支持的协议"逗号分隔字符串。
+ * 协议 → Badge 色调的映射。
+ * 颜色取自各家官方品牌主题色（OpenAI 绿 / Anthropic 橙 / Gemini 蓝），
+ * 通过 Badge 的 protocol-* tone + design token 渲染，浅深色模式自动适配。
+ * 'custom' 走中性灰，强调"非标准协议"。
+ */
+const protocolTone: Record<Protocol, 'protocol-openai' | 'protocol-anthropic' | 'protocol-gemini' | 'protocol-custom'> = {
+  openai: 'protocol-openai',
+  anthropic: 'protocol-anthropic',
+  gemini: 'protocol-gemini',
+  custom: 'protocol-custom',
+}
+
+/**
+ * 从 Provider 抽出"支持的协议"列表。
  * 兜底逻辑：优先 `supported_protocols`（多协议）；缺省时回退到单值 `protocol`；
- * 都没有时返回 'openai'（与后端 ensure_column 默认一致），保证 UI 永不崩。
+ * 都没有时返回 ['openai']（与后端 ensure_column 默认一致），保证 UI 永不崩。
  * 也处理 react-query 缓存里残留的旧 schema 对象。
  */
-export function supportedProtocolsLabel(p: Provider): string {
+export function supportedProtocols(p: Provider): Protocol[] {
   const sp = (p as unknown as { supported_protocols?: Protocol[] }).supported_protocols
-  if (Array.isArray(sp) && sp.length > 0) return sp.join(', ')
+  if (Array.isArray(sp) && sp.length > 0) return sp
   const single = (p as unknown as { protocol?: Protocol }).protocol
-  if (single) return single
-  return 'openai'
+  if (single) return [single]
+  return ['openai']
 }
 
 export function ProvidersPanel() {
@@ -35,17 +49,35 @@ export function ProvidersPanel() {
 
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<Provider | null>(null)
-  const [activeProviderId, setActiveProviderId] = useState<string | null>(null)
-  const { data: models = [] } = useProviderModels(activeProviderId)
+  // 复制模式：从已有 provider 预填字段，但保存走 createMut, 不修改源 provider.
+  // 与 editing 互斥（同一时刻只能有一个）。
+  const [duplicating, setDuplicating] = useState<Provider | null>(null)
+  // 删除确认弹窗：存"待删的那条 provider"以驱动 DeleteProviderDialog 显隐.
+  // 用 Provider 实例而非 id：弹窗正文要展示 name, 同时 deleteMut.mutate 接收 id.
+  // 与 editing/duplicating 一致，"非 null 即打开"是受控派生.
+  const [pendingDelete, setPendingDelete] = useState<Provider | null>(null)
+  // 删除失败时把 useDeleteProvider 的 error 翻译成中文提示语, 给到弹窗顶部
+  // 错误条. 成功路径由弹窗 onConfirm 内部 reset / setPendingDelete(null) 走.
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+  // 弹窗打开时如果上次的错误还在, 清掉, 防止"上次失败 → 重新打开还显示老错".
+  useEffect(() => {
+    if (pendingDelete) setDeleteError(null)
+  }, [pendingDelete])
 
-  async function handleSubmit(req: NewProvider) {
+  async function handleSubmit(req: NewProvider): Promise<Provider | undefined> {
     if (editing) {
+      // 编辑模式：保存即关闭 dialog, 与历史行为一致
       await updateMut.mutateAsync({ id: editing.id, req })
+      setFormOpen(false)
+      setEditing(null)
+      return undefined
     } else {
-      await createMut.mutateAsync(req)
+      // 新增 / 复制模式：dialog 保持打开, 把落库后的 Provider 返回给 dialog,
+      // 由 dialog 内部派生 effectiveProviderId, 启用模型列表/测试区段.
+      // dialog 不要修改 editing / duplicating —— 否则会触发 useEffect 清空用户字段.
+      const created = await createMut.mutateAsync(req)
+      return created
     }
-    setFormOpen(false)
-    setEditing(null)
   }
 
   return (
@@ -55,7 +87,6 @@ export function ProvidersPanel() {
         <Button
           onClick={() => {
             setEditing(null)
-            setActiveProviderId(null)
             setFormOpen(true)
           }}
         >
@@ -69,18 +100,34 @@ export function ProvidersPanel() {
           {providers.map((p) => (
             <li key={p.id} className="rounded-md border p-3">
               <div className="flex items-start justify-between">
-                <div>
+                <div className="min-w-0 flex-1">
                   <div className="text-base font-semibold">{p.name}</div>
-                  <div className="text-xs text-muted-foreground">
-                    {supportedProtocolsLabel(p)} · {p.base_url}
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    {supportedProtocols(p).map((proto) => (
+                      <Badge key={proto} tone={protocolTone[proto]}>
+                        {proto}
+                      </Badge>
+                    ))}
+                    <span className="truncate text-xs text-muted-foreground">
+                      {p.base_url}
+                    </span>
                   </div>
                 </div>
                 <div className="flex gap-2">
                   <Button
-                    variant="ghost"
+                    variant="secondary"
+                    onClick={() => {
+                      setEditing(null)
+                      setDuplicating(p)
+                      setFormOpen(true)
+                    }}
+                  >
+                    {t('agentProvider.providers.duplicate')}
+                  </Button>
+                  <Button
+                    variant="secondary"
                     onClick={() => {
                       setEditing(p)
-                      setActiveProviderId(p.id)
                       setFormOpen(true)
                     }}
                   >
@@ -88,30 +135,53 @@ export function ProvidersPanel() {
                   </Button>
                   <Button
                     variant="destructive"
-                    onClick={() => deleteMut.mutate(p.id)}
+                    onClick={() => {
+                      // 由 DeleteProviderDialog 二次确认后真正发起 deleteMut.mutate.
+                      // 这里只 setPendingDelete, 弹窗关闭前不要碰 deleteMut —— 否则
+                      // 用户以为还有退路, 实际已发出删除请求.
+                      setPendingDelete(p)
+                    }}
                   >
                     {t('agentProvider.providers.delete')}
                   </Button>
                 </div>
               </div>
-              {activeProviderId === p.id && models.length > 0 && (
-                <div className="mt-2 text-xs text-muted-foreground">
-                  已加载 {models.length} 个模型（启用 {models.filter((m) => m.enabled).length}）
-                </div>
-              )}
             </li>
           ))}
         </ul>
       )}
       <ProviderFormDialog
         open={formOpen}
-        initial={editing ?? undefined}
+        mode={editing ? 'edit' : duplicating ? 'duplicate' : 'create'}
+        initial={editing ?? duplicating ?? undefined}
         onClose={() => {
           setFormOpen(false)
           setEditing(null)
-          setActiveProviderId(null)
+          setDuplicating(null)
         }}
         onSubmit={handleSubmit}
+      />
+      <DeleteProviderDialog
+        provider={pendingDelete}
+        error={deleteError}
+        isDeleting={deleteMut.isPending}
+        onClose={() => setPendingDelete(null)}
+        onConfirm={(p) => {
+          // 二次确认：真正调 deleteMut. 成功 → 关闭弹窗并清错;
+          // 失败 → 把 error 透传给弹窗顶部错误条 (i18n 兜底英文).
+          deleteMut.mutate(p.id, {
+            onSuccess: () => {
+              setPendingDelete(null)
+              setDeleteError(null)
+            },
+            onError: (err) => {
+              const msg =
+                (err as { response?: { data?: { error?: string } }; message?: string })?.response?.data
+                  ?.error ?? (err as { message?: string })?.message ?? '删除失败'
+              setDeleteError(msg)
+            },
+          })
+        }}
       />
     </section>
   )

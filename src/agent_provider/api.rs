@@ -91,7 +91,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/agent-provider/providers/:id/models",
-            get(list_provider_models),
+            get(list_provider_models).post(add_provider_model),
         )
         .route(
             "/api/agent-provider/providers/:id/models/:model_id",
@@ -389,6 +389,10 @@ async fn fetch_provider_models(
         &id,
         models,
         Some(&protocol),
+        // fetch-models 默认不启用任何模型 —— 用户在 UI 上手动按需启用,
+        // 避免「拉一次就把 provider 全部模型当成 active」造成的误连.
+        // 已存在的行 update 时不动 enabled, 用户之前的 toggle 状态保留.
+        false,
     )
     .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({"upserted": n})))
@@ -401,6 +405,98 @@ async fn list_provider_models(
     let m = agent_provider::provider_models::list_models_for_provider(&s.inner.db, &id)
         .unwrap_or_default();
     Json(json!(m))
+}
+
+/// POST /api/agent-provider/providers/:id/models 的请求体。
+///
+/// - `model_id` 必填；前端传空 / 仅空白时由 handler 拒绝（400）。
+/// - `label` / `owned_by` 可选；空白字符串会被归一化为 `None` 落库。
+/// - `protocol` 可选；显式优先于启发式。`openai` / `anthropic` / `gemini`
+///   / `custom`，无法识别 → 400。
+/// - `enabled` 可选；缺省 `false` —— 用户场景是"先添加再决定启用"，与
+///   `fetch_provider_models` 默认全启用的语义区分开。
+#[derive(Debug, serde::Deserialize)]
+struct AddProviderModelRequest {
+    model_id: String,
+    label: Option<String>,
+    protocol: Option<String>,
+    owned_by: Option<String>,
+    enabled: Option<bool>,
+}
+
+/// POST /api/agent-provider/providers/:id/models —— 用户在 ProviderFormDialog
+/// 点 "+" 时手动新增单条模型。
+///
+/// 与 `fetch_provider_models`（批量从上游拉取）的区别：
+/// - 这里不需要发 HTTP，仅落库。
+/// - 不复用 `upsert_model`，因为它是 fetch 路径的"已存在静默更新"，会吞掉
+///   用户之前手动 toggle 的 enabled / protocol；本 handler 命中冲突时直接 409
+///   让前端提示（实现细节见 [`agent_provider::provider_models::add_model`]）。
+///
+/// 错误码：
+/// - provider 不存在 → 404
+/// - `model_id` 缺失 / 仅空白 / `protocol` 解析失败 / 解析出的协议不在
+///   `provider.supported_protocols` → 400
+/// - model_id 在该 provider 下已存在 → 409
+/// - 其他 DB 错 → 500
+async fn add_provider_model(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AddProviderModelRequest>,
+) -> Result<
+    Json<agent_provider::provider_models::ProviderModel>,
+    axum::http::StatusCode,
+> {
+    let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
+        .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
+    let model_id = req.model_id.trim();
+    if model_id.is_empty() {
+        return Err(axum::http::StatusCode::BAD_REQUEST);
+    }
+    // label / owned_by: trim 后空串归一为 None, 落库更干净.
+    let label = req.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let owned_by = req
+        .owned_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // 协议解析优先级: 显式 protocol > 启发式 (claude→anthropic, gemini→gemini,
+    // 其他→openai). 与 set_provider_model_enabled handler 保持一致.
+    let protocol = match req.protocol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => agent_provider::providers::Protocol::parse(s)
+            .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?,
+        None => agent_provider::provider_models::infer_protocol_from_model_id(model_id),
+    };
+    // 防呆: 解析出的协议必须在 provider.supported_protocols 内, 否则后续
+    // test_provider 会 PRECONDITION_FAILED. 早一步 400, 让前端能即时反馈.
+    if !provider.supported_protocols.contains(&protocol) {
+        return Err(axum::http::StatusCode::BAD_REQUEST);
+    }
+    let enabled = req.enabled.unwrap_or(false);
+    let new_id = agent_provider::provider_models::add_model(
+        &s.inner.db,
+        &id,
+        model_id,
+        label,
+        Some(&protocol),
+        owned_by,
+        enabled,
+    )
+    .map_err(|e| {
+        // 命中 UNIQUE(provider_id, model_id) 时 add_model 返回 "already exists"
+        // 错误, 映射到 409 让前端在面板里提示用户, 而不是 500 雪藏.
+        if e.to_string().contains("already exists") {
+            axum::http::StatusCode::CONFLICT
+        } else {
+            tracing::error!(provider_id = %id, model_id = %model_id, error = %e, "add_model failed");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        }
+    })?;
+    // 读回新行, 返回完整 ProviderModel, 前端无需再 GET.
+    let row = agent_provider::provider_models::get_model(&s.inner.db, &new_id)
+        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(row))
 }
 
 async fn set_provider_model_enabled(

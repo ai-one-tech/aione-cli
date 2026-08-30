@@ -1,7 +1,7 @@
 // web/src/features/agent-provider/hooks/useProviders.ts
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { agentProviderApi } from '../api'
-import type { NewProvider, UpdateProvider } from '../types'
+import type { AddProviderModelRequest, NewProvider, UpdateProvider } from '../types'
 
 export const providerKeys = {
   all: ['agent-provider', 'providers'] as const,
@@ -47,6 +47,17 @@ export function useFetchProviderModels() {
   return useMutation({
     mutationFn: (id: string) => agentProviderApi.fetchProviderModels(id),
     onSuccess: (_data, id) => qc.invalidateQueries({ queryKey: providerKeys.models(id) }),
+  })
+}
+
+/// 用户在 ProviderFormDialog 点 "+" 手动新增单条模型。
+/// 成功后让 react-query 重新拉 models 列表, 新行立刻出现在 UI.
+export function useAddProviderModel() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, req }: { id: string; req: AddProviderModelRequest }) =>
+      agentProviderApi.addProviderModel(id, req),
+    onSuccess: (_data, { id }) => qc.invalidateQueries({ queryKey: providerKeys.models(id) }),
   })
 }
 

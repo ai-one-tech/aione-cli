@@ -68,8 +68,14 @@ impl Transport for HttpTransport {
             req = req.header(k, v);
         }
         let resp = req.send().await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("HTTP {} for GET {url}", resp.status());
+        let status = resp.status();
+        if !status.is_success() {
+            // 带上响应体前 200 字节, 让上游 401/400/HTML 错误页能透传到 UI,
+            // 而不是被吞成泛化的 "xxx 端点不可达".
+            let preview = resp.text().await.unwrap_or_default();
+            let preview = preview.trim();
+            let head: String = preview.chars().take(200).collect();
+            anyhow::bail!("GET {url} → HTTP {status}: {head}");
         }
         Ok(resp.json().await?)
     }
@@ -84,8 +90,12 @@ impl Transport for HttpTransport {
             req = req.header(k, v);
         }
         let resp = req.send().await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("HTTP {} for POST {url}", resp.status());
+        let status = resp.status();
+        if !status.is_success() {
+            let preview = resp.text().await.unwrap_or_default();
+            let preview = preview.trim();
+            let head: String = preview.chars().take(200).collect();
+            anyhow::bail!("POST {url} → HTTP {status}: {head}");
         }
         Ok(resp.json().await?)
     }
@@ -145,6 +155,25 @@ pub fn chat_request(
     }
 }
 
+/// chat 端点鉴权头。Anthropic Messages API 要求 `x-api-key` +
+/// `anthropic-version`, 而不是 `Authorization: Bearer`; 其它协议
+/// (OpenAI / Gemini / Custom) 沿用 Bearer, 保持行为不变.
+///
+/// 值用 `String` 而非 `&str`, 是因为 `format!` 出来的 owned 内容需要
+/// 在外层 `Vec` 里生命周期独立, 不必让 caller 再 `String::from` 一遍。
+#[allow(dead_code)]
+pub fn chat_headers(api_key: &str, protocol: &Protocol) -> Vec<(&'static str, String)> {
+    match protocol {
+        Protocol::Anthropic => vec![
+            ("x-api-key", api_key.to_string()),
+            ("anthropic-version", "2023-06-01".to_string()),
+        ],
+        Protocol::Openai | Protocol::Gemini | Protocol::Custom => {
+            vec![("Authorization", format!("Bearer {api_key}"))]
+        }
+    }
+}
+
 // Wired in Task 11: HTTP API layer + Provider 配置页。
 ///
 /// 返回 `(model_id, owned_by)` 元组列表：
@@ -196,35 +225,53 @@ pub async fn run_test(
     model_id: &str,
 ) -> TestReport {
     let started = Instant::now();
-    let bearer = format!("Bearer {api_key}");
-    let auth = vec![("Authorization", bearer.as_str())];
+    // list_models 端点各家代理 (含直接连 Anthropic 的 /v1/models) 都接受
+    // Bearer, 不论协议; 这里固定走 Bearer 保持向后兼容. chat 端点才需要
+    // 按协议挑头 (Anthropic → x-api-key + anthropic-version).
+    let list_auth: Vec<(&str, String)> = vec![(
+        "Authorization",
+        format!("Bearer {api_key}"),
+    )];
 
     let list_url = list_models_url(base_url, protocol);
-    let list_ok = match transport.get_json(&list_url, auth.clone()).await {
-        Ok(_) => true,
-        Err(_) => false,
+    let list_err = match transport
+        .get_json(
+            &list_url,
+            list_auth.iter().map(|(k, v)| (*k, v.as_str())).collect(),
+        )
+        .await
+    {
+        Ok(_) => None,
+        Err(e) => Some(format!("list_models: {e}")),
     };
 
     let (chat_url, chat_body) = chat_request(base_url, protocol, model_id);
-    let chat_ok = match transport.post_json(&chat_url, auth, chat_body).await {
-        Ok(_) => true,
-        Err(_) => false,
+    let chat_auth = chat_headers(api_key, protocol);
+    let chat_auth_ref: Vec<(&str, &str)> = chat_auth
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let chat_err = match transport
+        .post_json(&chat_url, chat_auth_ref, chat_body)
+        .await
+    {
+        Ok(_) => None,
+        Err(e) => Some(format!("chat: {e}")),
     };
 
     let latency_ms = started.elapsed().as_millis() as u64;
-    let error = if !list_ok && !chat_ok {
-        Some("list_models 与 chat 端点均不可达".to_string())
-    } else if !list_ok {
-        Some("list_models 不可达".to_string())
-    } else if !chat_ok {
-        Some("chat 端点不可达".to_string())
-    } else {
-        None
+    // 优先展示更具体的那条错误, 方便前端排查 (例如 "chat: POST .../messages
+    // → HTTP 401: ..."). list 与 chat 都失败时拼起来.
+    let error = match (&list_err, &chat_err) {
+        (None, None) => None,
+        (Some(le), None) => Some(le.clone()),
+        (None, Some(ce)) => Some(ce.clone()),
+        (Some(le), Some(ce)) => Some(format!("{le}; {ce}")),
     };
 
     TestReport {
-        list_ok,
-        chat_ok,
+        list_ok: list_err.is_none(),
+        chat_ok: chat_err.is_none(),
         latency_ms,
         error,
     }
@@ -269,4 +316,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn chat_headers_anthropic_uses_x_api_key_and_version() {
+        let h = chat_headers("sk-test", &Protocol::Anthropic);
+        assert_eq!(h.len(), 2, "Anthropic 必须带两个头");
+        let map: std::collections::HashMap<&str, &str> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(map.get("x-api-key"), Some(&"sk-test"));
+        assert_eq!(map.get("anthropic-version"), Some(&"2023-06-01"));
+        assert!(
+            !map.contains_key("Authorization"),
+            "Anthropic 不应再带 Authorization Bearer"
+        );
+    }
+
+    #[test]
+    fn chat_headers_openai_uses_bearer() {
+        let h = chat_headers("k", &Protocol::Openai);
+        assert_eq!(h, vec![("Authorization", "Bearer k".to_string())]);
+    }
+
+    #[test]
+    fn chat_headers_gemini_and_custom_use_bearer() {
+        let g = chat_headers("k", &Protocol::Gemini);
+        assert_eq!(g, vec![("Authorization", "Bearer k".to_string())]);
+        let c = chat_headers("k", &Protocol::Custom);
+        assert_eq!(c, vec![("Authorization", "Bearer k".to_string())]);
+    }
 }
