@@ -17,6 +17,7 @@ import type {
   NewProvider,
   Provider,
   ProviderModel,
+  RefreshBaselineResult,
   RenderedFile,
   TestReport,
   UpdateProvider,
@@ -32,6 +33,14 @@ export const agentProviderApi = {
     api<{ ok: true }>(`/api/agent-provider/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   refreshAgents: () =>
     api<Agent[]>('/api/agent-provider/agents/refresh', { method: 'POST' }),
+
+  /** 从磁盘读 agent 的 builtin 配置文件, 按白名单过滤后写回 DB 作为新基线。
+   *  返回每个 role 的处理结果(per-role, 不阻塞)。 */
+  refreshBaseline: (agentId: string) =>
+    api<RefreshBaselineResult[]>(
+      `/api/agent-provider/agents/${encodeURIComponent(agentId)}/refresh-baseline`,
+      { method: 'POST' },
+    ),
 
   listAgentConfigs: (agentId: string) =>
     api<AgentConfig[]>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/configs`),

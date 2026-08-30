@@ -2,14 +2,11 @@
 import { useEffect, useState } from 'react'
 import {
   useAgents,
-  useAgentConfigs,
   useInstallAgent,
   useInstallations,
   useRefreshAgents,
   useUpgradeAgent,
 } from './hooks/useAgents'
-import { AgentConfigEditor } from './AgentConfigEditor'
-import { AgentMappingsEditor } from './AgentMappingsEditor'
 import { AgentSettingsDialog } from './AgentSettingsDialog'
 import { InstallationDialog } from './InstallationDialog'
 import { Button } from '../../components/ui/button'
@@ -22,8 +19,8 @@ export function AgentsPanel() {
   const refreshMut = useRefreshAgents()
   const installMut = useInstallAgent()
   const upgradeMut = useUpgradeAgent()
-  const [activeId, setActiveId] = useState<string | null>(null)
-  const { data: configs = [] } = useAgentConfigs(activeId)
+  // 行点击进入"配置弹窗"—— 把原本行内展开的配置文件 / 模型映射编辑器都已
+  // 平移到 AgentSettingsDialog 中,这里不再维护 activeId 选中态.
   const [openInstall, setOpenInstall] = useState<{ agent: Agent; installation: Installation } | null>(null)
   const [settingsFor, setSettingsFor] = useState<string | null>(null)
 
@@ -65,25 +62,17 @@ export function AgentsPanel() {
           <AgentRow
             key={a.id}
             agent={a}
-            active={activeId === a.id}
             installPending={installMut.isPending}
             upgradePending={upgradeMut.isPending}
-            onSelect={() => setActiveId(a.id)}
             onInstallClick={() => installMut.mutate(a.id)}
             onUpgradeClick={() => upgradeMut.mutate(a.id)}
             onOpenRunningInstall={(installation) => setOpenInstall({ agent: a, installation })}
+            // 行任意空白处点击 → 打开该 agent 的配置弹窗(内含配置文件 /
+            // 模型映射编辑器). 按钮点击 stopPropagation,避免重复触发.
             onSettingsClick={() => setSettingsFor(a.id)}
           />
         ))}
       </ul>
-      {activeId && (
-        <div className="space-y-4 rounded-md border p-3">
-          <h3 className="text-base font-semibold">{t('agentProvider.agents.configs')}</h3>
-          <AgentConfigEditor agentId={activeId} configs={configs} />
-          <h3 className="text-base font-semibold">{t('agentProvider.agents.mappings')}</h3>
-          <AgentMappingsEditor agentId={activeId} />
-        </div>
-      )}
 
       <InstallationDialog
         open={openInstall !== null}
@@ -103,20 +92,16 @@ export function AgentsPanel() {
 
 function AgentRow({
   agent: a,
-  active,
   installPending,
   upgradePending,
-  onSelect,
   onInstallClick,
   onUpgradeClick,
   onOpenRunningInstall,
   onSettingsClick,
 }: {
   agent: Agent
-  active: boolean
   installPending: boolean
   upgradePending: boolean
-  onSelect: () => void
   onInstallClick: () => void
   onUpgradeClick: () => void
   onOpenRunningInstall: (installation: Installation) => void
@@ -128,8 +113,8 @@ function AgentRow({
 
   return (
     <li
-      className={`cursor-pointer rounded-md border p-3 ${active ? 'border-primary' : ''}`}
-      onClick={onSelect}
+      className="cursor-pointer rounded-md border p-3"
+      onClick={onSettingsClick}
     >
       <div className="flex items-start justify-between">
         <div>

@@ -1,8 +1,18 @@
 //! 官方提供商：让 agent 恢复到该 CLI 工具的出厂默认配置。
 //!
-//! 注册表是 `&'static` 常量，不入 DB；`apply_binding` / `multi_user_apply` /
-//! `preview` 在 provider.kind == Official 时调用 [`render_official_config`]
-//! 得到落盘内容（最小化配置 / 删除文件 / 不支持）。
+//! 注册表是 `&'static` 常量。两类用法：
+//!
+//! - **种子数据**：`seed_official_providers`（在 [`crate::agent_provider::providers`]
+//!   与 [`crate::db`] 的 migrate 路径里）遍历
+//!   [`OFFICIAL_PROVIDER_REGISTRY`] 把 4 条官方 provider upsert 到
+//!   `ap_providers`。DB 是 providers 的单一来源 —— `list_providers` /
+//!   `get_provider` 不再做虚拟行注入。
+//! - **apply 渲染**：`apply_binding` / `multi_user_apply` / `preview` 在
+//!   `provider.kind == Official` 时调用 [`render_official_config`]
+//!   得到落盘内容（最小化配置 / 删除文件 / 不支持）。这条路径不查
+//!   DB 行的 `base_url` / `api_key`，因此即使前端编辑过官方行的
+//!   base_url，apply 仍写 `OFFICIAL_DEFAULT_*` 字面量 —— 这与
+//!   「恢复官方 = 出厂默认」语义一致。
 //!
 //! 各 agent「官方」策略（与 cc-switch 的 `isOfficial: true` 预设同款行为）：
 //!
@@ -12,10 +22,6 @@
 //! - `gemini-cli/settings`  → `Delete`：FAQ 明确「恢复官方 = 删除 settings.json」
 //! - `hermes/config`        → `Write("{}", Json)`
 //! - 其它                   → `Unsupported`（apply 时跳过 + per_target.status="skipped"）
-//!
-//! 本文件的公开 API 将在后续任务（Task 3 providers 写路径守卫 + 列表注入、
-//! Task 4-7 binding/preview/multi-user apply）中接入生产路径；当前仅单元测试
-//! 引用，故各 item 单独标 `#[allow(dead_code)]` 以抑制 rustc 噪声。
 
 use crate::agent_provider::configs::ConfigFormat;
 use crate::agent_provider::providers::Protocol;
@@ -129,20 +135,6 @@ pub fn render_official_config(agent_id: &str, role: &str) -> OfficialRender {
         ),
         _ => OfficialRender::Unsupported,
     }
-}
-
-/// `id` 是否为官方 provider（用于写路径守卫）。
-// Wired in Task 3: update/delete provider 拒绝官方 id.
-#[allow(dead_code)]
-pub fn is_official_id(id: &str) -> bool {
-    OFFICIAL_PROVIDER_REGISTRY.iter().any(|s| s.id == id)
-}
-
-/// 按 `id` 查官方 spec。
-// Wired in Task 4: binding apply 解析官方 provider 的 agent/protocol.
-#[allow(dead_code)]
-pub fn spec_for(id: &str) -> Option<&'static OfficialProviderSpec> {
-    OFFICIAL_PROVIDER_REGISTRY.iter().find(|s| s.id == id)
 }
 
 #[cfg(test)]

@@ -7,8 +7,8 @@
 use crate::agent_provider::agents::sync_registry_to_db;
 use crate::agent_provider::backups::list_backups;
 use crate::agent_provider::bindings::{apply_binding, get_binding, ApplyBindingRequest};
-use crate::agent_provider::configs::{upsert_config, UpsertConfig};
-use crate::agent_provider::providers::{create_provider, get_provider, NewProvider};
+use crate::agent_provider::configs::{get_config, upsert_config, UpsertConfig};
+use crate::agent_provider::providers::{create_provider, get_provider, update_provider, NewProvider, UpdateProvider};
 use crate::db::Database;
 use std::ffi::OsString;
 use std::sync::{Mutex, MutexGuard};
@@ -99,13 +99,13 @@ fn seed_config(db: &Database, agent_id: &str, role: &str, format: &str, content:
 #[test]
 fn apply_official_writes_minimal_claude_settings() {
     let (home, db) = db_with_home();
-    seed_config(
-        &db,
-        "claude-code",
-        "settings",
-        "json",
-        r#"{"env":{"ANTHROPIC_BASE_URL":"https://x"}}"#,
-    );
+    // 基线是 seed 默认 `{"env":{}}` —— 用户未编辑。
+    // 官方 provider 的 base_url/api_key 在 ap_providers 行里为 ""(空串),
+    // merge 路径把空串注入到 env.ANTHROPIC_BASE_URL / env.ANTHROPIC_AUTH_TOKEN,
+    // 效果上与「恢复官方 = 清空 env」等价, 但 env 容器本身保留。
+    // 旧行为下磁盘 = OFFICIAL_DEFAULT_CLAUDE_SETTINGS 字面量 `{"env":{}}`;
+    // 新行为下磁盘 = merge 后的 `{"env":{"ANTHROPIC_AUTH_TOKEN":"","ANTHROPIC_BASE_URL":""}}`。
+    seed_config(&db, "claude-code", "settings", "json", r#"{"env":{}}"#);
 
     let provider = get_provider(&db, "official:claude-code").unwrap();
     apply_binding(
@@ -120,7 +120,11 @@ fn apply_official_writes_minimal_claude_settings() {
 
     let path = home.path().join(".claude/settings.json");
     let written = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(written, r#"{"env":{}}"#);
+    let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(parsed["env"]["ANTHROPIC_AUTH_TOKEN"], "");
+    assert_eq!(parsed["env"]["ANTHROPIC_BASE_URL"], "");
+    // 不在 merge paths 上的字段不应被注入。
+    assert!(parsed["env"].as_object().unwrap().len() == 2);
 }
 
 /// codex 官方策略：config.toml 清空（codex CLI 回落到自家登录）。
@@ -231,6 +235,56 @@ fn apply_official_records_backup_before_change() {
         .collect();
     assert_eq!(official_backups.len(), 1);
     assert_eq!(official_backups[0].content, pre);
+}
+
+/// 官方 provider 的 DB 行 base_url 缺省是空串 (`seed_official_providers` 写入)。
+/// 用户可以在 UI 里编辑这个 base_url —— 但 apply 路径**仍然**走
+/// 官方 provider: merge 路径会读 provider 行的 base_url/api_key (不论是否被
+/// 用户编辑过) 并注入 env。新行为下"编辑过的官方行 base_url"是有意落到磁盘的——
+/// 这与 `render_official_config` 字面量语义不同; 旧的"输出 OFFICIAL_DEFAULT_*
+/// 字面量"契约被字段级 merge 取代, 因为我们不再整体覆写磁盘, 而是按 JSON
+/// Pointer 改写 3 个 provider 字段。
+///
+/// 这里用未编辑的基线 `{"env":{}}` 验证: merge 后磁盘 = `{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-edited","ANTHROPIC_BASE_URL":"https://edited.example.com"}}`,
+/// DB 里的 cfg.content 由 mark_touched 保持 `{"env":{}}` (apply 不写 content)。
+#[test]
+fn apply_official_injects_provider_row_base_url_and_api_key_into_env() {
+    let (home, db) = db_with_home();
+    let path = home.path().join(".claude/settings.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    // 把官方行的 base_url / api_key 改成"假"值, 模拟用户在面板里编辑过。
+    update_provider(
+        &db,
+        "official:claude-code",
+        UpdateProvider {
+            base_url: Some("https://edited.example.com".into()),
+            api_key: Some("sk-edited".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // 基线是 seed 默认 `{"env":{}}` —— 用户未编辑基线, 但编辑过官方行。
+    seed_config(&db, "claude-code", "settings", "json", r#"{"env":{}}"#);
+
+    apply_binding(
+        &db,
+        "claude-code",
+        ApplyBindingRequest {
+            provider_id: "official:claude-code".into(),
+            default_model_id: "claude-3-5-sonnet".into(),
+        },
+    )
+    .unwrap();
+
+    let written = std::fs::read_to_string(&path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(parsed["env"]["ANTHROPIC_BASE_URL"], "https://edited.example.com");
+    assert_eq!(parsed["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-edited");
+    // 关键断言: DB 里的 cfg.content 保持 seed 默认 `{"env":{}}`, apply 不写 content。
+    let db_cfg = get_config(&db, "claude-code", "settings").unwrap();
+    assert_eq!(db_cfg.content, r#"{"env":{}}"#);
+    assert!(db_cfg.is_user_baseline, "apply 后 is_user_baseline 应翻 true");
 }
 
 // --- custom provider apply：保留用户在设置面板里编辑过的非模型字段 ---

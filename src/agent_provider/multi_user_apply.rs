@@ -12,8 +12,8 @@
 //!   "binding" 的语义, 与"这台机器上有 N 个用户"正交. 失败/部分成功
 //!   不会回滚 binding.
 use crate::agent_provider::backups::{record_backup, NewBackup};
-use crate::agent_provider::bindings::{render_for_apply, target_path_for_user, Binding};
-use crate::agent_provider::configs::{list_configs, upsert_config, UpsertConfig};
+use crate::agent_provider::bindings::{mark_touched, render_for_apply, target_path_for_user, Binding};
+use crate::agent_provider::configs::list_configs;
 use crate::agent_provider::mappings::{list_mappings, mappings_to_lookup};
 use crate::agent_provider::providers::{get_provider, ProviderKind};
 use crate::db::Database;
@@ -126,6 +126,8 @@ pub fn apply_for_users(
                 content_hash: String::new(),
                 version: 0,
                 updated_at: String::new(),
+                // 内存占位行, 不代表用户基线。
+                is_user_baseline: false,
             })
             .collect()
     } else {
@@ -238,50 +240,14 @@ pub fn apply_for_users(
 
             match write_result {
                 Ok(()) => {
-                    // 同步 db content — 与 bindings::apply_binding 行为一致.
-                    // 注意: db 的 ap_agent_configs 只存一份 (agent, role), 与
-                    // user 无关; 所以这步只跑一次, 但内层仍在 user 循环里,
-                    // 简单起见每次都跑同一个 upsert — 同 expected_version=None
-                    // 的幂等 UPDATE.
-                    // Delete 路径下 db content 用官方规格里的空模板 (与 bindings.rs 一致),
-                    // 不是 cfg.content. 这是 single source of truth 的关键.
-                    let upsert_res = upsert_config(
-                        db,
-                        agent_id,
-                        UpsertConfig {
-                            role: cfg.role.clone(),
-                            format: rendered.format.as_str().into(),
-                            content: rendered.content.clone(),
-                            expected_version: None,
-                        },
-                        // write_to_disk=false：multi-user apply 自身已经按
-                        // target_user → 各自 home 目录落盘（per-user 路径与单
-                        // 用户 target_path_for 不共享）；这里只把渲染后成品
-                        // 同步到 DB。
-                        false,
-                    );
-                    match upsert_res {
-                        Ok(_) => {
-                            per_target.push(PerTargetResult {
-                                username: username.clone(),
-                                role: cfg.role.clone(),
-                                path: path.clone(),
-                                status: ApplyTargetStatus::Ok,
-                                action: action_kind,
-                                error: None,
-                            });
-                        }
-                        Err(e) => {
-                            per_target.push(PerTargetResult {
-                                username: username.clone(),
-                                role: cfg.role.clone(),
-                                path: path.clone(),
-                                status: ApplyTargetStatus::Err,
-                                action: action_kind,
-                                error: Some(format!("upsert_config failed: {e}")),
-                            });
-                        }
-                    }
+                    per_target.push(PerTargetResult {
+                        username: username.clone(),
+                        role: cfg.role.clone(),
+                        path: path.clone(),
+                        status: ApplyTargetStatus::Ok,
+                        action: action_kind,
+                        error: None,
+                    });
                 }
                 Err(e) => {
                     per_target.push(PerTargetResult {
@@ -295,17 +261,26 @@ pub fn apply_for_users(
                 }
             }
         }
+
+        // DB 同步: 与单用户 apply 一致 — 不写 content (基线), 只翻 flag。
+        // 每个 cfg 只翻一次, 不在 user 循环内重复(行只一份)。
+        // mark_touched 找不到行时静默跳过(官方 provider 不依赖 DB 行)。
+        if let Err(e) = mark_touched(db, agent_id, &cfg.role) {
+            tracing::warn!(
+                agent_id,
+                role = %cfg.role,
+                error = %e,
+                "mark_touched failed in multi_user_apply"
+            );
+        }
     }
 
     // UPSERT binding —— 与单用户 apply 行为一致, 一份 (agent, provider,
     // default_model) 写入. 没有 apply 用户数层面的语义: provider/model 是
     // "对哪些角色启用哪套凭据" 的全局决定, 与分发到几个 home 是正交的.
     //
-    // official 时先在 ap_providers 插占位 row 让 FK 通过 —— 与单用户流
-    // 共用同一段 helper.
-    if provider.kind == crate::agent_provider::providers::ProviderKind::Official {
-        crate::agent_provider::bindings::ensure_official_provider_row(db, &provider)?;
-    }
+    // 官方 provider 由 `seed_official_providers` 在启动期 upsert 到
+    // ap_providers, FK 已满足, 这里无需再写占位行.
     let now = chrono::Utc::now().to_rfc3339();
     db.conn()?.execute(
         "insert into ap_agent_provider_bindings (agent_id, provider_id, default_model_id, updated_at) \

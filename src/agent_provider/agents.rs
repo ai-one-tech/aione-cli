@@ -273,6 +273,11 @@ pub fn builtin_default_content(
 /// - 用 `bindings::builtin_roles_for_agent` 解析 (role, format)；通过
 ///   [`builtin_default_content`] 取官方默认字符串。
 /// - 失败路径走 `tracing::warn!` + 继续 —— seed 失败不允许阻塞 refresh 响应。
+/// - **只 INSERT 不存在行,绝不动已有行**(`already_exists` 检查)。即使已有
+///   行的 content 是空 `{}`(用户从磁盘 refresh-baseline 后清空过),这里
+///   也不会再覆盖 —— 用户已有的基线是 source of truth。
+/// - 与 apply 路径(mark_touched / upsert_config)正交: apply 只翻
+///   `is_user_baseline` 标记, 不动 content。
 ///
 /// 返回成功 seed 的行数（仅供日志/调试；HTTP 响应体不需要）。
 pub fn seed_builtin_configs(db: &Database) -> anyhow::Result<usize> {
@@ -308,10 +313,12 @@ pub fn seed_builtin_configs(db: &Database) -> anyhow::Result<usize> {
             };
             let new_id = Uuid::new_v4().to_string();
             let content_hash = hash_content(&content);
+            // seed 出来的行永远是 "出厂 seed 默认", flag = false。
+            // 一旦被用户编辑 / apply / restore 触碰, upsert_config 会把它翻成 true。
             let result = db.conn()?.execute(
                 "insert into ap_agent_configs \
-                 (id, agent_id, role, format, content, content_hash, version, updated_at) \
-                 values (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                 (id, agent_id, role, format, content, content_hash, version, updated_at, is_user_baseline) \
+                 values (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, 0)",
                 rusqlite::params![
                     new_id,
                     agent_id,
@@ -446,6 +453,14 @@ mod tests {
         // 首次 seed: claude(settings) + codex(auth, config) + gemini(settings) + hermes(config) = 5
         assert_eq!(inserted, 5);
 
+        // 关键断言: seed 出来的 5 行 is_user_baseline 都应为 false (= 出厂默认)。
+        let configs = crate::agent_provider::configs::list_configs(&db, "claude-code").unwrap();
+        assert_eq!(configs.len(), 1);
+        assert!(!configs[0].is_user_baseline);
+        let codex_configs = crate::agent_provider::configs::list_configs(&db, "codex").unwrap();
+        assert_eq!(codex_configs.len(), 2);
+        assert!(codex_configs.iter().all(|c| !c.is_user_baseline));
+
         // 第二次 seed MUST NOT 再插任何行（虽然 refreshed_at 已更新）
         let inserted_again = seed_builtin_configs(&db).unwrap();
         assert_eq!(inserted_again, 0);
@@ -472,11 +487,15 @@ mod tests {
         )
         .unwrap();
 
-        // 再次 refresh → seed MUST NOT 覆盖用户内容
+        // 再次 refresh → seed MUST NOT 覆盖用户内容, 且 flag 保持 true。
         let _ = seed_builtin_configs(&db).unwrap();
 
         let cfg = crate::agent_provider::configs::get_config(&db, "claude-code", "settings").unwrap();
         assert_eq!(cfg.content, user_content);
         assert_eq!(cfg.version, 2, "version was bumped by upsert, not reset by seed");
+        assert!(
+            cfg.is_user_baseline,
+            "用户编辑后 is_user_baseline 应为 true, seed 不应翻回 false"
+        );
     }
 }

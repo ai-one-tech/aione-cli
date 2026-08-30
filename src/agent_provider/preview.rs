@@ -20,8 +20,9 @@
 //! the apply side anyway).
 
 use crate::agent_provider::bindings::RenderedFile;
-use crate::agent_provider::configs::{hash_content, list_configs, render, AgentConfig};
+use crate::agent_provider::configs::{hash_content, list_configs, render, AgentConfig, ConfigFormat};
 use crate::agent_provider::mappings::{list_mappings, mappings_to_lookup, ModelMapping};
+use crate::agent_provider::merge;
 use crate::agent_provider::os_users;
 use crate::agent_provider::providers::get_provider;
 use crate::db::Database;
@@ -34,9 +35,14 @@ use serde::Deserialize;
 /// selection.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PreviewRequest {
-    pub agent_id: String,
+    /// URL 路径里的 agent_id 是单一真理源. body 携带 (老调用点) 时
+    /// 仍然尊重 — 用 Option + handler 兜底注入.
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub provider_id: String,
-    pub default_model_id: String,
+    /// 官方 provider 不需要 model; body 里允许缺省 (handler 用空字符串兜底).
+    #[serde(default)]
+    pub default_model_id: Option<String>,
     /// Restrict the preview to a subset of roles. `None` or an empty list
     /// means "all roles for this agent".
     pub roles: Option<Vec<String>>,
@@ -86,11 +92,44 @@ pub fn render_configs(
             continue;
         }
 
-        let mut ctx = std::collections::HashMap::new();
-        ctx.insert("BASE_URL", provider_base_url);
-        ctx.insert("API_KEY", provider_api_key);
-        ctx.insert("MODEL", resolved_model.as_str());
-        let rendered = render(&cfg.content, &ctx);
+        // 字段级 merge (与 bindings::render_for_apply 对齐):
+        // 命中 provider_field_paths 的 JSON (agent, role) 走 merge, 在基线
+        // 上写 3 个 provider 字段, 其它键原样保留; 未命中 / TOML fallback 到
+        // 旧 `render()` 字符串占位符替换。
+        let rendered = if let Some(paths) = merge::provider_field_paths(&cfg.agent_id, &cfg.role) {
+            if matches!(cfg.format, ConfigFormat::Json) {
+                merge::merge_into_baseline_json(
+                    &cfg.content,
+                    &paths,
+                    provider_base_url,
+                    provider_api_key,
+                    &resolved_model,
+                )
+                .unwrap_or_else(|_| {
+                    // merge 失败时 (baseline 非 JSON) fallback 到 render,
+                    // 不让 preview 整体挂掉 —— preview 路径容忍单 role 失败。
+                    let mut ctx = std::collections::HashMap::new();
+                    ctx.insert("BASE_URL", provider_base_url);
+                    ctx.insert("API_KEY", provider_api_key);
+                    ctx.insert("MODEL", resolved_model.as_str());
+                    render(&cfg.content, &ctx)
+                })
+            } else {
+                // TOML 暂未实现 merge, fallback。
+                let mut ctx = std::collections::HashMap::new();
+                ctx.insert("BASE_URL", provider_base_url);
+                ctx.insert("API_KEY", provider_api_key);
+                ctx.insert("MODEL", resolved_model.as_str());
+                render(&cfg.content, &ctx)
+            }
+        } else {
+            // 未覆盖的 (agent, role) → fallback 到 render。
+            let mut ctx = std::collections::HashMap::new();
+            ctx.insert("BASE_URL", provider_base_url);
+            ctx.insert("API_KEY", provider_api_key);
+            ctx.insert("MODEL", resolved_model.as_str());
+            render(&cfg.content, &ctx)
+        };
         let content_hash = hash_content(&rendered);
 
         // Fallback when the resolver returns None: surface a placeholder so
@@ -118,23 +157,93 @@ fn role_passes(role: &str, filter: Option<&[String]>) -> bool {
 
 /// DB-aware wrapper. Pulls provider + configs + mappings, then delegates
 /// the actual rendering to the pure [`render_configs`] helper.
+///
+/// `ProviderKind::Official` 时改走 [`bindings::render_for_apply`]:
+/// - `Write` → 用官方最小化内容; `Delete` → content 留空, 让 UI 据此识别"将删除"
+/// - `Unsupported` → 跳过, 不返回 rendered_file
 pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<RenderedFile>> {
-    let provider = get_provider(db, &req.provider_id)?;
-    let configs = list_configs(db, &req.agent_id)?;
-    let mappings = list_mappings(db, &req.agent_id)?;
+    use crate::agent_provider::providers::ProviderKind;
 
+    // 兜底: agent_id / default_model_id 都是 Option — URL 路径注入 agent_id
+    // 后仍可能为空 (历史 caller), 这种情况下 bail 早返回. default_model_id
+    // 官方 provider 不需要, fallback 到空串即可.
+    let agent_id = req.agent_id.clone().ok_or_else(|| {
+        anyhow::anyhow!("preview_request missing agent_id (path or body)")
+    })?;
+    let default_model_id = req.default_model_id.clone().unwrap_or_default();
+
+    let provider = get_provider(db, &req.provider_id)?;
+    let mappings = list_mappings(db, &agent_id)?;
     let username = preview_username();
     let role_filter = req.roles.as_deref();
 
+    if provider.kind == ProviderKind::Official {
+        // 官方路径不依赖 DB `ap_agent_configs` 行, 直接从 builtin roles 构造内存
+        // cfg —— 用户即使从没在「配置文件」区手动添加, 也能预览.
+        let builtin = crate::agent_provider::bindings::builtin_roles_for_agent(&agent_id)
+            .into_iter()
+            .map(|(role, format)| crate::agent_provider::configs::AgentConfig {
+                id: format!("builtin:{role}"),
+                agent_id: agent_id.clone(),
+                role,
+                format,
+                content: String::new(),
+                content_hash: String::new(),
+                version: 0,
+                updated_at: String::new(),
+                // 内存占位行, 不代表用户基线; merge/render fallback 用。
+                is_user_baseline: false,
+            })
+            .collect::<Vec<_>>();
+
+        let lookup = mappings_to_lookup(&mappings);
+        let (resolved_model, _) = lookup
+            .get(&default_model_id)
+            .cloned()
+            .unwrap_or_else(|| (default_model_id.clone(), None));
+
+        let mut out = Vec::new();
+        for cfg in &builtin {
+            if !role_passes(&cfg.role, role_filter) {
+                continue;
+            }
+            let Some(rendered) = crate::agent_provider::bindings::render_for_apply(
+                &provider,
+                cfg,
+                &resolved_model,
+            ) else {
+                continue;
+            };
+            let path = crate::agent_provider::bindings::target_path_for_user(
+                &agent_id,
+                &cfg.role,
+                &username,
+            )
+            .unwrap_or_else(|| format!("(no path for {} / {})", cfg.agent_id, cfg.role));
+            out.push(RenderedFile {
+                role: cfg.role.clone(),
+                path,
+                // Delete 路径下 content 为空串, 由 UI (RenderedPreview) 据此
+                // 显示 "将删除此文件" 而非实际内容. 这是不破坏现有
+                // RenderedFile 契约的最小改动 —— 加新字段会让 web/hooks
+                // 全部跟着改, 而 "空 content = 删除" 是单调语义.
+                content_hash: hash_content(&rendered.content),
+                content: rendered.content,
+            });
+        }
+        return Ok(out);
+    }
+
+    let configs = list_configs(db, &agent_id)?;
     Ok(render_configs(
         &provider.base_url,
         &provider.api_key,
-        &req.default_model_id,
+        &default_model_id,
         &mappings,
         &configs,
         role_filter,
-        |agent_id, role| {
-            crate::agent_provider::bindings::target_path_for_user(agent_id, role, &username)
+        |a, role| {
+            crate::agent_provider::bindings::target_path_for_user(a, role, &username)
         },
     ))
 }
@@ -154,6 +263,8 @@ mod tests {
             content_hash: hash_content(content),
             version: 1,
             updated_at: "2026-08-29T00:00:00Z".into(),
+            // 单测 fixture: flag 取任意值, 不影响被测路径 (render_configs 还没消费 flag)。
+            is_user_baseline: false,
         }
     }
 
@@ -175,11 +286,14 @@ mod tests {
 
     #[test]
     fn render_configs_substitutes_base_url_api_key_and_resolved_model() {
+        // 字段级 merge (Step 2 行为): 基线 JSON 上按 JSON Pointer 注入 base_url
+        // / api_key / (可选) model, 其它键原样保留。claude-code/settings 的
+        // paths.model = None, 所以 resolved model (gpt-4o) 不写入磁盘内容。
         let configs = vec![
             fixture_config(
                 "claude-code",
                 "settings",
-                r#"{"base_url":"{{BASE_URL}}","model":"{{MODEL}}","key":"{{API_KEY}}"}"#,
+                r#"{"env":{"OLD_KEY":"old"},"theme":"dark"}"#,
             ),
         ];
         let mappings = vec![fixture_mapping("claude-opus-4", "gpt-4o")];
@@ -198,10 +312,15 @@ mod tests {
         let rf = &out[0];
         assert_eq!(rf.role, "settings");
         assert_eq!(rf.path, "/home/alice/agent/claude-code/settings.json");
-        // Resolved model goes through the mapping table.
+        // Provider 字段按 JSON Pointer 注入 env 子树。
         assert!(rf.content.contains("https://api.example.com/v1"));
-        assert!(rf.content.contains("gpt-4o"));
         assert!(rf.content.contains("sk-test-abc"));
+        // 基线非 provider 字段原样保留。
+        assert!(rf.content.contains("OLD_KEY"));
+        assert!(rf.content.contains("dark"));
+        // claude-code/settings 不存 model 字段; resolved model 通过 mappings
+        // 解析但不入磁盘内容。
+        assert!(!rf.content.contains("gpt-4o"));
         assert!(!rf.content.contains("{{"));
         // Hash should match the rendered content.
         assert_eq!(rf.content_hash, hash_content(&rf.content));
@@ -209,11 +328,13 @@ mod tests {
 
     #[test]
     fn render_configs_keeps_default_model_when_no_mapping_hit() {
-        // No mapping for this default_model_id → use it verbatim.
+        // claude-code/settings 的 merge 路径不写 model 字段 —— 这里验证
+        // 即使用户传入 default_model_id, 也不会被注入基线 JSON 的 model 键;
+        // 基线里原有的 model 值原样保留。
         let configs = vec![fixture_config(
             "claude-code",
             "settings",
-            r#"{"model":"{{MODEL}}"}"#,
+            r#"{"model":"original"}"#,
         )];
 
         let out = render_configs(
@@ -227,7 +348,10 @@ mod tests {
         );
 
         assert_eq!(out.len(), 1);
-        assert!(out[0].content.contains("unmapped-model"));
+        let parsed: serde_json::Value = serde_json::from_str(&out[0].content).unwrap();
+        // merge 不动 model 字段; 基线原值 "original" 保留; unmapped-model
+        // 没被注入(因为 paths.model = None)。
+        assert_eq!(parsed["model"], "original");
     }
 
     #[test]
@@ -311,7 +435,11 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!(out[0].path.contains("no path for"));
         // Content + hash still computed even when path is a placeholder.
-        assert_eq!(out[0].content, "{}");
-        assert_eq!(out[0].content_hash, hash_content("{}"));
+        // 新行为走 merge 路径 (claude-code/settings 命中 provider_field_paths),
+        // baseline `{}` 经过 merge 后 = `{"env":{"ANTHROPIC_AUTH_TOKEN":"k","ANTHROPIC_BASE_URL":"u"}}`。
+        let parsed: serde_json::Value = serde_json::from_str(&out[0].content).unwrap();
+        assert_eq!(parsed["env"]["ANTHROPIC_AUTH_TOKEN"], "k");
+        assert_eq!(parsed["env"]["ANTHROPIC_BASE_URL"], "u");
+        assert_eq!(out[0].content_hash, hash_content(&out[0].content));
     }
 }

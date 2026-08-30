@@ -3,6 +3,16 @@
 
 export type Protocol = 'openai' | 'anthropic' | 'gemini' | 'custom'
 
+/**
+ * Provider 来源类型。后端 `ap_providers.kind` 列:
+ * - `custom`   —— 用户在 UI 上自建 (DB 落库), 可编辑/删除
+ * - `official` —— 静态注册表 (不入 DB), 在 UI 下拉里用作"恢复官方"按钮;
+ *                 ProvidersPanel 隐藏, 编辑/删除弹窗拒开
+ *
+ * 老行 / 早期 API 响应可能缺该字段 —— 视为 `custom` 兜底, 避免破坏现有 UI.
+ */
+export type ProviderKind = 'custom' | 'official'
+
 export interface Provider {
   id: string
   name: string
@@ -13,6 +23,11 @@ export interface Provider {
   notes: string | null
   created_at: string
   updated_at: string
+  /**
+   * 来源类型。后端 `ap_providers.kind` 列, 老库迁移前可能 undefined →
+   * 视为 custom (与后端 ensure_column 的默认一致).
+   */
+  kind?: ProviderKind
 }
 
 export interface NewProvider {
@@ -85,6 +100,10 @@ export interface AgentConfig {
   content_hash: string
   version: number
   updated_at: string
+  /** True iff this row was last touched by a user / apply / restore path
+   *  (NOT the pristine seed from refresh). Wire payload from older clients
+   *  may omit this field; consumer code should fall back to `false`. */
+  is_user_baseline: boolean
 }
 
 export interface UpsertConfig {
@@ -194,6 +213,23 @@ export interface MultiApplyRequest {
 export interface MultiApplyResult {
   binding: Binding
   per_target: PerTargetResult[]
+}
+
+/** `POST /api/agent-provider/agents/:id/refresh-baseline` 的 per-role 结果。
+ *  status 决定 UI 提示;error 在 Failed 时带可读原因。
+ *  - updated: 磁盘文件已读取 + 白名单过滤 + upsert 成功, DB 基线已刷新
+ *  - skipped: 该 (agent, role) 没 builtin 路径(custom agent 等)
+ *  - not_found: 磁盘文件不存在(用户没装过 agent 或路径写错)
+ *  - failed: 读盘 / parse / upsert 失败
+ */
+export type RefreshBaselineStatus = 'updated' | 'skipped' | 'not_found' | 'failed'
+
+export interface RefreshBaselineResult {
+  agent_id: string
+  role: string
+  path: string
+  status: RefreshBaselineStatus
+  error: string | null
 }
 
 export interface TestReport {

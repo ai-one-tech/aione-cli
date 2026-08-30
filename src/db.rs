@@ -209,6 +209,10 @@ create table if not exists ap_agent_configs (
     content_hash text not null,
     version integer not null default 1,
     updated_at text not null,
+    -- true = content has been touched by a write path (user edit / apply / restore),
+    --       i.e. no longer the pristine seed from refresh.
+    -- 0/1 because SQLite has no native boolean (matches ap_installations.status etc.).
+    is_user_baseline integer not null default 0,
     unique (agent_id, role)
 );
 
@@ -529,6 +533,18 @@ impl Database {
         // 多协议支持：ap_providers.supported_protocols + ap_provider_models.protocol
         self.ensure_ap_providers_supported_protocols_column(&conn)?;
         self.ensure_ap_providers_kind_column(&conn)?;
+        // `ap_agent_configs.is_user_baseline`：种子默认 0, 任何 upsert 路径翻 1.
+        // 老库走 ALTER + default 0 平滑升级; 老 seed 行保留 0 表示"出厂未基线化".
+        self.ensure_ap_agent_configs_is_user_baseline_column(&conn)?;
+        // 4 个官方 provider 一次性 seed 到 ap_providers；DB 是 providers 的
+        // 单一来源，list_providers 不再注入虚拟行。幂等 upsert 只覆盖元数据
+        // 列，保留用户对官方行的 base_url / api_key / notes 编辑。
+        if let Err(err) = self.seed_official_providers(&conn) {
+            tracing::warn!(
+                error = %err,
+                "seed_official_providers failed; official rows may be missing from list"
+            );
+        }
         self.ensure_ap_provider_models_protocol_column(&conn)?;
         // upstream /v1/models 返回的 owned_by 字段 (例如 "openai" / "deepmind")
         // 落库, 前端列表第二行展示. 缺省为 NULL 表示该上游没返回此字段或老行.
@@ -742,6 +758,83 @@ impl Database {
             );
         }
         Ok(())
+    }
+
+    /// `ap_agent_configs.is_user_baseline`：标记一行是否曾被写入路径
+    /// (user edit / apply / restore) 触碰过。0 = 出厂 seed 默认,
+    /// 1 = 用户基线。seed_builtin_configs 只插 0; upsert_config 任何
+    /// 路径都把它翻 1。
+    fn ensure_ap_agent_configs_is_user_baseline_column(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_agent_configs)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "is_user_baseline" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_agent_configs \
+             add column is_user_baseline integer not null default 0",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_agent_configs ADD COLUMN is_user_baseline failed; \
+                 legacy databases will keep the column-less schema (seeded baseline \
+                 flag will be missing — apply paths will still work but may treat \
+                 unedited rows as 'baseline' instead of 'pristine')"
+            );
+        }
+        Ok(())
+    }
+
+    /// 启动期把 `OFFICIAL_PROVIDER_REGISTRY` 里的 4 条官方 provider
+    /// upsert 到 `ap_providers`。幂等；详见
+    /// [`crate::agent_provider::providers::seed_official_providers`]。
+    /// 失败仅 warning，不阻断启动 —— 用户后续可走 `refresh_agents` 端点
+    /// 兜底重试。
+    fn seed_official_providers(&self, conn: &Connection) -> anyhow::Result<usize> {
+        use crate::agent_provider::{official, providers::Protocol};
+        let mut inserted = 0usize;
+        for spec in official::OFFICIAL_PROVIDER_REGISTRY {
+            let existed_before: bool = conn
+                .query_row(
+                    "select exists(select 1 from ap_providers where id = ?1)",
+                    [spec.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            let supported = vec![spec.protocol];
+            let encoded = Protocol::encode_list(&supported);
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "insert into ap_providers \
+                 (id, name, kind, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at) \
+                 values (?1, ?2, 'official', ?3, ?4, '', '', ?5, NULL, ?6, ?6) \
+                 on conflict(id) do update set \
+                   name = excluded.name, \
+                   kind = excluded.kind, \
+                   protocol = excluded.protocol, \
+                   supported_protocols = excluded.supported_protocols, \
+                   website = excluded.website, \
+                   updated_at = excluded.updated_at",
+                params![
+                    spec.id,
+                    spec.display_name,
+                    spec.protocol.as_str(),
+                    encoded,
+                    if spec.website.is_empty() { None } else { Some(spec.website) },
+                    now,
+                ],
+            )?;
+            if !existed_before {
+                inserted += 1;
+            }
+        }
+        Ok(inserted)
     }
 
     /// 多协议支持：给 `ap_provider_models` 加 `protocol` 列 (nullable)。
@@ -2555,6 +2648,130 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kind, "custom");
+    }
+
+    /// `ap_agent_configs.is_user_baseline`: 老库(无该列) 升级时 ALTER 平滑加上,
+    /// 默认 0 表示"出厂 seed 默认",老行内容不被覆盖。
+    #[test]
+    fn ensure_ap_agent_configs_is_user_baseline_column_adds_to_legacy_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-agent-configs.sqlite");
+        use rusqlite::Connection;
+        // 裸 Connection 建一张无 is_user_baseline 列的 ap_agent_configs,
+        // 模拟升级前的老库。ap_agents / ap_providers 等也必须存在 —— migrate
+        // 里有 cascade ALTER,缺表会让 Database::open 后续迁移跑挂;我们
+        // 把这张表的合法引用也建出来。
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "create table ap_agents (
+                id text primary key,
+                display_name text not null,
+                kind text not null,
+                binary_name text not null,
+                version_arg text not null default '--version',
+                website text,
+                created_at text not null,
+                updated_at text not null
+             );
+             create table ap_agent_configs (
+                id text primary key,
+                agent_id text not null references ap_agents(id) on delete cascade,
+                role text not null,
+                format text not null,
+                content text not null,
+                content_hash text not null,
+                version integer not null default 1,
+                updated_at text not null,
+                unique (agent_id, role)
+             );",
+        )
+        .unwrap();
+        // 插一行 ap_agents(满足 FK) + 一行 ap_agent_configs 老行。
+        conn.execute(
+            "insert into ap_agents (id, display_name, kind, binary_name, version_arg, website, created_at, updated_at) \
+             values ('claude-code', 'Claude Code', 'builtin', 'claude', '--version', NULL, '2024-01-01', '2024-01-01')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "insert into ap_agent_configs (id, agent_id, role, format, content, content_hash, version, updated_at) \
+             values ('row-1', 'claude-code', 'settings', 'json', '{}', 'sha256:x', 1, '2024-01-01')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 触发 migrate。
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.conn().unwrap();
+        let cols: Vec<String> = conn
+            .prepare("pragma table_info(ap_agent_configs)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            cols.iter().any(|c| c == "is_user_baseline"),
+            "migrate 后 is_user_baseline 列应被加上, 实际: {cols:?}"
+        );
+        // 老行应被 default 0 回填。
+        let baseline: i64 = conn
+            .query_row(
+                "select is_user_baseline from ap_agent_configs where id = 'row-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            baseline, 0,
+            "legacy 行 is_user_baseline 应为 0 (= 出厂 seed 默认)"
+        );
+    }
+
+    /// `Database::open` 走 migrate 时, `seed_official_providers` 应当被自动
+    /// 调用一次, 把 4 条官方 provider upsert 到 `ap_providers`. 这是
+    /// 「DB 是 providers 单一来源」的根基: 列表接口不再注入虚拟行,
+    /// 官方行必须已经在表里。
+    #[test]
+    fn migrate_seeds_official_providers_for_fresh_db() {
+        let (_d, db) = test_db();
+        let conn = db.conn().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "select id, name, kind, protocol, base_url, api_key from ap_providers order by id",
+            )
+            .unwrap();
+        let rows: Vec<(String, String, String, String, String, String)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 4, "应恰好 4 条官方行");
+        let by_id: std::collections::HashMap<_, _> =
+            rows.iter().map(|r| (r.0.clone(), r)).collect();
+        let codex = by_id.get("official:codex").expect("codex 缺失");
+        assert_eq!(codex.1, "Codex Official");
+        assert_eq!(codex.2, "official");
+        assert_eq!(codex.3, "openai");
+        assert_eq!(codex.4, "");
+        assert_eq!(codex.5, "");
+        let claude = by_id.get("official:claude-code").expect("claude-code 缺失");
+        assert_eq!(claude.1, "Claude Code Official");
+        assert_eq!(claude.3, "anthropic");
+        let gemini = by_id.get("official:gemini-cli").expect("gemini-cli 缺失");
+        assert_eq!(gemini.3, "gemini");
+        let hermes = by_id.get("official:hermes").expect("hermes 缺失");
+        assert_eq!(hermes.3, "custom");
     }
 
     #[test]

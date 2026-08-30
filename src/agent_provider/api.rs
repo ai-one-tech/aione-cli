@@ -8,7 +8,6 @@ use crate::agent_provider;
 use crate::api::AppState;
 // Bring the `Transport` trait into scope so `transport.get_json(...)` and
 // `transport.post_json(...)` resolve on `HttpTransport`.
-use crate::agent_provider::providers::ProviderKind;
 use crate::agent_provider::test_runner::Transport;
 use axum::{
     extract::{Path, State},
@@ -46,6 +45,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/agent-provider/agents/:id/install",
             post(install_agent),
+        )
+        .route(
+            "/api/agent-provider/agents/:id/refresh-baseline",
+            post(refresh_baseline),
         )
         .route(
             "/api/agent-provider/agents/:id/installations",
@@ -146,8 +149,27 @@ async fn refresh_agents(State(s): State<AppState>) -> Json<serde_json::Value> {
     let _ = agent_provider::agents::seed_builtin_configs(&s.inner.db).map_err(|e| {
         tracing::warn!(error = %e, "seed_builtin_configs failed; refresh returning partial state");
     });
+    // 同步 4 条官方 provider 到 ap_providers（幂等 upsert，保留用户编辑）；
+    // 启动期 Database::migrate 已跑一次，这里再跑一次兜底 + 与
+    // sync_registry_to_db / seed_builtin_configs 对称。
+    let _ = agent_provider::providers::seed_official_providers(&s.inner.db).map_err(|e| {
+        tracing::warn!(error = %e, "seed_official_providers failed; refresh returning partial state");
+    });
     let agents = agent_provider::agents::scan_agents(&s.inner.db).unwrap_or_default();
     Json(json!(agents))
+}
+
+/// 从磁盘读 agent 配置文件, 按白名单过滤后写回 DB 作为新基线。
+///
+/// 路径解析走 `target_path_for` → `dirs::home_dir()` (单用户流),
+/// 与 apply 落盘路径、UI 编辑保存路径保持一致。
+async fn refresh_baseline(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Json<serde_json::Value> {
+    let result = agent_provider::baseline_refresh::refresh_baseline_for_agent(&s.inner.db, &id)
+        .unwrap_or_default();
+    Json(json!(result))
 }
 
 async fn list_agent_configs(
@@ -166,7 +188,11 @@ async fn update_agent_config(
     if req.role != role {
         return Err(axum::http::StatusCode::BAD_REQUEST);
     }
-    agent_provider::configs::upsert_config(&s.inner.db, &id, req, true)
+    // write_to_disk=false: UI 编辑配置只更新 DB 基线, 磁盘文件 (如
+    // ~/.claude/settings.json) 由 apply 路径 (apply_binding / apply_for_users)
+    // 统一写。多用户流下避免 UI 保存单方基线就触发每个用户 home 的磁盘
+    // 改动——磁盘只能通过用户主动点 "应用" 按钮才动。
+    agent_provider::configs::upsert_config(&s.inner.db, &id, req, false)
         .map(Json)
         // version conflict (expected_version mismatch) → 409; other errors → 500.
         .map_err(|e| {
@@ -361,9 +387,9 @@ async fn fetch_provider_models(
 ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
     let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
-    // Official provider 无模型列表 (官方 CLI 自己选模型). 直接 400, 与
-    // spec 5.4 一致; UI 应禁用按钮, 不该走到这里.
-    if provider.kind == ProviderKind::Official {
+    // 官方 provider 缺省 base_url/api_key 为空串, 没有真上游可拉 —— 直接 400.
+    // 用户在 UI 编辑过 base_url/api_key 后, 应允许 fetch (用户自配的"官方预设").
+    if provider.api_key.trim().is_empty() && provider.base_url.trim().is_empty() {
         return Err(axum::http::StatusCode::BAD_REQUEST);
     }
     // 多协议 provider 下, fetch 一次只走一个协议. 默认取首项 (主协议);
@@ -417,14 +443,8 @@ async fn list_provider_models(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Json<serde_json::Value> {
-    // Official provider 没有模型列表 —— 返空数组而不是 400, 让
-    // `useProviderModels(official:id)` 这种纯读路径永远不报错 (UI 拉数据
-    // 不会崩). 与 spec 5.4 的 "list 返空" 一致.
-    if let Ok(provider) = agent_provider::providers::get_provider(&s.inner.db, &id) {
-        if provider.kind == ProviderKind::Official {
-            return Json(json!([]));
-        }
-    }
+    // DB 单一来源后, 官方行在 ap_provider_models 里本就没行 —— 走
+    // list_models_for_provider 自然返空, 不再为 official 单独短路.
     let m = agent_provider::provider_models::list_models_for_provider(&s.inner.db, &id)
         .unwrap_or_default();
     Json(json!(m))
@@ -472,7 +492,9 @@ async fn add_provider_model(
 > {
     let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
-    if provider.kind == ProviderKind::Official {
+    // 官方 provider 缺省 base_url/api_key 为空串, 没真上游 —— 400.
+    // 用户编辑过 base_url/api_key 后应允许加模型.
+    if provider.api_key.trim().is_empty() && provider.base_url.trim().is_empty() {
         return Err(axum::http::StatusCode::BAD_REQUEST);
     }
     let model_id = req.model_id.trim();
@@ -530,13 +552,8 @@ async fn set_provider_model_enabled(
     Path((id, model_id)): Path<(String, String)>,
     Json(req): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
-    // Official provider 没有模型; toggle 该走的不会到这里 (UI 也已禁用按钮).
-    // 防御: 直接 400.
-    if let Ok(provider) = agent_provider::providers::get_provider(&s.inner.db, &id) {
-        if provider.kind == ProviderKind::Official {
-            return Err(axum::http::StatusCode::BAD_REQUEST);
-        }
-    }
+    // DB 单一来源后, 官方行没有模型行可 toggle —— list_models_for_provider
+    // 自然返空, find 不到 → 404. 不再为 official 单独短路.
     let enabled = req
         .get("enabled")
         .and_then(|v| v.as_bool())
@@ -575,9 +592,8 @@ async fn test_provider(
 ) -> Result<Json<agent_provider::test_runner::TestReport>, axum::http::StatusCode> {
     let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
-    if provider.kind == ProviderKind::Official {
-        return Err(axum::http::StatusCode::BAD_REQUEST);
-    }
+    // 官方 provider 默认没 enabled 模型 —— find 不到 → 412 PRECONDITION_FAILED.
+    // 用户编辑 base_url/api_key 并 fetch-models 之后应可正常 test.
     let model_id = req
         .get("model_id")
         .and_then(|v| v.as_str())

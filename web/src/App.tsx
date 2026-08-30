@@ -7,6 +7,8 @@ import LogOut from 'lucide-react/dist/esm/icons/log-out'
 import Settings from 'lucide-react/dist/esm/icons/settings'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open'
 import { ToastStack } from './components/ToastStack'
+import type { ToastMessage } from './types'
+import { pushToast, subscribeToToasts } from './lib/toast'
 import { Button } from './components/ui/button'
 import { RealtimeStatusIndicator } from './components/RealtimeStatusIndicator'
 import { Input } from './components/ui/input'
@@ -72,7 +74,6 @@ import type {
   ProbeEvent,
   TermGridLink,
   TermGridLinkFormState,
-  ToastMessage,
   ToastTone,
 } from './types'
 import { emptyForm, emptyPm2Form, emptyTermGridLinkForm } from './types'
@@ -845,7 +846,10 @@ export function App() {
   const [error, setError] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [toasts, setToasts] = useState<ToastMessage[]>([])
-  const nextToastId = useRef(1)
+  // toast 全部经由 lib/toast 的全局 bus 派发/订阅. 这样任意深层子组件
+  // (AgentSettingsDialog 等)可以直接 pushToast,不必把 setToasts / showToast
+  // 一路 props 下传. App 的 <ToastStack toasts={toasts} /> 仍然由这里渲染.
+  useEffect(() => subscribeToToasts(setToasts), [])
 
   function savePanelScrollPosition(panel: ActivePanel, scrollTop = window.scrollY) {
     panelScrollPositions.current[panel] = scrollTop
@@ -933,12 +937,7 @@ export function App() {
   }, [activePanel, termGridLinks, termGridLinksQuery.isSuccess])
 
   function showToast(tone: ToastTone, message: string) {
-    const id = nextToastId.current
-    nextToastId.current += 1
-    setToasts((current) => [...current, { id, tone, message }])
-    window.setTimeout(() => {
-      setToasts((current) => current.filter((toast) => toast.id !== id))
-    }, 3000)
+    pushToast(tone, message)
   }
 
   useEffect(() => {

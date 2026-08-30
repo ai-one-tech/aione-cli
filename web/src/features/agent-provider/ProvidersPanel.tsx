@@ -19,7 +19,7 @@ import { useI18n } from '../../i18n'
  * 通过 Badge 的 protocol-* tone + design token 渲染，浅深色模式自动适配。
  * 'custom' 走中性灰，强调"非标准协议"。
  */
-const protocolTone: Record<Protocol, 'protocol-openai' | 'protocol-anthropic' | 'protocol-gemini' | 'protocol-custom'> = {
+export const protocolTone: Record<Protocol, 'protocol-openai' | 'protocol-anthropic' | 'protocol-gemini' | 'protocol-custom'> = {
   openai: 'protocol-openai',
   anthropic: 'protocol-anthropic',
   gemini: 'protocol-gemini',
@@ -93,6 +93,9 @@ export function ProvidersPanel() {
           {t('agentProvider.providers.add')}
         </Button>
       </div>
+      <p className="text-xs text-muted-foreground">
+        {t('agentProvider.providers.officialHint')}
+      </p>
       {providers.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t('agentProvider.common.empty')}</p>
       ) : (
@@ -101,7 +104,14 @@ export function ProvidersPanel() {
             <li key={p.id} className="rounded-md border p-3">
               <div className="flex items-start justify-between">
                 <div className="min-w-0 flex-1">
-                  <div className="text-base font-semibold">{p.name}</div>
+                  <div className="flex items-center gap-2">
+                    <div className="text-base font-semibold">{p.name}</div>
+                    {(p.kind ?? 'custom') === 'official' && (
+                      <Badge tone="default">
+                        {t('agentProvider.providers.kind.official')}
+                      </Badge>
+                    )}
+                  </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                     {supportedProtocols(p).map((proto) => (
                       <Badge key={proto} tone={protocolTone[proto]}>

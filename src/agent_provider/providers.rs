@@ -55,8 +55,9 @@ impl Protocol {
     }
 }
 
-/// Provider 来源。`Custom` 是用户在 UI 建的，`Official` 是 [`official::OFFICIAL_PROVIDER_REGISTRY`]
-/// 里注入的虚拟行（不入 DB）。`update_provider` / `delete_provider` 拒绝对官方 id 操作。
+/// Provider 来源。`Custom` 是用户在 UI 建的，`Official` 是
+/// [`official::OFFICIAL_PROVIDER_REGISTRY`] 通过 [`seed_official_providers`]
+/// upsert 到 `ap_providers` 的行 —— DB 是单一来源，前端可编辑/删除。
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
@@ -165,6 +166,9 @@ fn map_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provider> {
 // Wired in Task 11: HTTP API layer.
 #[allow(dead_code)]
 pub fn list_providers(db: &Database) -> anyhow::Result<Vec<Provider>> {
+    // DB 现在是 providers 的唯一来源 —— 4 条官方行由 `seed_official_providers`
+    // 在 Database::open (migrate) 与 refresh_agents 端点一次性 upsert 进来,
+    // 此处不再注入虚拟行.
     let conn = db.conn()?;
     let mut stmt = conn.prepare(
         "select id, name, kind, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at \
@@ -175,45 +179,12 @@ pub fn list_providers(db: &Database) -> anyhow::Result<Vec<Provider>> {
     for row in rows {
         out.push(row?);
     }
-    out.extend(
-        official::OFFICIAL_PROVIDER_REGISTRY
-            .iter()
-            .map(official_to_provider),
-    );
     Ok(out)
-}
-
-/// 把 `OfficialProviderSpec` 投射成 `Provider`，写路径不需要这些行（id 不在 DB 中），
-/// 但读路径（list/get）和 UI 都要它们。`base_url` / `api_key` 留空串（官方走
-/// `render_official_config`，不查 URL）；`website` 空串 → `None` 避免空 anchor。
-fn official_to_provider(spec: &official::OfficialProviderSpec) -> Provider {
-    let now = chrono::Utc::now().to_rfc3339();
-    Provider {
-        id: spec.id.to_string(),
-        name: spec.display_name.to_string(),
-        kind: ProviderKind::Official,
-        supported_protocols: vec![spec.protocol],
-        base_url: String::new(),
-        api_key: String::new(),
-        website: if spec.website.is_empty() {
-            None
-        } else {
-            Some(spec.website.to_string())
-        },
-        notes: None,
-        created_at: now.clone(),
-        updated_at: now,
-    }
 }
 
 // Wired in Task 11: HTTP API layer.
 #[allow(dead_code)]
 pub fn get_provider(db: &Database, id: &str) -> anyhow::Result<Provider> {
-    // 官方 provider 在注册表里不入 DB；命中直接走 `official_to_provider`，
-    // 避免查不到时 `query_row` 返回 `QueryReturnedNoRows` 把官方当 404.
-    if let Some(spec) = official::spec_for(id) {
-        return Ok(official_to_provider(spec));
-    }
     let conn = db.conn()?;
     conn.query_row(
         "select id, name, kind, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at \
@@ -227,14 +198,6 @@ pub fn get_provider(db: &Database, id: &str) -> anyhow::Result<Provider> {
 // Wired in Task 11: HTTP API layer.
 #[allow(dead_code)]
 pub fn create_provider(db: &Database, new: NewProvider) -> anyhow::Result<Provider> {
-    // 防御性：user 在 UI 里手输 "official:claude-code" 或撞上官方 display_name
-    // 都不允许，避免 list 出现「同样 id/名字」两行打 UI 的情况.
-    if official::OFFICIAL_PROVIDER_REGISTRY
-        .iter()
-        .any(|s| s.id == new.name || s.display_name == new.name)
-    {
-        anyhow::bail!("name collides with an official provider");
-    }
     let supported: Vec<Protocol> = new
         .supported_protocols
         .iter()
@@ -268,9 +231,6 @@ pub fn create_provider(db: &Database, new: NewProvider) -> anyhow::Result<Provid
 // Wired in Task 11: HTTP API layer.
 #[allow(dead_code)]
 pub fn update_provider(db: &Database, id: &str, patch: UpdateProvider) -> anyhow::Result<Provider> {
-    if official::is_official_id(id) {
-        anyhow::bail!("official provider cannot be updated");
-    }
     let now = chrono::Utc::now().to_rfc3339();
     let conn = db.conn()?;
     let mut sets: Vec<&'static str> = Vec::new();
@@ -316,12 +276,63 @@ pub fn update_provider(db: &Database, id: &str, patch: UpdateProvider) -> anyhow
 // Wired in Task 11: HTTP API layer.
 #[allow(dead_code)]
 pub fn delete_provider(db: &Database, id: &str) -> anyhow::Result<()> {
-    if official::is_official_id(id) {
-        anyhow::bail!("official provider cannot be deleted");
-    }
     let conn = db.conn()?;
     conn.execute("delete from ap_providers where id = ?1", [id])?;
     Ok(())
+}
+
+/// 把 [`official::OFFICIAL_PROVIDER_REGISTRY`] 里的 4 条官方 provider upsert 到
+/// `ap_providers`。DB 现在是 providers 的单一来源 — 列表接口不再注入虚拟行。
+///
+/// 幂等：
+/// - `INSERT … ON CONFLICT(id) DO UPDATE` 在已存在的官方行上只覆盖元数据列
+///   （`name` / `kind` / `protocol` / `supported_protocols` / `website`），
+///   保留用户编辑过的 `base_url` / `api_key` / `notes`。
+/// - 不存在的官方 id 则 insert 新行；`base_url` / `api_key` 留空字符串，
+///   等用户后续编辑。
+///
+/// 返回新插入的行数（已有行的 update 不计入）。判断"是否新插入"靠 seed
+/// 前的 `SELECT` —— 简洁可靠，避免依赖 `Connection::execute` 在
+/// `ON CONFLICT DO UPDATE` 上的模糊语义。
+pub fn seed_official_providers(db: &Database) -> anyhow::Result<usize> {
+    let conn = db.conn()?;
+    let mut inserted = 0usize;
+    for spec in official::OFFICIAL_PROVIDER_REGISTRY {
+        let existed_before: bool = conn
+            .query_row(
+                "select exists(select 1 from ap_providers where id = ?1)",
+                [spec.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        let supported = vec![spec.protocol];
+        let encoded = Protocol::encode_list(&supported);
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "insert into ap_providers \
+             (id, name, kind, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at) \
+             values (?1, ?2, 'official', ?3, ?4, '', '', ?5, NULL, ?6, ?6) \
+             on conflict(id) do update set \
+               name = excluded.name, \
+               kind = excluded.kind, \
+               protocol = excluded.protocol, \
+               supported_protocols = excluded.supported_protocols, \
+               website = excluded.website, \
+               updated_at = excluded.updated_at",
+            rusqlite::params![
+                spec.id,
+                spec.display_name,
+                spec.protocol.as_str(),
+                encoded,
+                if spec.website.is_empty() { None } else { Some(spec.website) },
+                now,
+            ],
+        )?;
+        if !existed_before {
+            inserted += 1;
+        }
+    }
+    Ok(inserted)
 }
 
 #[cfg(test)]
@@ -502,67 +513,108 @@ mod tests {
     }
 
     #[test]
-    fn list_providers_includes_official_entries() {
+    fn list_providers_returns_seeded_official_rows() {
         let (_d, db) = test_db();
-        // 用户先建一个 custom provider
-        let p = create_provider(
-            &db,
-            NewProvider {
-                name: "Custom".into(),
-                supported_protocols: vec!["openai".into()],
-                base_url: "https://x".into(),
-                api_key: None,
-                website: None,
-                notes: None,
-            },
-        )
-        .unwrap();
+        // migrate 已经在 test_db 里跑过 seed_official_providers —— 4 条官方行
+        // 应当直接通过 list_providers 拿到, 不依赖内存注入.
         let list = list_providers(&db).unwrap();
-        assert_eq!(list.len(), 5); // 1 custom + 4 official
         let official: Vec<&Provider> = list
             .iter()
             .filter(|x| x.kind == ProviderKind::Official)
             .collect();
         assert_eq!(official.len(), 4);
-        assert!(official.iter().any(|x| x.id == "official:claude-code"));
-        let custom: Vec<&Provider> = list
-            .iter()
-            .filter(|x| x.kind == ProviderKind::Custom)
-            .collect();
-        assert_eq!(custom.len(), 1);
-        assert_eq!(custom[0].id, p.id);
+        let ids: Vec<&str> = official.iter().map(|x| x.id.as_str()).collect();
+        assert!(ids.contains(&"official:claude-code"));
+        assert!(ids.contains(&"official:codex"));
+        assert!(ids.contains(&"official:gemini-cli"));
+        assert!(ids.contains(&"official:hermes"));
+        // seed 阶段 base_url / api_key 都留空, 等用户编辑.
+        for p in &official {
+            assert_eq!(p.base_url, "", "official '{}' should be seeded empty", p.id);
+            assert_eq!(p.api_key, "", "official '{}' should be seeded empty", p.id);
+        }
     }
 
     #[test]
-    fn get_provider_returns_official_by_id() {
+    fn update_official_provider_persists_changes() {
         let (_d, db) = test_db();
-        let p = get_provider(&db, "official:claude-code").unwrap();
-        assert_eq!(p.kind, ProviderKind::Official);
-        assert_eq!(p.name, "Claude Code Official");
-        assert_eq!(p.supported_protocols, vec![Protocol::Anthropic]);
-        assert_eq!(p.base_url, "");
-    }
-
-    #[test]
-    fn update_provider_rejects_official_id() {
-        let (_d, db) = test_db();
-        let err = update_provider(
+        let updated = update_provider(
             &db,
             "official:codex",
             UpdateProvider {
-                name: Some("Hacked".into()),
+                name: Some("Renamed".into()),
+                base_url: Some("https://custom.example.com".into()),
+                api_key: Some("sk-xxx".into()),
+                notes: Some("user note".into()),
                 ..Default::default()
             },
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("official"));
+        .unwrap();
+        assert_eq!(updated.id, "official:codex");
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(updated.base_url, "https://custom.example.com");
+        assert_eq!(updated.api_key, "sk-xxx");
+        assert_eq!(updated.notes.as_deref(), Some("user note"));
+        // kind 必须仍然是 Official —— update 不会把官方翻成 Custom.
+        assert_eq!(updated.kind, ProviderKind::Official);
     }
 
     #[test]
-    fn delete_provider_rejects_official_id() {
+    fn delete_official_provider_removes_row() {
         let (_d, db) = test_db();
-        let err = delete_provider(&db, "official:hermes").unwrap_err();
-        assert!(err.to_string().contains("official"));
+        delete_provider(&db, "official:hermes").unwrap();
+        // 官方行被删除后, get_provider 应当报错 —— 不去赌 rusqlite 内部
+        // 错误文案, 只确认 Err 返回.
+        assert!(get_provider(&db, "official:hermes").is_err());
+    }
+
+    #[test]
+    fn seed_official_providers_is_idempotent() {
+        let (_d, db) = test_db();
+        let before = list_providers(&db).unwrap();
+        assert_eq!(before.len(), 4);
+        // 模拟"用户编辑过官方 base_url"。
+        update_provider(
+            &db,
+            "official:codex",
+            UpdateProvider {
+                base_url: Some("https://user-customized.example.com".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // 再 seed 一次 — 不应清空 / 覆盖用户编辑.
+        let inserted = seed_official_providers(&db).unwrap();
+        assert_eq!(inserted, 0, "second seed should not insert any new rows");
+        let after = list_providers(&db).unwrap();
+        assert_eq!(after.len(), 4, "row count must be unchanged");
+        let codex = after.iter().find(|p| p.id == "official:codex").unwrap();
+        assert_eq!(codex.base_url, "https://user-customized.example.com");
+    }
+
+    #[test]
+    fn seed_official_providers_corrects_existing_placeholder_metadata() {
+        let (_d, db) = test_db();
+        // 删除 migrate 阶段 seed 的官方行, 手工插一条占位行, 模拟老库的脏数据
+        // (例如旧 ensure_official_provider_row 写入的 wrong protocol).
+        delete_provider(&db, "official:codex").unwrap();
+        let conn = db.conn().unwrap();
+        conn.execute(
+            "insert into ap_providers (id, name, kind, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at) \
+             values ('official:codex', 'Stale Codex', 'official', 'custom', '[\"custom\"]', '', '', NULL, NULL, '2024-01-01', '2024-01-01')",
+            [],
+        )
+        .unwrap();
+        // 重新 seed —— 手工 INSERT 的占位行已存在, 所以 seed 走 ON CONFLICT
+        // DO UPDATE 分支: inserted=0, 但 metadata 应当被纠正成 registry 值.
+        let inserted = seed_official_providers(&db).unwrap();
+        assert_eq!(inserted, 0, "id 已存在时应走 update 分支, 不计入新插入");
+        let codex = get_provider(&db, "official:codex").unwrap();
+        assert_eq!(codex.name, "Codex Official");
+        assert_eq!(codex.supported_protocols, vec![Protocol::Openai]);
+        assert_eq!(codex.website.as_deref(), Some("https://chatgpt.com/codex"));
+        assert_eq!(codex.base_url, "");
+        assert_eq!(codex.api_key, "");
     }
 }
 

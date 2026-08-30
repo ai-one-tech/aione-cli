@@ -81,6 +81,8 @@ export function inferNameFromBaseUrl(raw: string): string {
 
 export function ProviderFormDialog({ open, mode, initial, onClose, onSubmit }: Props) {
   const { t } = useI18n()
+  // 官方 provider 现在也是可编辑的 DB 行 —— 不再 early return null.
+  const isOfficial = (initial?.kind ?? 'custom') === 'official'
   const [name, setName] = useState(initial?.name ?? '')
   const [protocols, setProtocols] = useState<Protocol[]>(resolveInitialProtocols(initial))
   const [baseUrl, setBaseUrl] = useState(initial?.base_url ?? '')
@@ -380,6 +382,11 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                 <h3 className="text-base font-semibold">
                   {isEditing ? name || initial?.name : t('agentProvider.providers.editTitle')}
                 </h3>
+                {isOfficial && (
+                  <Badge tone="default">
+                    {t('agentProvider.providers.kind.official')}
+                  </Badge>
+                )}
                 <Info className="h-3.5 w-3.5 text-muted-foreground" />
               </div>
               {mode === 'duplicate' && initial?.name ? (

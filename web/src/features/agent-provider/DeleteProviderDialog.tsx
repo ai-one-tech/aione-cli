@@ -28,6 +28,8 @@ export function DeleteProviderDialog({
   onConfirm: (provider: Provider) => void
 }) {
   const { t } = useI18n()
+  // 官方 provider 现在也是可删的 DB 行 —— 不再 early return null.
+  // 删除会被 FK 约束挡住 (有 binding / model 引用时), 错误回填到 error 条.
   return (
     <Dialog open={provider !== null} title={t('agentProvider.providers.deleteTitle')} onClose={onClose}>
       <div className="space-y-4">

@@ -6,10 +6,12 @@
 pub mod agents;
 pub mod api;
 pub mod backups;
+pub mod baseline_refresh;
 pub mod bindings;
 pub mod configs;
 pub mod installations;
 pub mod mappings;
+pub mod merge;
 pub mod multi_user_apply;
 pub mod official;
 pub mod os_users;

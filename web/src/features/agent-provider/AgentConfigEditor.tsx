@@ -1,9 +1,10 @@
 // web/src/features/agent-provider/AgentConfigEditor.tsx
 import { useEffect, useState } from 'react'
-import type { AgentConfig, UpsertConfig } from './types'
+import type { AgentConfig, RefreshBaselineResult, UpsertConfig } from './types'
 import { Button } from '../../components/ui/button'
-import { useUpdateAgentConfig } from './hooks/useAgents'
+import { useRefreshBaseline, useUpdateAgentConfig } from './hooks/useAgents'
 import { useI18n } from '../../i18n'
+import { pushToast } from '../../lib/toast'
 
 interface Props {
   agentId: string
@@ -21,6 +22,7 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
     { kind: 'ok' } | { kind: 'disk' | 'conflict' | 'error'; message: string } | null
   >(null)
   const updateMut = useUpdateAgentConfig(agentId)
+  const refreshMut = useRefreshBaseline(agentId)
 
   const active = configs.find((c) => c.role === activeRole) ?? configs[0]
 
@@ -67,8 +69,68 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
     }
   }
 
+  // 从磁盘按白名单过滤, 写回 DB 作为新基线。per-role 结果用 toast 报告。
+  // ToastTone 仅支持 'success' | 'error' —— 失败优先报 error, 其余都归到
+  // success 文案里细分(成功 / 全是 not_found / 部分成功部分 not_found / 全 skipped)。
+  async function handleRefreshBaseline() {
+    if (!active) return
+    setSaveStatus(null)
+    try {
+      const results: RefreshBaselineResult[] = await refreshMut.mutateAsync()
+      const updated = results.filter((r) => r.status === 'updated')
+      const notFound = results.filter((r) => r.status === 'not_found')
+      const failed = results.filter((r) => r.status === 'failed')
+      const skipped = results.filter((r) => r.status === 'skipped')
+
+      if (failed.length > 0) {
+        pushToast(
+          'error',
+          t('agentProvider.settings.configEdit.refreshBaseline.failedSummary', {
+            roles: failed.map((r) => `${r.role}: ${r.error ?? 'unknown'}`).join('; '),
+          }),
+        )
+      } else if (updated.length > 0 && notFound.length === 0 && skipped.length === 0) {
+        pushToast(
+          'success',
+          t('agentProvider.settings.configEdit.refreshBaseline.successSummary', {
+            roles: updated.map((r) => r.role).join(', '),
+          }),
+        )
+      } else if (updated.length > 0) {
+        // 部分成功 + 部分 not_found / skipped → 单条 success 文案混合。
+        pushToast(
+          'success',
+          t('agentProvider.settings.configEdit.refreshBaseline.mixedSummary', {
+            updated: updated.map((r) => r.role).join(', '),
+            notFound: [...notFound, ...skipped].map((r) => r.role).join(', '),
+          }),
+        )
+      } else if (notFound.length > 0) {
+        pushToast(
+          'success',
+          t('agentProvider.settings.configEdit.refreshBaseline.notFoundSummary', {
+            roles: notFound.map((r) => r.role).join(', '),
+          }),
+        )
+      } else if (skipped.length > 0) {
+        pushToast(
+          'success',
+          t('agentProvider.settings.configEdit.refreshBaseline.skippedSummary', {
+            roles: skipped.map((r) => r.role).join(', '),
+          }),
+        )
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      pushToast('error', t('agentProvider.settings.configEdit.refreshBaseline.failedSummary', { roles: msg }))
+    }
+  }
+
   return (
     <div className="space-y-3">
+      <p className="text-xs text-muted-foreground">
+        {t('agentProvider.settings.configEdit.configEditHint')}
+      </p>
       <div className="flex flex-wrap gap-2 border-b">
         {configs.map((c) => (
           <button
@@ -112,6 +174,14 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
         </p>
       )}
       <div className="flex justify-end gap-2">
+        <Button
+          variant="outline"
+          onClick={handleRefreshBaseline}
+          disabled={refreshMut.isPending}
+          title={t('agentProvider.settings.configEdit.refreshBaseline.help')}
+        >
+          {t('agentProvider.settings.configEdit.refreshBaseline.button')}
+        </Button>
         <Button variant="ghost" onClick={() => setDraft(active.content)}>
           {t('agentProvider.common.reset')}
         </Button>

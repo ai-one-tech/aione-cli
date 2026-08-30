@@ -2,6 +2,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { agentProviderApi } from '../api'
 import type { NewCustomAgent, NewMapping, UpsertConfig } from '../types'
+// refresh-baseline 的 hook: 不依赖 types 里的特殊类型, 直接返回 per-role 数组。
 
 export const agentKeys = {
   all: ['agent-provider', 'agents'] as const,
@@ -69,6 +70,16 @@ export function useUpdateAgentConfig(agentId: string) {
   return useMutation({
     mutationFn: ({ role, req }: { role: string; req: UpsertConfig }) =>
       agentProviderApi.updateAgentConfig(agentId, role, req),
+    onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.configs(agentId) }),
+  })
+}
+
+/** 从磁盘读 agent 配置文件, 按白名单过滤后写回 DB 作为新基线。
+ *  onSuccess 后失效 configs query —— UI 自动重新拉取, 新基线立即可见。 */
+export function useRefreshBaseline(agentId: string) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: () => agentProviderApi.refreshBaseline(agentId),
     onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.configs(agentId) }),
   })
 }

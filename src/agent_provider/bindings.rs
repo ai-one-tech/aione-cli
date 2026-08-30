@@ -24,9 +24,10 @@
 
 use crate::agent_provider::backups::{record_backup, NewBackup};
 use crate::agent_provider::configs::{
-    hash_content, list_configs, render, upsert_config, AgentConfig, ConfigFormat, UpsertConfig,
+    hash_content, list_configs, render, AgentConfig, ConfigFormat,
 };
 use crate::agent_provider::mappings::{list_mappings, mappings_to_lookup};
+use crate::agent_provider::merge;
 use crate::agent_provider::official::{self, OfficialRender};
 use crate::agent_provider::providers::{get_provider, Provider, ProviderKind};
 use crate::db::Database;
@@ -166,14 +167,23 @@ pub struct RenderedForApply {
 
 /// 按 provider 种类决定单个 config 的落盘内容与动作。
 ///
-/// - [`ProviderKind::Custom`]：老路径——把 `{{BASE_URL}}` / `{{API_KEY}}` /
-///   `{{MODEL}}` 替换进 config 里存的模板。
-/// - [`ProviderKind::Official`]：查 [`official::render_official_config`]，
-///   `Write` 用官方的最小化内容与格式，`Delete` 只标动作（内容留空，
-///   删除路径不写文件），`Unsupported` 返回 `None` 让调用方跳过。
+/// **字段级 merge**（Step 2 核心）: custom provider 路径下若
+/// `merge::provider_field_paths` 命中 (agent, role), 走
+/// `merge::merge_into_baseline_json` —— 在基线 JSON 上按 JSON Pointer
+/// 写入 `BASE_URL` / `API_KEY` / `MODEL` 三个 provider 字段, 其它键
+/// (`mcpServers` / `permissions` / `theme` / 自定义键) **原样保留**。
+/// 这是「基线永不丢」的根: DB 里的 content 是基线, apply 时只换 3 个字段。
 ///
-/// 抽成函数是为了让 Task 5/6（multi_user_apply / preview）能照同一套规则
-/// 分支，而不是各自复制一份 match。
+/// 未命中 paths 的 (agent, role)（如 `codex/config` TOML / `gemini-cli/settings`
+/// / `hermes/config`）fallback 到旧 `render()` 行为 —— 保持字符串占位符替换,
+/// 避免回归未涉及的 agent。后续 Step 接入 `toml_edit` 后这些 role 也走 merge。
+///
+/// - [`ProviderKind::Custom`]: 基线 = `cfg.content` (来自 DB), merge 写入 provider 字段。
+/// - [`ProviderKind::Official`]: 基线优先用 `cfg.content`, 否则用官方字面量作为
+///   基线起点。merge 写入的是 provider 行的 base_url/api_key (官方行这两个
+///   字段为 "", 即"清空",与"恢复官方 = 出厂默认"语义一致)。
+/// - `OfficialRender::Delete` (gemini-cli/settings) 走删除动作, 不调用 merge。
+/// - `OfficialRender::Unsupported` 返回 `None` 让调用方跳过。
 pub fn render_for_apply(
     provider: &Provider,
     cfg: &AgentConfig,
@@ -181,6 +191,25 @@ pub fn render_for_apply(
 ) -> Option<RenderedForApply> {
     match provider.kind {
         ProviderKind::Custom => {
+            // custom 永远有 cfg.content(从 DB 读)。merge 路径未覆盖 → fallback 到 render。
+            if let Some(paths) = merge::provider_field_paths(&cfg.agent_id, &cfg.role) {
+                if matches!(cfg.format, ConfigFormat::Json) {
+                    let merged = merge::merge_into_baseline_json(
+                        &cfg.content,
+                        &paths,
+                        &provider.base_url,
+                        &provider.api_key,
+                        resolved_model,
+                    )
+                    .ok()?;
+                    return Some(RenderedForApply {
+                        content: merged,
+                        format: ConfigFormat::Json,
+                        action: PathAction::Write,
+                    });
+                }
+                // TOML 暂未实现 merge, fallback 到 render。
+            }
             let mut ctx = std::collections::HashMap::new();
             ctx.insert("BASE_URL", provider.base_url.as_str());
             ctx.insert("API_KEY", provider.api_key.as_str());
@@ -192,11 +221,38 @@ pub fn render_for_apply(
             })
         }
         ProviderKind::Official => match official::render_official_config(&cfg.agent_id, &cfg.role) {
-            OfficialRender::Write(content, format) => Some(RenderedForApply {
-                content,
-                format,
-                action: PathAction::Write,
-            }),
+            OfficialRender::Write(default_content, format) => {
+                // 选取基线: cfg.content 非空 → 用 cfg.content;否则用官方字面量作为起点。
+                let baseline = if !cfg.content.trim().is_empty() {
+                    cfg.content.clone()
+                } else {
+                    default_content.clone()
+                };
+                if let Some(paths) = merge::provider_field_paths(&cfg.agent_id, &cfg.role) {
+                    if matches!(format, ConfigFormat::Json) {
+                        let merged = merge::merge_into_baseline_json(
+                            &baseline,
+                            &paths,
+                            &provider.base_url,
+                            &provider.api_key,
+                            "",
+                        )
+                        .ok()?;
+                        return Some(RenderedForApply {
+                            content: merged,
+                            format: ConfigFormat::Json,
+                            action: PathAction::Write,
+                        });
+                    }
+                    // TOML 暂未实现 merge, fallback。
+                }
+                // merge 路径未覆盖 → 直接用官方字面量 (旧行为)。
+                Some(RenderedForApply {
+                    content: default_content,
+                    format,
+                    action: PathAction::Write,
+                })
+            }
             OfficialRender::Delete => Some(RenderedForApply {
                 content: String::new(),
                 format: cfg.format.clone(),
@@ -255,6 +311,9 @@ pub fn apply_binding(
                 content_hash: String::new(),
                 version: 0,
                 updated_at: String::new(),
+                // 内存占位行, 不代表用户基线; render_for_apply 看到 cfg.id
+                // 形如 "builtin:..." 会走 fallback, flag 不影响行为。
+                is_user_baseline: false,
             })
             .collect()
     } else {
@@ -323,20 +382,11 @@ pub fn apply_binding(
             }
         }
 
-        // 同步 db（保持 content 与磁盘一致）
-        // write_to_disk=false：该路径自身的「落盘」由上方 PathAction::Write 完成，
-        // 这里只把渲染后成品写回 DB（不二次落盘）。
-        upsert_config(
-            db,
-            agent_id,
-            UpsertConfig {
-                role: cfg.role.clone(),
-                format: rendered.format.as_str().into(),
-                content: rendered.content.clone(),
-                expected_version: None,
-            },
-            false,
-        )?;
+        // DB 同步: **不**写 content —— content 是基线, apply 只换 3 个
+        // provider 字段, 基线本身永不被 apply 覆盖。这里只翻 flag + 刷
+        // updated_at, 让 `is_user_baseline` 反映「这条 row 被触碰过」。
+        // 磁盘文件已由上方 PathAction::Write/Delete 写好, 与 DB 解耦。
+        mark_touched(db, agent_id, &cfg.role)?;
 
         rendered_files.push(RenderedFile {
             role: cfg.role.clone(),
@@ -346,13 +396,8 @@ pub fn apply_binding(
         });
     }
 
-    // UPSERT binding. official provider 在内存里虚拟, 不在 ap_providers
-    // 表里 —— FK references 会失败, 所以先插一条占位 row (id/name 与
-    // OFFICIAL_PROVIDER_REGISTRY 对齐, 其它字段空). 已存在则 no-op,
-    // 不会污染用户行为.
-    if provider.kind == ProviderKind::Official {
-        ensure_official_provider_row(db, &provider)?;
-    }
+    // UPSERT binding. 官方 provider 由 `seed_official_providers` 在启动期
+    // upsert 到 ap_providers, FK 已满足, 这里无需再写占位行.
     let now = chrono::Utc::now().to_rfc3339();
     db.conn()?.execute(
         "insert into ap_agent_provider_bindings (agent_id, provider_id, default_model_id, updated_at) \
@@ -373,27 +418,24 @@ pub fn apply_binding(
     })
 }
 
-/// 给官方 provider 写一条占位行到 `ap_providers`，让
-/// `ap_agent_provider_bindings.provider_id` 的 FK 能过. 幂等（id 用
-/// PRIMARY KEY, 已存在则 `ON CONFLICT DO NOTHING`). 用户视角上看不到
-/// 这条行: `list_providers` 仍走 OFFICIAL_PROVIDER_REGISTRY 路径不读表,
-/// `create_provider` 仍有 name 撞官方 id 的守卫.
-pub fn ensure_official_provider_row(db: &Database, provider: &Provider) -> anyhow::Result<()> {
-    debug_assert_eq!(provider.kind, ProviderKind::Official);
-    let conn = db.conn()?;
-    let supported = crate::agent_provider::providers::Protocol::encode_list(&provider.supported_protocols);
-    conn.execute(
-        "insert or ignore into ap_providers \
-         (id, name, kind, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at) \
-         values (?1, ?2, 'official', ?3, ?4, '', '', ?5, NULL, ?6, ?6)",
-        rusqlite::params![
-            provider.id,
-            provider.name,
-            provider.supported_protocols.first().map(|p| p.as_str()).unwrap_or("custom"),
-            supported,
-            provider.website,
-            chrono::Utc::now().to_rfc3339(),
-        ],
+/// Apply 路径专用: 把 `ap_agent_configs` 行的 `is_user_baseline` 翻成 1 并刷新
+/// `updated_at`,**不**改 content(content 是基线, apply 不覆盖)。
+/// `apply_binding` / `apply_for_users` 在磁盘写完后调用, 让 flag 反映
+/// 「这条 row 被触碰过」; seed_builtin_configs 仍负责插入时的 flag = 0。
+///
+/// 找不到对应行时静默跳过 (apply 路径里"行不存在"是合法状态——官方 provider
+/// 不依赖 DB 行)。upsert_config 路径依然负责用户编辑保存的完整 INSERT/UPDATE。
+pub(crate) fn mark_touched(
+    db: &Database,
+    agent_id: &str,
+    role: &str,
+) -> anyhow::Result<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    db.conn()?.execute(
+        "update ap_agent_configs \
+         set is_user_baseline = 1, updated_at = ?1 \
+         where agent_id = ?2 and role = ?3",
+        rusqlite::params![now, agent_id, role],
     )?;
     Ok(())
 }

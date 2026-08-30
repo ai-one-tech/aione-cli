@@ -133,6 +133,7 @@
       "modelPlaceholderOfficial": "官方默认模型（不可选）",
       "noProviders": "请先在「LLM 提供商」中添加服务商",
       "roles": "配置文件",
+      "previewToggle": "预览生成内容",
       "users": {
         "title": "目标用户",
         "selectAll": "全选",
@@ -147,6 +148,7 @@
       "preview": {
         "loading": "渲染中…",
         "empty": "请选择服务商和模型以预览配置",
+        "missingProviderModel": "请先选择服务商和模型，再预览生成内容",
         "errorTitle": "预览失败",
         "pathTemplate": "实际写入：<HOME>/{path}",
         "noContent": "（空）"
@@ -166,10 +168,20 @@
       },
       "cancel": "取消",
       "configEdit": {
-        "savedWithDisk": "已写入数据库和配置文件",
+        "savedWithDisk": "已保存到基线",
         "diskWriteFailed": "磁盘写入失败，未保存",
         "versionConflict": "版本冲突，请刷新后重试",
-        "genericError": "保存失败：{error}"
+        "genericError": "保存失败：{error}",
+        "configEditHint": "保存仅更新数据库基线。点击底部「应用」按钮才会写入磁盘配置文件。",
+        "refreshBaseline": {
+          "button": "从磁盘刷新基线",
+          "help": "读取 ~/.claude/settings.json 等磁盘文件,过滤 provider 私有字段后写回 DB 作为新基线",
+          "successSummary": "已刷新基线: {roles}",
+          "mixedSummary": "部分刷新: {updated} 成功; {notFound} 未找到",
+          "notFoundSummary": "磁盘上未找到: {roles}",
+          "failedSummary": "刷新失败: {roles}",
+          "skippedSummary": "跳过（无 builtin 路径）: {roles}"
+        }
       }
     }
   }

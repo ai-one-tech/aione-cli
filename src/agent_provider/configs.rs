@@ -24,6 +24,13 @@ pub struct AgentConfig {
     pub content_hash: String,
     pub version: i64,
     pub updated_at: String,
+    /// True iff content was last touched by a user / apply / restore path
+    /// (i.e. NOT the pristine seed produced by `seed_builtin_configs`).
+    /// Once flipped to true, `seed_builtin_configs` will never overwrite
+    /// the row again. Wire payload from older clients may omit this field;
+    /// `#[serde(default)]` keeps backward compat by deserializing to `false`.
+    #[serde(default)]
+    pub is_user_baseline: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -58,8 +65,8 @@ pub fn hash_content(content: &str) -> String {
 
 // --- helpers ---
 
-/// 从 `ap_agent_configs` 行解码 `AgentConfig`，集中处理 8 字段映射和
-/// `ConfigFormat::parse` 错误转换。
+/// 从 `ap_agent_configs` 行解码 `AgentConfig`，集中处理 9 字段映射和
+/// `ConfigFormat::parse` 错误转换。SELECT 列必须包含 `is_user_baseline`。
 fn map_agent_config(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentConfig> {
     let format: String = row.get(3)?;
     let format = ConfigFormat::parse(&format).map_err(|e| {
@@ -75,6 +82,10 @@ fn map_agent_config(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentConfig> {
         content_hash: row.get(5)?,
         version: row.get(6)?,
         updated_at: row.get(7)?,
+        is_user_baseline: {
+            let v: i64 = row.get(8)?;
+            v != 0
+        },
     })
 }
 
@@ -83,7 +94,7 @@ fn map_agent_config(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentConfig> {
 pub fn list_configs(db: &Database, agent_id: &str) -> anyhow::Result<Vec<AgentConfig>> {
     let conn = db.conn()?;
     let mut stmt = conn.prepare(
-        "select id, agent_id, role, format, content, content_hash, version, updated_at \
+        "select id, agent_id, role, format, content, content_hash, version, updated_at, is_user_baseline \
          from ap_agent_configs where agent_id = ?1 order by role asc",
     )?;
     let rows = stmt.query_map([agent_id], map_agent_config)?;
@@ -99,7 +110,7 @@ pub fn list_configs(db: &Database, agent_id: &str) -> anyhow::Result<Vec<AgentCo
 pub fn get_config(db: &Database, agent_id: &str, role: &str) -> anyhow::Result<AgentConfig> {
     let conn = db.conn()?;
     conn.query_row(
-        "select id, agent_id, role, format, content, content_hash, version, updated_at \
+        "select id, agent_id, role, format, content, content_hash, version, updated_at, is_user_baseline \
          from ap_agent_configs where agent_id = ?1 and role = ?2",
         [agent_id, role],
         map_agent_config,
@@ -141,46 +152,65 @@ pub fn upsert_config(
     let now = chrono::Utc::now().to_rfc3339();
     let conn = db.conn()?;
 
-    // 读出旧值以便回滚 —— UPDATE 路径要还原到 (content, format, version) 三元组，
-    // INSERT 路径在失败时直接 DELETE 新行。
-    let existing: Option<(String, i64, String, String)> = conn
+    // 读出旧值以便回滚 —— UPDATE 路径要还原到 (content, format, version, is_user_baseline)
+    // 四元组, INSERT 路径在失败时直接 DELETE 新行。
+    let existing: Option<(String, i64, String, String, bool)> = conn
         .query_row(
-            "select id, version, content, format from ap_agent_configs where agent_id = ?1 and role = ?2",
+            "select id, version, content, format, is_user_baseline \
+             from ap_agent_configs where agent_id = ?1 and role = ?2",
             [agent_id, &req.role],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                let baseline: i64 = r.get(4)?;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, baseline != 0))
+            },
         )
         .ok();
 
     let new_id: String = match existing.as_ref() {
-        Some((id, _, _, _)) => id.clone(),
+        Some((id, _, _, _, _)) => id.clone(),
         None => Uuid::new_v4().to_string(),
     };
 
     match &existing {
-        Some((id, version, _, _)) => {
+        Some((id, version, _, _, _)) => {
             if let Some(expected) = req.expected_version {
                 if expected != *version {
                     anyhow::bail!("version conflict: expected {expected}, current {version}");
                 }
             }
             let new_version = version + 1;
+            // 任何 upsert 路径（编辑器保存 / apply / restore）都把 flag 翻 1。
+            // 「最近一次写入发生过」的标记,与 seed 默认区分开。
             conn.execute(
-                "update ap_agent_configs set format = ?1, content = ?2, content_hash = ?3, version = ?4, updated_at = ?5 \
+                "update ap_agent_configs \
+                 set format = ?1, content = ?2, content_hash = ?3, version = ?4, \
+                     updated_at = ?5, is_user_baseline = 1 \
                  where id = ?6",
                 rusqlite::params![format.as_str(), req.content, content_hash, new_version, now, id],
             )?;
         }
         None => {
             conn.execute(
-                "insert into ap_agent_configs (id, agent_id, role, format, content, content_hash, version, updated_at) \
-                 values (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
-                rusqlite::params![new_id.clone(), agent_id, &req.role, format.as_str(), req.content, content_hash, now],
+                "insert into ap_agent_configs \
+                 (id, agent_id, role, format, content, content_hash, version, updated_at, is_user_baseline) \
+                 values (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, 1)",
+                rusqlite::params![
+                    new_id.clone(),
+                    agent_id,
+                    &req.role,
+                    format.as_str(),
+                    req.content,
+                    content_hash,
+                    now
+                ],
             )?;
         }
     }
 
-    // DB 写入成功后再尝试落盘 —— 失败时回滚 DB（保留旧的 content / version），
-    // 让 DB 与磁盘保持一致。
+    // DB 写入成功后再尝试落盘 —— 失败时回滚 DB（保留旧的 content / version /
+    // is_user_baseline），让 DB 与磁盘保持一致。注意:回滚路径必须把 flag
+    // 还原成失败前的值,不能写 1 —— 否则「磁盘写失败」反而把"未基线化"的行
+    // 误标成"用户基线",污染 Step 2 的 merge 决策。
     if write_to_disk {
         if let Err(err) = write_config_to_disk_if_builtin(agent_id, &req.role, &req.content) {
             tracing::warn!(
@@ -191,11 +221,21 @@ pub fn upsert_config(
             );
             let conn = db.conn()?;
             match &existing {
-                Some((id, version, content, prev_format)) => {
+                Some((id, version, content, prev_format, prev_baseline)) => {
                     conn.execute(
-                        "update ap_agent_configs set format = ?1, content = ?2, content_hash = ?3, version = ?4, updated_at = ?5 \
-                         where id = ?6",
-                        rusqlite::params![prev_format, content, hash_content(content), version, now, id],
+                        "update ap_agent_configs \
+                         set format = ?1, content = ?2, content_hash = ?3, version = ?4, \
+                             updated_at = ?5, is_user_baseline = ?6 \
+                         where id = ?7",
+                        rusqlite::params![
+                            prev_format,
+                            content,
+                            hash_content(content),
+                            version,
+                            now,
+                            if *prev_baseline { 1i64 } else { 0i64 },
+                            id
+                        ],
                     )?;
                 }
                 None => {
@@ -431,5 +471,131 @@ mod tests {
         // 不能断言文件不存在（其它 agent 可能写过 ~/.claude/settings.json），
         // 但我们可以确认 custom agent 的 role 在 builtin_target_paths 里返回 None：
         assert!(crate::agent_provider::bindings::target_path_for("my-agent", "settings").is_none());
+    }
+
+    /// INSERT 路径: 新建的 ap_agent_configs 行 `is_user_baseline` 必须为 true
+    /// （任何 upsert 路径都已触碰过 row,与 seed 默认区分）。
+    #[test]
+    fn upsert_insert_sets_is_user_baseline_true() {
+        let (_d, db) = test_db();
+        crate::agent_provider::agents::sync_registry_to_db(&db).unwrap();
+
+        let cfg = upsert_config(
+            &db,
+            "claude-code",
+            UpsertConfig {
+                role: "settings".into(),
+                format: "json".into(),
+                content: r#"{"env":{}}"#.into(),
+                expected_version: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.version, 1);
+        assert!(
+            cfg.is_user_baseline,
+            "新插入行 is_user_baseline 应为 true (INSERT 后 flag 由 upsert_config 写 1)"
+        );
+    }
+
+    /// UPDATE 路径: 已有行被 upsert 覆盖后,无论写入前 flag 是什么,
+    /// 都会被翻成 true。模拟"seed 后用户编辑"的链路。
+    #[test]
+    fn upsert_update_sets_is_user_baseline_true() {
+        let (_d, db) = test_db();
+        crate::agent_provider::agents::sync_registry_to_db(&db).unwrap();
+        crate::agent_provider::agents::seed_builtin_configs(&db).unwrap();
+
+        // seed 出来的行 is_user_baseline 应为 false。
+        let seeded = crate::agent_provider::configs::get_config(&db, "claude-code", "settings").unwrap();
+        assert!(
+            !seeded.is_user_baseline,
+            "seed 出来的行 is_user_baseline 应为 false"
+        );
+
+        // 用户编辑保存 → UPDATE 路径。
+        let updated = upsert_config(
+            &db,
+            "claude-code",
+            UpsertConfig {
+                role: "settings".into(),
+                format: "json".into(),
+                content: r#"{"theme":"dark"}"#.into(),
+                expected_version: Some(1),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(updated.version, 2);
+        assert!(
+            updated.is_user_baseline,
+            "UPDATE 后 is_user_baseline 应被翻成 true"
+        );
+    }
+
+    /// 磁盘写失败回滚: UPDATE 路径必须把 flag 还原成失败前的值。
+    /// 这里手工把 flag 写成 false(模拟"刚从 seed 出来还没被编辑"),
+    /// 制造磁盘写失败(把目标文件路径占用成一个**目录**,write 会失败),
+    /// 断言回滚后 flag 仍是 false。
+    #[test]
+    fn upsert_rollback_on_disk_failure_restores_prior_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let prev_home = std::env::var_os("HOME");
+        // SAFETY: 测试串行执行。
+        unsafe {
+            std::env::set_var("HOME", home);
+        }
+        let result = std::panic::catch_unwind(|| {
+            let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
+            crate::agent_provider::agents::sync_registry_to_db(&db).unwrap();
+            // seed 出一行 baseline=false 的 settings 行。
+            crate::agent_provider::agents::seed_builtin_configs(&db).unwrap();
+            let before = get_config(&db, "claude-code", "settings").unwrap();
+            assert!(!before.is_user_baseline);
+
+            // 把 ~/.claude/settings.json 路径占成一个**目录** —— 后续 write
+            // 会得到 IsADirectory 错误, 触发 upsert_config 的回滚路径。
+            // (root 用户绕过只读权限位, 所以 readonly 不可靠; 用占位目录
+            // 比 readonly 更稳。)
+            let parent = home.join(".claude");
+            std::fs::create_dir_all(&parent).unwrap();
+            let blocking_dir = parent.join("settings.json");
+            std::fs::create_dir_all(&blocking_dir).unwrap();
+
+            let err = upsert_config(
+                &db,
+                "claude-code",
+                UpsertConfig {
+                    role: "settings".into(),
+                    format: "json".into(),
+                    content: r#"{"theme":"dark"}"#.into(),
+                    expected_version: Some(1),
+                },
+                true, // 触发磁盘写
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("disk write failed"),
+                "expected disk write failed error, got: {err}"
+            );
+
+            // 关键断言: 回滚后 flag 应还原成失败前的 false(不是被 UPDATE 路径误推的 1)。
+            let after = get_config(&db, "claude-code", "settings").unwrap();
+            assert_eq!(after.content, before.content, "content 应被还原");
+            assert_eq!(after.version, before.version, "version 应被还原");
+            assert!(
+                !after.is_user_baseline,
+                "is_user_baseline 应被还原成失败前的 false (不能被误标 true)"
+            );
+        });
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
     }
 }
