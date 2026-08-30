@@ -26,11 +26,17 @@ export function InstallationDialog({
   agent,
   installation,
   onClose,
+  onCancel,
 }: {
   open: boolean
   agent: Agent | null
   installation: Installation | null
   onClose: () => void
+  /**
+   * 点击底部「取消」按钮且没有正在运行的 install 时触发：默认回退到 onClose。
+   * 父组件如果想在取消时刷新 agent 安装状态，可传入此回调。
+   */
+  onCancel?: () => void
 }) {
   const { t } = useI18n()
   const [lines, setLines] = useState<LogLine[]>([])
@@ -134,27 +140,36 @@ export function InstallationDialog({
     return `${agent.display_name} · ${statusLabel}`
   }, [agent, status, t])
 
-  async function handleStop() {
-    if (!installation?.action_run_id) return
-    setStopPending(true)
-    setStopError(null)
-    try {
-      const res = await fetch(
-        `/api/action-runs/${encodeURIComponent(installation.action_run_id)}/stop`,
-        {
-          method: 'POST',
-          credentials: 'include',
-        },
-      )
-      if (!res.ok) {
-        const text = await res.text()
-        throw new Error(text || res.statusText)
+  // 「取消」 = 取消正在运行的安装进程（调 stop），若 install 已经终态就只是关弹窗
+  async function handleCancel() {
+    if (status === 'running' && installation?.action_run_id) {
+      setStopPending(true)
+      setStopError(null)
+      try {
+        const res = await fetch(
+          `/api/action-runs/${encodeURIComponent(installation.action_run_id)}/stop`,
+          {
+            method: 'POST',
+            credentials: 'include',
+          },
+        )
+        if (!res.ok) {
+          const text = await res.text()
+          throw new Error(text || res.statusText)
+        }
+        // 状态由 SSE 推 'stopped'，此处不需要手动 setStatus
+      } catch (e) {
+        setStopError(e instanceof Error ? e.message : String(e))
+        // 停止失败时不关弹窗，让用户看到错误并重试
+        return
+      } finally {
+        setStopPending(false)
       }
-      // 状态由 SSE 推 'stopped'，此处不需要手动 setStatus
-    } catch (e) {
-      setStopError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setStopPending(false)
+    }
+    if (onCancel) {
+      onCancel()
+    } else {
+      onClose()
     }
   }
 
@@ -187,11 +202,14 @@ export function InstallationDialog({
         </div>
       </div>
       <div className="mt-4 flex items-center justify-end gap-2 border-t pt-3">
-        {status === 'running' && (
-          <Button type="button" variant="destructive" onClick={handleStop} disabled={stopPending}>
-            {stopPending ? t('common.loading') : t('agentProvider.installations.stop')}
-          </Button>
-        )}
+        <Button
+          type="button"
+          variant={status === 'running' ? 'destructive' : 'ghost'}
+          onClick={handleCancel}
+          disabled={stopPending}
+        >
+          {stopPending ? t('common.loading') : t('agentProvider.installations.cancel')}
+        </Button>
         <Button type="button" variant="ghost" onClick={onClose}>
           {t('agentProvider.installations.close')}
         </Button>

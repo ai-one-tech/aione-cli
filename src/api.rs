@@ -1944,16 +1944,25 @@ async fn verify_user(
 ) -> Result<Json<crate::credentials::VerifyResult>, ApiError> {
     let (id_for_mark, username) = match (req.id.as_deref(), req.username.as_deref()) {
         (Some(id), _) => {
-            // Resolve id -> username from the in-memory copy so the client
-            // doesn't need to send both fields.
+            // Resolve id -> username from the in-memory copy. If the id is
+            // unknown (e.g. the caller is verifying a draft that has not
+            // been saved yet) fall back to the explicit `username` field
+            // rather than rejecting outright — that lets the UI surface a
+            // concrete reason (`su: authentication failure`) instead of a
+            // generic "credential not found".
             let guard = state.inner.credentials.read().await;
-            let file = guard
+            let resolved = guard
                 .as_ref()
-                .ok_or_else(|| ApiError::not_found("credentials file not loaded"))?;
-            let cred = file
-                .find(id)
-                .ok_or_else(|| ApiError::not_found("credential not found"))?;
-            (Some(id.to_string()), cred.username.clone())
+                .and_then(|file| file.find(id).map(|c| c.username.clone()));
+            match resolved {
+                Some(uname) => (Some(id.to_string()), uname),
+                None => match req.username.as_deref() {
+                    Some(user) => (None, user.to_string()),
+                    None => {
+                        return Err(ApiError::not_found("credential not found"))
+                    }
+                },
+            }
         }
         (None, Some(user)) => (None, user.to_string()),
         (None, None) => {

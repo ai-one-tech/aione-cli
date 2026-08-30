@@ -74,7 +74,7 @@
 
 - [ ] **Step 2: 运行测试，验证失败**
 
-Run: `cargo test -p aione-cli --lib agent_provider::installations::tests::mark_finished_writes_status_and_finished_at 2>&1 | tail -20`
+Run: `cargo test --bin aione-cli agent_provider::installations::tests::mark_finished_writes_status_and_finished_at 2>&1 | tail -20`
 Expected: error[E0425]: cannot find function `mark_finished`
 
 - [ ] **Step 3: 实现 `mark_finished`**
@@ -89,12 +89,17 @@ pub fn mark_finished(
     finished_at: &str,
 ) -> anyhow::Result<()> {
     let conn = db.conn()?;
+    // 只更新 status='running' 的行，避免 status_watcher 与 SSE handler
+    // 同时写终态时的 last-write-wins：第二次调用 n=0 直接 bail。
     let n = conn.execute(
-        "update ap_installations set status = ?2, finished_at = ?3 where id = ?1",
+        "update ap_installations set status = ?2, finished_at = ?3 \
+         where id = ?1 and status = 'running'",
         rusqlite::params![installation_id, status, finished_at],
     )?;
     if n == 0 {
-        anyhow::bail!("installation '{installation_id}' not found");
+        anyhow::bail!(
+            "installation '{installation_id}' not found or already terminal"
+        );
     }
     Ok(())
 }
@@ -102,7 +107,7 @@ pub fn mark_finished(
 
 - [ ] **Step 4: 再跑测试，验证通过**
 
-Run: `cargo test -p aione-cli --lib agent_provider::installations::tests::mark_finished_writes_status_and_finished_at 2>&1 | tail -10`
+Run: `cargo test --bin aione-cli agent_provider::installations::tests::mark_finished_writes_status_and_finished_at 2>&1 | tail -10`
 Expected: `1 passed; 0 failed`
 
 - [ ] **Step 5: Commit**
@@ -146,7 +151,7 @@ git commit -m "feat(agent-provider): add mark_finished for installation status u
 
 - [ ] **Step 2: 运行测试，验证失败**
 
-Run: `cargo test -p aione-cli --lib agent_provider::installations::tests::get_installation_returns_row_or_none 2>&1 | tail -10`
+Run: `cargo test --bin aione-cli agent_provider::installations::tests::get_installation_returns_row_or_none 2>&1 | tail -10`
 Expected: error[E0425]: cannot find function `get_installation`
 
 - [ ] **Step 3: 实现 `get_installation`**
@@ -176,7 +181,7 @@ pub fn get_installation(db: &Database, installation_id: &str) -> anyhow::Result<
 
 - [ ] **Step 4: 再跑测试，验证通过**
 
-Run: `cargo test -p aione-cli --lib agent_provider::installations::tests::get_installation_returns_row_or_none 2>&1 | tail -10`
+Run: `cargo test --bin aione-cli agent_provider::installations::tests::get_installation_returns_row_or_none 2>&1 | tail -10`
 Expected: `1 passed; 0 failed`
 
 - [ ] **Step 5: Commit**
@@ -233,7 +238,7 @@ git commit -m "feat(agent-provider): add get_installation helper"
 
 - [ ] **Step 2: 运行测试，验证失败（应编译失败或行为不对）**
 
-Run: `cargo test -p aione-cli --lib agent_provider::installations::tests::trigger_install_is_idempotent_when_running 2>&1 | tail -15`
+Run: `cargo test --bin aione-cli agent_provider::installations::tests::trigger_install_is_idempotent_when_running 2>&1 | tail -15`
 Expected: 当前 `trigger_install` 没幂等检查，第二次调用会启动新 run，断言 `second.id == first.id` 失败。
 
 - [ ] **Step 3: 改 `trigger_install` 加幂等检查**
@@ -349,12 +354,12 @@ async fn status_watcher(
 
 - [ ] **Step 4: 跑测试验证通过**
 
-Run: `cargo test -p aione-cli --lib agent_provider::installations::tests::trigger_install_is_idempotent_when_running 2>&1 | tail -15`
+Run: `cargo test --bin aione-cli agent_provider::installations::tests::trigger_install_is_idempotent_when_running 2>&1 | tail -15`
 Expected: `1 passed; 0 failed`
 
 - [ ] **Step 5: 跑所有 installations 测试，确保没破坏**
 
-Run: `cargo test -p aione-cli --lib agent_provider::installations 2>&1 | tail -15`
+Run: `cargo test --bin aione-cli agent_provider::installations 2>&1 | tail -15`
 Expected: 所有 `installations::tests::*` 通过
 
 - [ ] **Step 6: Commit**

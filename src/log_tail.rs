@@ -38,7 +38,11 @@ const POLL_FALLBACK_INTERVAL: Duration = Duration::from_secs(2);
 /// producer creates it moments later) and survives the file being
 /// truncated/recreated, which some platforms handle poorly when watching a
 /// single file handle directly.
-pub fn spawn_tail<F, Fut>(path: PathBuf, on_line: F, stop_rx: oneshot::Receiver<()>) -> JoinHandle<()>
+pub fn spawn_tail<F, Fut>(
+    path: PathBuf,
+    on_line: F,
+    stop_rx: oneshot::Receiver<()>,
+) -> JoinHandle<()>
 where
     F: Fn(String) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send,

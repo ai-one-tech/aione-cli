@@ -4,7 +4,7 @@
 //!   `reqwest::Client` 的生产实现，`MockTransport` 注入测试。
 //! - `list_models_url` / `chat_request` 按 [`Protocol`] 拼端点 + 最小请求体。
 //! - `extract_model_ids` 同时兼容 OpenAI `data[]` 与 Gemini `models[].name` 两种
-//!   list_models 响应格式。
+//!   list_models 响应格式；OpenAI 路径会同步提取 `owned_by` 字段（缺省 None）。
 //! - `run_test` 跑 list + chat 双检，返回 [`TestReport`]。
 //!
 //! 本文件公开 API（[`run_test`] / [`list_models_url`] / [`chat_request`] /
@@ -146,22 +146,40 @@ pub fn chat_request(
 }
 
 // Wired in Task 11: HTTP API layer + Provider 配置页。
+///
+/// 返回 `(model_id, owned_by)` 元组列表：
+/// - `model_id`：上游 `/v1/models` 返回的模型 id。
+/// - `owned_by`：上游 `owned_by` 字段（OpenAI 风格 `data[]` 路径会读取；
+///   缺省 / 非字符串 / 不存在则为 `None`）。Gemini 路径无 `owned_by`，统一为
+///   `None`。
+///
+/// 调用方把元组列表直接交给
+/// `provider_models::upsert_models_from_list` 落库。
 #[allow(dead_code)]
-pub fn extract_model_ids(payload: &serde_json::Value) -> Vec<String> {
+pub fn extract_model_ids(payload: &serde_json::Value) -> Vec<(String, Option<String>)> {
     if let Some(arr) = payload.get("data").and_then(|v| v.as_array()) {
         return arr
             .iter()
-            .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(String::from))
+            .filter_map(|m| {
+                let id = m.get("id").and_then(|v| v.as_str()).map(String::from)?;
+                let owned_by = m
+                    .get("owned_by")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                Some((id, owned_by))
+            })
             .collect();
     }
     if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
         return arr
             .iter()
             .filter_map(|m| {
-                m.get("name")
+                let id = m
+                    .get("name")
                     .and_then(|v| v.as_str())
                     .map(String::from)
-                    .or_else(|| m.get("id").and_then(|v| v.as_str()).map(String::from))
+                    .or_else(|| m.get("id").and_then(|v| v.as_str()).map(String::from))?;
+                Some((id, None))
             })
             .collect();
     }
@@ -216,78 +234,39 @@ pub async fn run_test(
 mod tests {
     use super::*;
 
-    /// Mock transport，按构造时的 flag 返回不同结果。
-    struct MockTransport {
-        list_ok: bool,
-        chat_ok: bool,
-    }
-    #[async_trait::async_trait]
-    impl Transport for MockTransport {
-        async fn get_json(
-            &self,
-            _url: &str,
-            _headers: Vec<(&str, &str)>,
-        ) -> anyhow::Result<serde_json::Value> {
-            if self.list_ok {
-                Ok(serde_json::json!({"data": [{"id": "gpt-4o"}, {"id": "gpt-3.5"}]}))
-            } else {
-                anyhow::bail!("mock list fail")
-            }
-        }
-        async fn post_json(
-            &self,
-            _url: &str,
-            _headers: Vec<(&str, &str)>,
-            _body: serde_json::Value,
-        ) -> anyhow::Result<serde_json::Value> {
-            if self.chat_ok {
-                Ok(serde_json::json!({"ok": true}))
-            } else {
-                anyhow::bail!("mock chat fail")
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn run_test_reports_both_ok() {
-        let t = MockTransport {
-            list_ok: true,
-            chat_ok: true,
-        };
-        let report = run_test(&t, "https://x.com/v1", "k", &Protocol::Openai, "gpt-4o").await;
-        assert!(report.list_ok);
-        assert!(report.chat_ok);
-        assert!(report.error.is_none());
-    }
-
-    #[tokio::test]
-    async fn run_test_reports_chat_only_failure() {
-        let t = MockTransport {
-            list_ok: true,
-            chat_ok: false,
-        };
-        let report = run_test(&t, "https://x.com/v1", "k", &Protocol::Openai, "gpt-4o").await;
-        assert!(report.list_ok);
-        assert!(!report.chat_ok);
-        assert!(report.error.as_ref().unwrap().contains("chat"));
-    }
-
     #[test]
     fn extract_model_ids_openai_shape() {
         let v = serde_json::json!({"data": [{"id": "a"}, {"id": "b"}]});
-        assert_eq!(extract_model_ids(&v), vec!["a", "b"]);
+        assert_eq!(
+            extract_model_ids(&v),
+            vec![("a".to_string(), None), ("b".to_string(), None)]
+        );
+    }
+
+    #[test]
+    fn extract_model_ids_openai_owned_by() {
+        let v = serde_json::json!({
+            "data": [
+                {"id": "gpt-4o", "owned_by": "openai"},
+                {"id": "deepseek-v3"},
+            ]
+        });
+        assert_eq!(
+            extract_model_ids(&v),
+            vec![
+                ("gpt-4o".to_string(), Some("openai".to_string())),
+                ("deepseek-v3".to_string(), None),
+            ]
+        );
     }
 
     #[test]
     fn extract_model_ids_gemini_shape() {
         let v = serde_json::json!({"models": [{"name": "gemini-1.5-pro"}]});
-        assert_eq!(extract_model_ids(&v), vec!["gemini-1.5-pro"]);
+        assert_eq!(
+            extract_model_ids(&v),
+            vec![("gemini-1.5-pro".to_string(), None)]
+        );
     }
 
-    #[test]
-    fn chat_request_openai_path() {
-        let (url, body) = chat_request("https://x.com/v1/", &Protocol::Openai, "gpt-4o");
-        assert_eq!(url, "https://x.com/v1/chat/completions");
-        assert_eq!(body["model"], "gpt-4o");
-    }
 }

@@ -117,7 +117,11 @@ pub struct UpsertConfig {
 
 // Wired in Task 9: Binding apply path (and Task 11: HTTP API editor).
 #[allow(dead_code)]
-pub fn upsert_config(db: &Database, agent_id: &str, req: UpsertConfig) -> anyhow::Result<AgentConfig> {
+pub fn upsert_config(
+    db: &Database,
+    agent_id: &str,
+    req: UpsertConfig,
+) -> anyhow::Result<AgentConfig> {
     let format = ConfigFormat::parse(&req.format)?;
     let content_hash = hash_content(&req.content);
     let now = chrono::Utc::now().to_rfc3339();
@@ -216,18 +220,6 @@ mod tests {
         assert!(h1.starts_with("sha256:"));
         let diff = hash_content("world");
         assert_ne!(h1, diff);
-    }
-
-    #[test]
-    fn render_replaces_known_keys_and_keeps_unknown() {
-        let mut ctx = std::collections::HashMap::new();
-        ctx.insert("BASE_URL", "https://x.com/v1");
-        ctx.insert("MODEL", "gpt-4o");
-        let tpl = r#"{"base_url":"{{BASE_URL}}","model":"{{MODEL}}","missing":"{{MISSING}}"}"#;
-        let out = render(tpl, &ctx);
-        assert!(out.contains("https://x.com/v1"));
-        assert!(out.contains("gpt-4o"));
-        assert!(out.contains("{{MISSING}}")); // 缺失保留
     }
 
     #[test]

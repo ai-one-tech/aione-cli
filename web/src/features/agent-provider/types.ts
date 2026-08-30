@@ -6,7 +6,7 @@ export type Protocol = 'openai' | 'anthropic' | 'gemini' | 'custom'
 export interface Provider {
   id: string
   name: string
-  protocol: Protocol
+  supported_protocols: Protocol[]
   base_url: string
   api_key: string
   website: string | null
@@ -17,7 +17,7 @@ export interface Provider {
 
 export interface NewProvider {
   name: string
-  protocol: Protocol
+  supported_protocols: Protocol[]
   base_url: string
   api_key?: string
   website?: string
@@ -26,7 +26,7 @@ export interface NewProvider {
 
 export interface UpdateProvider {
   name?: string
-  protocol?: Protocol
+  supported_protocols?: Protocol[]
   base_url?: string
   api_key?: string
   website?: string
@@ -40,6 +40,11 @@ export interface ProviderModel {
   label: string | null
   enabled: boolean
   last_seen_at: string
+  /** 模型所属协议。后端在 fetch-models / 启用时填充；UI 用于"模型-协议"展示与选择。 */
+  protocol: Protocol | null
+  /** 上游 `/v1/models` 返回的 `owned_by` 字段（例如 "openai" / "deepmind"）。
+   *  上游未返回或老行未补值时为 null，UI 列表第二行据此切换展示。 */
+  owned_by: string | null
 }
 
 export type AgentKind = 'builtin' | 'custom'
@@ -196,4 +201,23 @@ export interface TestReport {
   chat_ok: boolean
   latency_ms: number
   error: string | null
+}
+
+/**
+ * PUT /api/agent-provider/providers/:id/models/:model_id body.
+ * `protocol` 可选：缺省时由后端启发式（claude → anthropic, gemini → gemini, 其他 → openai）。
+ * `enabled=false` 时 protocol 字段被忽略（保留之前的归属）。
+ */
+export interface SetModelEnabledRequest {
+  enabled: boolean
+  protocol?: Protocol
+}
+
+/**
+ * POST /api/agent-provider/providers/:id/test body.
+ * `protocol` 可选：缺省时按 模型行的 protocol > 启发式 > provider 主协议 顺序解析。
+ */
+export interface TestProviderRequest {
+  model_id: string
+  protocol?: Protocol
 }

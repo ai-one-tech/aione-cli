@@ -90,8 +90,15 @@ pub const AGENT_REGISTRY: &[AgentSpec] = &[
         id: "hermes",
         display_name: "Hermes",
         binary_name: "hermes",
-        install_cmd: &["echo", "TODO: hermes install cmd"], // 真实安装命令待确认
-        website: "https://github.com/just-every/hermes",
+        // curl | bash 走 bash -lc 自然解析管道, 等同于官方一行安装命令
+        install_cmd: &[
+            "curl",
+            "-fsSL",
+            "https://hermes-agent.nousresearch.com/install.sh",
+            "|",
+            "bash",
+        ],
+        website: "https://github.com/NousResearch/hermes-agent",
     },
 ];
 
@@ -103,6 +110,12 @@ pub fn probe_version(binary: &str, version_arg: &str) -> Option<String> {
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     stdout.lines().next().map(|s| s.trim().to_string())
+}
+
+/// 根据 agent_id 在内置注册表里查 spec。找不到返回 None。
+/// 公开后给 api.rs 的 SSE handler 做「install 进程退出后再 probe 一次」用。
+pub fn spec_for(agent_id: &str) -> Option<&'static AgentSpec> {
+    AGENT_REGISTRY.iter().find(|s| s.id == agent_id)
 }
 
 // Wired in Task 11: HTTP API layer.
@@ -198,7 +211,10 @@ pub fn create_custom_agent(db: &Database, new: NewCustomAgent) -> anyhow::Result
 #[allow(dead_code)]
 pub fn delete_custom_agent(db: &Database, id: &str) -> anyhow::Result<()> {
     let conn = db.conn()?;
-    let n = conn.execute("delete from ap_agents where id = ?1 and kind = 'custom'", [id])?;
+    let n = conn.execute(
+        "delete from ap_agents where id = ?1 and kind = 'custom'",
+        [id],
+    )?;
     if n == 0 {
         anyhow::bail!("custom agent '{id}' not found");
     }

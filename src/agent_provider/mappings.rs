@@ -100,7 +100,12 @@ pub fn mappings_to_lookup(
 ) -> std::collections::HashMap<String, (String, Option<serde_json::Value>)> {
     mappings
         .iter()
-        .map(|m| (m.source_model.clone(), (m.target_model.clone(), m.extra_params.clone())))
+        .map(|m| {
+            (
+                m.source_model.clone(),
+                (m.target_model.clone(), m.extra_params.clone()),
+            )
+        })
         .collect()
 }
 
@@ -138,7 +143,10 @@ mod tests {
         .unwrap();
         assert_eq!(mappings.len(), 2);
         assert_eq!(mappings[0].source_model, "claude-opus-4");
-        assert_eq!(mappings[0].extra_params.as_ref().unwrap()["temperature"], 0.2);
+        assert_eq!(
+            mappings[0].extra_params.as_ref().unwrap()["temperature"],
+            0.2
+        );
     }
 
     #[test]

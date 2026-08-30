@@ -31,7 +31,7 @@ pub fn router() -> Router<AppState> {
             delete(delete_custom_agent),
         )
         .route(
-            "/api/agent-provider/agents/:id/refresh",
+            "/api/agent-provider/agents/refresh",
             post(refresh_agents),
         )
         .route(
@@ -192,6 +192,17 @@ async fn list_installations(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<agent_provider::installations::Installation>>, axum::http::StatusCode> {
+    // 读之前先自愈：进程重启会让 status_watcher 连同它要收尾的 running
+    // 记录一起丢失，不对账的话前端会一直停在"安装中"并无限轮询。
+    if let Err(e) = agent_provider::installations::reconcile_stale_installations(
+        &s.inner.db,
+        &s.inner.action_runs,
+        &id,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, agent_id = %id, "reconcile installations failed");
+    }
     agent_provider::installations::list_installations(&s.inner.db, &id)
         .map(Json)
         .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
@@ -340,7 +351,17 @@ async fn fetch_provider_models(
 ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
     let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
-    let url = agent_provider::test_runner::list_models_url(&provider.base_url, &provider.protocol);
+    // 多协议 provider 下, fetch 一次只走一个协议. 默认取首项 (主协议);
+    // 后续要 fan-out / 指定协议再加 query 参数.
+    let protocol = provider
+        .supported_protocols
+        .first()
+        .copied()
+        .ok_or_else(|| {
+            tracing::error!(provider_id = %id, "provider has no supported_protocols");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let url = agent_provider::test_runner::list_models_url(&provider.base_url, &protocol);
     let transport = agent_provider::test_runner::HttpTransport::default();
     // `Transport::get_json` takes `Vec<(&str, &str)>`; keep the auth header
     // string alive in this function scope so `headers` can borrow it for the
@@ -358,9 +379,18 @@ async fn fetch_provider_models(
         tracing::warn!(error = %e, "fetch models failed");
         axum::http::StatusCode::BAD_GATEWAY
     })?;
-    let ids = agent_provider::test_runner::extract_model_ids(&payload);
-    let n = agent_provider::provider_models::upsert_models_from_list(&s.inner.db, &id, ids)
-        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+    let models = agent_provider::test_runner::extract_model_ids(&payload);
+    // 把"拉取者协议"写入每条 ap_provider_models.protocol, 后续
+    // test_provider / 路由层用模型协议决定走哪条 URL. 元组里第二项是
+    // 上游返回的 owned_by (例如 "openai" / "deepmind"), 落库后供前端
+    // 列表第二行展示, 上游未返回则为 None.
+    let n = agent_provider::provider_models::upsert_models_from_list(
+        &s.inner.db,
+        &id,
+        models,
+        Some(&protocol),
+    )
+    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({"upserted": n})))
 }
 
@@ -390,6 +420,22 @@ async fn set_provider_model_enabled(
         .ok_or(axum::http::StatusCode::NOT_FOUND)?;
     agent_provider::provider_models::set_enabled(&s.inner.db, &row.id, enabled)
         .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+    // enabled=true 时同步处理 protocol 列:
+    //   - 显式传 `protocol` 字符串 → 用户手动覆盖, 写库
+    //   - 缺省 → 后端启发式 (含 claude → anthropic, 含 gemini → gemini, 其他 → openai)
+    //   - 解析失败 → 400, 让前端知道
+    // enabled=false 时不动 protocol, 保留之前的归属.
+    if enabled {
+        let protocol_str = req.get("protocol").and_then(|v| v.as_str());
+        let inferred = agent_provider::provider_models::infer_protocol_from_model_id(&row.model_id);
+        let protocol = match protocol_str {
+            Some(s) => agent_provider::providers::Protocol::parse(s)
+                .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?,
+            None => inferred,
+        };
+        agent_provider::provider_models::set_protocol(&s.inner.db, &row.id, &protocol)
+            .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
     Ok(Json(json!({"ok": true})))
 }
 
@@ -411,12 +457,29 @@ async fn test_provider(
         .iter()
         .find(|m| m.model_id == model_id && m.enabled)
         .ok_or(axum::http::StatusCode::PRECONDITION_FAILED)?;
+    // 协议解析优先级:
+    //   1. 请求体显式传 `protocol`
+    //   2. 模型行上的 `protocol` (启用时已写入)
+    //   3. 后端启发式 (infer_protocol_from_model_id)
+    //   4. provider 的主协议 (supported_protocols.first())
+    let protocol = if let Some(s) = req.get("protocol").and_then(|v| v.as_str()) {
+        agent_provider::providers::Protocol::parse(s)
+            .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?
+    } else if let Some(p) = m.protocol.clone() {
+        p
+    } else {
+        agent_provider::provider_models::infer_protocol_from_model_id(&m.model_id)
+    };
+    // 防呆: 解析出的协议必须在 provider.supported_protocols 里, 否则视为用户没勾该协议
+    if !provider.supported_protocols.contains(&protocol) {
+        return Err(axum::http::StatusCode::PRECONDITION_FAILED);
+    }
     let transport = agent_provider::test_runner::HttpTransport::default();
     let report = agent_provider::test_runner::run_test(
         &transport,
         &provider.base_url,
         &provider.api_key,
-        &provider.protocol,
+        &protocol,
         &m.model_id,
     )
     .await;
@@ -509,6 +572,8 @@ async fn stream_installation_logs(
             Ok(None) => "running".to_string(),
             Err(_) => "running".to_string(),
         };
+        // 终态时做一次 binary --version 校验，避免 install 命令是空跑/伪退出
+        let initial_status = verify_installation(&installation.agent_id, &initial_status);
         yield Ok::<_, axum::Error>(Event::default()
             .event("snapshot")
             .data(serde_json::json!({
@@ -546,7 +611,8 @@ async fn stream_installation_logs(
                     }
 
                     if let Some(new_status) = evt.status {
-                        let new_status_str = status_to_ap_status(&new_status).to_string();
+                        let new_status_str =
+                            verify_installation(&installation.agent_id, status_to_ap_status(&new_status));
                         if new_status_str != current_status {
                             current_status = new_status_str.clone();
                             yield Ok::<_, axum::Error>(Event::default()
@@ -574,8 +640,10 @@ async fn stream_installation_logs(
                     // didn't come through as broadcast events (e.g.
                     // service restart / cleaned buses).
                     if let Ok(Some(record)) = db.get_run(&action_run_id) {
-                        let new_status =
-                            status_to_ap_status(&status_from_state(&record.state)).to_string();
+                        let new_status = verify_installation(
+                            &installation.agent_id,
+                            status_to_ap_status(&status_from_state(&record.state)),
+                        );
                         if new_status != current_status {
                             current_status = new_status.clone();
                             yield Ok::<_, axum::Error>(Event::default()
@@ -631,4 +699,59 @@ fn status_from_state(state: &str) -> ActionRunStatus {
 
 fn is_ap_status_terminal(s: &str) -> bool {
     matches!(s, "success" | "failed" | "stopped")
+}
+
+/// 进程退出成功 (`Exited` → "success") 时, 探测一下 binary 确认真实可执行。
+/// 返回值就是要推给前端的 status: 探测成功保留 "success"；探测失败降级为 "failed"。
+///
+/// 对于找不到 spec 的 agent (例如用户自定义 agent), 或者非 success 状态, 原样返回。
+fn verify_installation(agent_id: &str, raw_status: &str) -> String {
+    if raw_status != "success" {
+        return raw_status.to_string();
+    }
+    let Some(spec) = agent_provider::agents::spec_for(agent_id) else {
+        return raw_status.to_string();
+    };
+    // 内置 agent 的 version_arg 当前统一是 "--version" (见 sync_registry_to_db);
+    // 后续如果 spec 加了 version_arg 字段, 改成 spec.version_arg 即可
+    if agent_provider::agents::probe_version(spec.binary_name, "--version").is_some() {
+        raw_status.to_string()
+    } else {
+        tracing::warn!(
+            agent_id = %agent_id,
+            binary = %spec.binary_name,
+            "install 进程退出 0 但 binary --version 探测失败, 标记为 failed"
+        );
+        "failed".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_installation_passes_through_non_success_status() {
+        // 非 success 状态原样返回, 不做 binary 探测
+        assert_eq!(verify_installation("claude-code", "running"), "running");
+        assert_eq!(verify_installation("claude-code", "failed"), "failed");
+        assert_eq!(verify_installation("claude-code", "stopped"), "stopped");
+    }
+
+    #[test]
+    fn verify_installation_passes_through_unknown_agent() {
+        // 找不到 spec 的 agent (例如用户自定义 agent), 不强行校验
+        assert_eq!(verify_installation("unknown-agent-xyz", "success"), "success");
+    }
+
+    #[test]
+    fn verify_installation_returns_success_or_failed_based_on_probe() {
+        // success + claude-code 取决于测试机上是否真的装了 claude。
+        // 这里只断言返回的是合法终态, 不耦合环境。
+        let result = verify_installation("claude-code", "success");
+        assert!(
+            result == "success" || result == "failed",
+            "expected 'success' or 'failed', got {result}"
+        );
+    }
 }

@@ -26,7 +26,11 @@ export function useUpdateProvider() {
   return useMutation({
     mutationFn: ({ id, req }: { id: string; req: UpdateProvider }) =>
       agentProviderApi.updateProvider(id, req),
-    onSuccess: () => qc.invalidateQueries({ queryKey: providerKeys.all }),
+    onSuccess: (_d, { id }) => {
+      qc.invalidateQueries({ queryKey: providerKeys.all })
+      // 编辑 baseUrl / apiKey 之后该 provider 的模型列表也要失效
+      qc.invalidateQueries({ queryKey: providerKeys.models(id) })
+    },
   })
 }
 

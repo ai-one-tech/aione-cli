@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-use super::agents::{AgentSpec, AGENT_REGISTRY};
+use super::agents::{spec_for, AgentSpec};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Installation {
@@ -38,12 +38,6 @@ pub struct InstallRequest {
 pub enum InstallKind {
     Install,
     Upgrade,
-}
-
-// Wired in Task 11: HTTP API (install_agent / upgrade_agent).
-#[allow(dead_code)]
-fn spec_for(agent_id: &str) -> Option<&'static AgentSpec> {
-    AGENT_REGISTRY.iter().find(|s| s.id == agent_id)
 }
 
 // Wired in Task 11: HTTP API (install_agent / upgrade_agent).
@@ -140,6 +134,113 @@ pub fn list_installations(db: &Database, agent_id: &str) -> anyhow::Result<Vec<I
         out.push(row?);
     }
     Ok(out)
+}
+
+/// 自愈：把「僵尸 running」安装记录收敛到终态。
+///
+/// `status_watcher` 只活在进程内存里，aione-cli 一旦重启，之前留在
+/// `ap_installations` 里的 `running` 行就永远没人收尾——前端据此判断
+/// 「安装中」，于是 2s 轮询永不停止（就是 hermes 卡在"安装中"的根因）。
+///
+/// 这里在每次读取列表前做一次对账：
+/// 1. 该记录关联的 action run 若仍在内存中且处于 Running/Stopping，
+///    说明确实在装，保持 running 不动；
+/// 2. run 有终态快照 → 直接按 run 状态映射；
+/// 3. run 已经查不到（典型的重启后遗留）→ 实测二进制：
+///    `probe_version` 有输出即认定装好了记 `success`，否则记 `failed`
+///    （前端随即回落到"未安装"）。
+///
+/// 全程 best-effort：单条失败只记 warning，不影响列表返回。
+pub async fn reconcile_stale_installations(
+    db: &Database,
+    runs: &ActionRunManager,
+    agent_id: &str,
+) -> anyhow::Result<()> {
+    use crate::action::ActionRunStatus;
+
+    let running: Vec<Installation> = list_installations(db, agent_id)?
+        .into_iter()
+        .filter(|i| i.status == "running")
+        .collect();
+    if running.is_empty() {
+        return Ok(());
+    }
+
+    // probe 需要 fork 子进程，同一次对账里最多做一次，多条僵尸记录共用。
+    let mut probed: Option<bool> = None;
+
+    for inst in running {
+        let mut resolved: Option<&'static str> = None;
+
+        if let Some(run_id) = &inst.action_run_id {
+            if let Ok(snap) = runs.get(run_id, crate::action::LogInclusion::None).await {
+                match snap.meta.status {
+                    // 真的还在装，别动它。
+                    ActionRunStatus::Running | ActionRunStatus::Stopping => continue,
+                    ActionRunStatus::Exited => resolved = Some("success"),
+                    ActionRunStatus::Failed | ActionRunStatus::Abandoned => {
+                        resolved = Some("failed")
+                    }
+                    ActionRunStatus::Stopped => resolved = Some("stopped"),
+                }
+            }
+        }
+
+        // run 已经不可查（重启后最常见）：以"二进制到底在不在"为准。
+        let status = match resolved {
+            Some(s) => s,
+            None => {
+                let installed = match probed {
+                    Some(v) => v,
+                    None => {
+                        let v = probe_installed(db, agent_id).await;
+                        probed = Some(v);
+                        v
+                    }
+                };
+                if installed {
+                    "success"
+                } else {
+                    "failed"
+                }
+            }
+        };
+
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Err(e) = mark_finished(db, &inst.id, status, &now) {
+            tracing::warn!(
+                error = %e,
+                installation_id = %inst.id,
+                agent_id = %agent_id,
+                "reconcile stale installation failed"
+            );
+        } else {
+            tracing::info!(
+                installation_id = %inst.id,
+                agent_id = %agent_id,
+                status,
+                "reconciled stale running installation"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// 实测 agent 二进制是否可用。`probe_version` 会 fork 子进程，
+/// 放到 blocking 池里跑，避免阻塞 tokio worker。
+async fn probe_installed(db: &Database, agent_id: &str) -> bool {
+    let Ok(agents) = super::agents::list_agents(db) else {
+        return false;
+    };
+    let Some(agent) = agents.into_iter().find(|a| a.id == agent_id) else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || {
+        super::agents::probe_version(&agent.binary_name, &agent.version_arg).is_some()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 // Wired in Task 3 (status_watcher) and Task 5 (SSE stream_installation_logs).

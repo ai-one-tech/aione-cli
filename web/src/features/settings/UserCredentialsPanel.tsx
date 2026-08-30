@@ -155,19 +155,27 @@ export const UserCredentialsPanel = forwardRef<UserCredentialsHandle>(function U
     const d = drafts.find((c) => c.id === id)
     if (!d) return
     if (!d.local_password) {
-      verifyMutation.mutateAsync({ id, password: '' }).then((res) => {
+      verifyMutation.mutateAsync({ id, username: d.username.trim() || undefined, password: '' }).then((res) => {
         if (!res.ok) {
           setError(t('users.verifyEmptyPassword'))
         }
       })
       return
     }
-    const res = await verifyMutation.mutateAsync({ id, password: d.local_password })
+    const res = await verifyMutation.mutateAsync({
+      id,
+      username: d.username.trim() || undefined,
+      password: d.local_password,
+    })
     if (res.ok) {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
       setError(null)
     } else {
-      setError(res.reason ?? t('users.verifyFailed'))
+      setError(
+        res.reason
+          ? t('users.verifyFailed', { reason: res.reason })
+          : t('users.verifyFailed', { reason: t('users.unknownReason') }),
+      )
     }
   }
 

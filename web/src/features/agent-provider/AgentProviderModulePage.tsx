@@ -6,14 +6,14 @@ import { BackupsPanel } from './BackupsPanel'
 import { cn } from '../../lib/utils'
 import { useI18n } from '../../i18n'
 
-type SubTab = 'providers' | 'agents' | 'backups'
+type SubTab = 'agents' | 'providers' | 'backups'
 
 export function AgentProviderModulePage() {
   const { t } = useI18n()
-  const [tab, setTab] = useState<SubTab>('providers')
+  const [tab, setTab] = useState<SubTab>('agents')
   const tabs: { id: SubTab; label: string }[] = [
-    { id: 'providers', label: t('agentProvider.providers.title') },
     { id: 'agents', label: t('agentProvider.agents.title') },
+    { id: 'providers', label: t('agentProvider.providers.title') },
     { id: 'backups', label: t('agentProvider.backups.title') },
   ]
   return (

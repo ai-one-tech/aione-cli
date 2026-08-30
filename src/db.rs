@@ -216,6 +216,10 @@ create table if not exists ap_providers (
     id text primary key,
     name text not null,
     protocol text not null,
+    -- 多协议支持：JSON 数组，例如 ["openai","anthropic"]。
+    -- 老行（迁移前）该列值由 ensure_column 兜底为 '["openai"]'；
+    -- 单值回退在 map_provider 里用 protocol 列兜底。
+    supported_protocols text not null default '["openai"]',
     base_url text not null,
     api_key text not null default '',
     website text,
@@ -231,6 +235,9 @@ create table if not exists ap_provider_models (
     label text,
     enabled integer not null default 1,
     last_seen_at text not null,
+    -- 模型对应的协议。NULL = 未指定；fetch-models 会写入"拉取者协议"；
+    -- 启用模型时可由后端启发式（infer_protocol_from_model_id）推断或手动覆盖。
+    protocol text,
     unique (provider_id, model_id)
 );
 
@@ -519,6 +526,12 @@ impl Database {
         // `pragma table_info` 兜底(老表已经带 target_user 时 ALTER 会报错,
         // 之前的 `ensure_runs_column` 也是相同套路).
         self.ensure_ap_backups_target_user_column(&conn)?;
+        // 多协议支持：ap_providers.supported_protocols + ap_provider_models.protocol
+        self.ensure_ap_providers_supported_protocols_column(&conn)?;
+        self.ensure_ap_provider_models_protocol_column(&conn)?;
+        // upstream /v1/models 返回的 owned_by 字段 (例如 "openai" / "deepmind")
+        // 落库, 前端列表第二行展示. 缺省为 NULL 表示该上游没返回此字段或老行.
+        self.ensure_ap_provider_models_owned_by_column(&conn)?;
         conn.execute_batch(
             "create index if not exists idx_ap_backups_dedup
                  on ap_config_backups(agent_id, role, target_user, content_hash);",
@@ -676,6 +689,78 @@ impl Database {
                 error = %err,
                 "ALTER TABLE ap_config_backups ADD COLUMN target_user failed; \
                  multi-user apply (PR 3) will skip the per-user column"
+            );
+        }
+        Ok(())
+    }
+
+    /// 多协议支持：给 `ap_providers` 加 `supported_protocols` 列. 老行被
+    /// default `'["openai"]'` 回填（等价于原本仅支持单协议）。读时仍由
+    /// `map_provider` 在 JSON 解析失败时回退到 `protocol` 单值列。
+    fn ensure_ap_providers_supported_protocols_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_providers)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "supported_protocols" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_providers add column supported_protocols \
+             text not null default '[\"openai\"]'",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_providers ADD COLUMN supported_protocols failed; \
+                 multi-protocol provider support will be unavailable"
+            );
+        }
+        Ok(())
+    }
+
+    /// 多协议支持：给 `ap_provider_models` 加 `protocol` 列 (nullable)。
+    /// NULL = 旧行 / 未指定；后端在启用模型时可用 `infer_protocol_from_model_id`
+    /// 启发式补值，或在 fetch-models 时写入"拉取者协议"。
+    fn ensure_ap_provider_models_protocol_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_provider_models)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "protocol" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_provider_models add column protocol text",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_provider_models ADD COLUMN protocol failed; \
+                 per-model protocol routing will be unavailable"
+            );
+        }
+        Ok(())
+    }
+
+    /// 给 `ap_provider_models` 加 `owned_by` 列 (nullable)。存上游 `/v1/models`
+    /// 返回的 `owned_by` 字段；缺省 NULL 表示该上游没返回此字段或老行未补值。
+    fn ensure_ap_provider_models_owned_by_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_provider_models)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "owned_by" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_provider_models add column owned_by text",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_provider_models ADD COLUMN owned_by failed; \
+                 upstream owned_by metadata will be unavailable"
             );
         }
         Ok(())
@@ -1090,7 +1175,9 @@ impl Database {
         // 保持原来的升序 + 直接截头.
         // 用单独定义的 row 解析函数 + match 分支, 避免两条 query_map 调
         // 用各自的匿名 closure 被推导成不同类型.
-        fn parse_chunk_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, String, String)> {
+        fn parse_chunk_row(
+            row: &rusqlite::Row<'_>,
+        ) -> rusqlite::Result<(String, i64, String, String)> {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -1119,10 +1206,9 @@ impl Database {
         };
         let mut stmt = conn.prepare(sql)?;
         let mut stmt = match before_created_at {
-            Some(before) => stmt.query_map(
-                params![run_id, before, chunk_rows_limit],
-                parse_chunk_row,
-            )?,
+            Some(before) => {
+                stmt.query_map(params![run_id, before, chunk_rows_limit], parse_chunk_row)?
+            }
             None => stmt.query_map(params![run_id, chunk_rows_limit], parse_chunk_row)?,
         };
 
@@ -1162,7 +1248,11 @@ impl Database {
         let mut stdout_lines: Vec<RunLogLine> = Vec::new();
         let mut stderr_lines: Vec<RunLogLine> = Vec::new();
         for (created_at, seq, stream, line) in all_lines.into_iter().skip(start).take(take) {
-            let entry = RunLogLine { seq, created_at, data: line };
+            let entry = RunLogLine {
+                seq,
+                created_at,
+                data: line,
+            };
             match stream {
                 "stdout" => stdout_lines.push(entry),
                 _ => stderr_lines.push(entry),
@@ -1173,8 +1263,7 @@ impl Database {
         // 还要额外判断: 即便 chunk 数没有触及 chunk_rows_limit (即游标以下
         // 的 chunks 已经读全了), 但这批 chunks 展开出的行数超过本页 limit
         // 时, 窗口里离游标更远的那部分行还没返回, 同样需要 has_more=true.
-        let has_more = chunk_count as i64 >= chunk_rows_limit
-            || (has_cursor && total_built > take);
+        let has_more = chunk_count as i64 >= chunk_rows_limit || (has_cursor && total_built > take);
         Ok(RunLogSlice {
             run_id: run_id.to_string(),
             total_lines: total,
@@ -2548,16 +2637,56 @@ mod tests {
 
         // 写 3 个 stdout chunk, 2 个 stderr chunk. seq 与 line_count / byte_size
         // 由调用方算好 (spawn_reader 端负责), 这里只验证 DB 层累加正确.
-        db.append_run_log_chunk(&run_id, "stdout", 0, "line1\nline2\n", 2, 12, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        db.append_run_log_chunk(&run_id, "stdout", 1, "line3\n", 1, 6, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        db.append_run_log_chunk(&run_id, "stdout", 2, "line4\nline5\n", 2, 12, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        db.append_run_log_chunk(&run_id, "stderr", 0, "err1\n", 1, 5, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        db.append_run_log_chunk(&run_id, "stderr", 1, "err2\nerr3\n", 2, 10, "2024-01-01T00:00:00+00:00")
-            .unwrap();
+        db.append_run_log_chunk(
+            &run_id,
+            "stdout",
+            0,
+            "line1\nline2\n",
+            2,
+            12,
+            "2024-01-01T00:00:00+00:00",
+        )
+        .unwrap();
+        db.append_run_log_chunk(
+            &run_id,
+            "stdout",
+            1,
+            "line3\n",
+            1,
+            6,
+            "2024-01-01T00:00:00+00:00",
+        )
+        .unwrap();
+        db.append_run_log_chunk(
+            &run_id,
+            "stdout",
+            2,
+            "line4\nline5\n",
+            2,
+            12,
+            "2024-01-01T00:00:00+00:00",
+        )
+        .unwrap();
+        db.append_run_log_chunk(
+            &run_id,
+            "stderr",
+            0,
+            "err1\n",
+            1,
+            5,
+            "2024-01-01T00:00:00+00:00",
+        )
+        .unwrap();
+        db.append_run_log_chunk(
+            &run_id,
+            "stderr",
+            1,
+            "err2\nerr3\n",
+            2,
+            10,
+            "2024-01-01T00:00:00+00:00",
+        )
+        .unwrap();
 
         // meta 累加正确性: stdout 5 行 30 字节, stderr 3 行 15 字节.
         let conn = db.conn().unwrap();
@@ -2610,11 +2739,27 @@ mod tests {
         let (_dir, db) = test_db();
         let run_id = uuid::Uuid::new_v4().to_string();
         seed_run(&db, &run_id, "demo", 0);
-        db.append_run_log_chunk(&run_id, "stdout", 0, "v1\n", 1, 3, "2024-01-01T00:00:00+00:00")
-            .unwrap();
+        db.append_run_log_chunk(
+            &run_id,
+            "stdout",
+            0,
+            "v1\n",
+            1,
+            3,
+            "2024-01-01T00:00:00+00:00",
+        )
+        .unwrap();
         // 同一 (run_id, stream, seq) 二次写入, 走 on conflict do update, 不报错且内容覆盖.
-        db.append_run_log_chunk(&run_id, "stdout", 0, "v2-longer\n", 1, 11, "2024-01-01T00:00:00+00:00")
-            .unwrap();
+        db.append_run_log_chunk(
+            &run_id,
+            "stdout",
+            0,
+            "v2-longer\n",
+            1,
+            11,
+            "2024-01-01T00:00:00+00:00",
+        )
+        .unwrap();
         let conn = db.conn().unwrap();
         let content: String = conn
             .query_row(
@@ -2847,7 +2992,10 @@ mod tests {
             .load_run_logs(&run_id, Some("2024-01-01T00:00:20+00:00"), 5)
             .unwrap();
         assert_eq!(
-            page.stdout_lines.iter().map(|l| l.data.as_str()).collect::<Vec<_>>(),
+            page.stdout_lines
+                .iter()
+                .map(|l| l.data.as_str())
+                .collect::<Vec<_>>(),
             vec!["line15", "line16", "line17", "line18", "line19"],
         );
         assert!(page.has_more, "游标以下还有 ts=1..14 的 14 行没返回");
@@ -2858,7 +3006,11 @@ mod tests {
             .load_run_logs(&run_id, Some("2024-01-01T00:00:15+00:00"), 5)
             .unwrap();
         assert_eq!(
-            page2.stdout_lines.iter().map(|l| l.data.as_str()).collect::<Vec<_>>(),
+            page2
+                .stdout_lines
+                .iter()
+                .map(|l| l.data.as_str())
+                .collect::<Vec<_>>(),
             vec!["line10", "line11", "line12", "line13", "line14"],
         );
         assert!(page2.has_more);
@@ -2869,10 +3021,26 @@ mod tests {
         let (_dir, db) = test_db();
         let run_id = uuid::Uuid::new_v4().to_string();
         seed_run(&db, &run_id, "demo", 0);
-        db.append_run_log_chunk(&run_id, "stdout", 0, "x\n", 1, 2, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        db.append_run_log_chunk(&run_id, "stderr", 0, "y\n", 1, 2, "2024-01-01T00:00:00+00:00")
-            .unwrap();
+        db.append_run_log_chunk(
+            &run_id,
+            "stdout",
+            0,
+            "x\n",
+            1,
+            2,
+            "2024-01-01T00:00:00+00:00",
+        )
+        .unwrap();
+        db.append_run_log_chunk(
+            &run_id,
+            "stderr",
+            0,
+            "y\n",
+            1,
+            2,
+            "2024-01-01T00:00:00+00:00",
+        )
+        .unwrap();
 
         // 清空前后 sanity check
         let conn = db.conn().unwrap();
