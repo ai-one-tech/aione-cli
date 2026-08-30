@@ -528,6 +528,7 @@ impl Database {
         self.ensure_ap_backups_target_user_column(&conn)?;
         // 多协议支持：ap_providers.supported_protocols + ap_provider_models.protocol
         self.ensure_ap_providers_supported_protocols_column(&conn)?;
+        self.ensure_ap_providers_kind_column(&conn)?;
         self.ensure_ap_provider_models_protocol_column(&conn)?;
         // upstream /v1/models 返回的 owned_by 字段 (例如 "openai" / "deepmind")
         // 落库, 前端列表第二行展示. 缺省为 NULL 表示该上游没返回此字段或老行.
@@ -714,6 +715,30 @@ impl Database {
                 error = %err,
                 "ALTER TABLE ap_providers ADD COLUMN supported_protocols failed; \
                  multi-protocol provider support will be unavailable"
+            );
+        }
+        Ok(())
+    }
+
+    /// 官方 provider 支持：给 `ap_providers` 加 `kind` 列. 老行被
+    /// default `'custom'` 回填, 即"非官方用户自建 provider". 后续任务
+    /// 在创建官方 provider 时写入 `'official'`, 由前端区分展示.
+    fn ensure_ap_providers_kind_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_providers)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "kind" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_providers add column kind text not null default 'custom'",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_providers ADD COLUMN kind failed; \
+                 official provider support will be unavailable"
             );
         }
         Ok(())
@@ -2470,6 +2495,66 @@ mod tests {
             cols.iter().any(|c| c == "target_user"),
             "migrate 后 target_user 列应被加上, 实际: {cols:?}"
         );
+    }
+
+    /// 官方 provider 支持 (Task 1): 给 `ap_providers` 加 `kind` 列. 老行
+    /// 被 default `'custom'` 回填, 即"非官方用户自建 provider". 后续任务
+    /// 在创建官方 provider 时写入 `'official'`.
+    #[test]
+    fn ensure_ap_providers_kind_column_adds_to_legacy_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-providers.sqlite");
+        use rusqlite::Connection;
+        // 用裸 Connection 建一个不带 `kind` 列的 `ap_providers`, 模拟
+        // 升级前的老库. 不走 Database::open (会自动 migrate).
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "create table ap_providers (
+                id text primary key,
+                name text not null,
+                protocol text not null,
+                supported_protocols text not null default '[\"openai\"]',
+                base_url text not null,
+                api_key text,
+                website text,
+                notes text,
+                created_at text not null,
+                updated_at text not null
+             );",
+        )
+        .unwrap();
+        // 插一行老行, 模拟数据库升级前的存量数据.
+        conn.execute(
+            "insert into ap_providers (id, name, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at) \
+             values ('legacy', 'L', 'openai', '[\"openai\"]', 'https://x', '', NULL, NULL, '2024-01-01', '2024-01-01')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 通过 Database::open 触发 migrate.
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.conn().unwrap();
+        let cols: Vec<String> = conn
+            .prepare("pragma table_info(ap_providers)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            cols.iter().any(|c| c == "kind"),
+            "migrate 后 kind 列应被加上, 实际: {cols:?}"
+        );
+        // 老行 kind 应被 default 'custom' 回填.
+        let kind: String = conn
+            .query_row(
+                "select kind from ap_providers where id = 'legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "custom");
     }
 
     #[test]
