@@ -8,6 +8,7 @@
 //! 一键切换 Provider）中接入生产路径；当前仅单元测试引用，每个函数单独标
 //! `#[allow(dead_code)]` 以抑制 rustc 噪声。
 
+use crate::agent_provider::official;
 use crate::db::Database;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -54,10 +55,41 @@ impl Protocol {
     }
 }
 
+/// Provider 来源。`Custom` 是用户在 UI 建的，`Official` 是 [`official::OFFICIAL_PROVIDER_REGISTRY`]
+/// 里注入的虚拟行（不入 DB）。`update_provider` / `delete_provider` 拒绝对官方 id 操作。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    #[default]
+    Custom,
+    Official,
+}
+
+#[allow(dead_code)] // Wired in follow-up tasks (api response, bindings, frontend).
+impl ProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Custom => "custom",
+            Self::Official => "official",
+        }
+    }
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "custom" => Ok(Self::Custom),
+            "official" => Ok(Self::Official),
+            // 防御性兜底：老行 / 手工脏数据 / 未来加新值时回退到 Custom —
+            // 与列 DEFAULT 一致，保留测试兼容.
+            other => Err(anyhow::anyhow!("unknown provider kind: {other}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Provider {
     pub id: String,
     pub name: String,
+    /// 来源：自定义建出来的还是官方注入行。后续 apply/preview/model-op 路径按这个分支.
+    pub kind: ProviderKind,
     /// provider 支持的协议集合。执行端（fetch-models / test-provider）从
     /// 这里挑一个去拼 URL 与鉴权头，按"模型协议 > 主协议" 优先级解析.
     pub supported_protocols: Vec<Protocol>,
@@ -96,9 +128,13 @@ pub struct UpdateProvider {
 /// `supported_protocols` 是 JSON 数组字符串。解析失败或空数组 → 回退
 /// 到 `protocol` 列单值（兼容手工脏数据 / 老库）。`protocol` 列同时也
 /// 保留主协议信息（首项），用于既有调用点。
+///
+/// `kind` 缺列 / 脏数据时回退到 `ProviderKind::Custom`：与列 DEFAULT 一致，
+/// 保留测试兼容（即使 pre-migration 的库也能跑通）。
 fn map_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provider> {
-    let protocol_str: String = row.get(2)?;
-    let supported_json: String = row.get(3)?;
+    let kind_str: Option<String> = row.get(2)?;
+    let protocol_str: String = row.get(3)?;
+    let supported_json: String = row.get(4)?;
     let mut supported_protocols =
         Protocol::parse_list(&supported_json).unwrap_or_default();
     if supported_protocols.is_empty() {
@@ -108,16 +144,21 @@ fn map_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provider> {
         })?;
         supported_protocols = vec![parsed];
     }
+    let kind = match kind_str {
+        Some(s) => ProviderKind::parse(&s).unwrap_or_default(),
+        None => ProviderKind::default(),
+    };
     Ok(Provider {
         id: row.get(0)?,
         name: row.get(1)?,
+        kind,
         supported_protocols,
-        base_url: row.get(4)?,
-        api_key: row.get(5)?,
-        website: row.get(6)?,
-        notes: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        base_url: row.get(5)?,
+        api_key: row.get(6)?,
+        website: row.get(7)?,
+        notes: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
     })
 }
 
@@ -126,7 +167,7 @@ fn map_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provider> {
 pub fn list_providers(db: &Database) -> anyhow::Result<Vec<Provider>> {
     let conn = db.conn()?;
     let mut stmt = conn.prepare(
-        "select id, name, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at \
+        "select id, name, kind, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at \
          from ap_providers order by created_at desc",
     )?;
     let rows = stmt.query_map([], map_provider)?;
@@ -134,15 +175,48 @@ pub fn list_providers(db: &Database) -> anyhow::Result<Vec<Provider>> {
     for row in rows {
         out.push(row?);
     }
+    out.extend(
+        official::OFFICIAL_PROVIDER_REGISTRY
+            .iter()
+            .map(official_to_provider),
+    );
     Ok(out)
+}
+
+/// 把 `OfficialProviderSpec` 投射成 `Provider`，写路径不需要这些行（id 不在 DB 中），
+/// 但读路径（list/get）和 UI 都要它们。`base_url` / `api_key` 留空串（官方走
+/// `render_official_config`，不查 URL）；`website` 空串 → `None` 避免空 anchor。
+fn official_to_provider(spec: &official::OfficialProviderSpec) -> Provider {
+    let now = chrono::Utc::now().to_rfc3339();
+    Provider {
+        id: spec.id.to_string(),
+        name: spec.display_name.to_string(),
+        kind: ProviderKind::Official,
+        supported_protocols: vec![spec.protocol],
+        base_url: String::new(),
+        api_key: String::new(),
+        website: if spec.website.is_empty() {
+            None
+        } else {
+            Some(spec.website.to_string())
+        },
+        notes: None,
+        created_at: now.clone(),
+        updated_at: now,
+    }
 }
 
 // Wired in Task 11: HTTP API layer.
 #[allow(dead_code)]
 pub fn get_provider(db: &Database, id: &str) -> anyhow::Result<Provider> {
+    // 官方 provider 在注册表里不入 DB；命中直接走 `official_to_provider`，
+    // 避免查不到时 `query_row` 返回 `QueryReturnedNoRows` 把官方当 404.
+    if let Some(spec) = official::spec_for(id) {
+        return Ok(official_to_provider(spec));
+    }
     let conn = db.conn()?;
     conn.query_row(
-        "select id, name, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at \
+        "select id, name, kind, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at \
          from ap_providers where id = ?1",
         [id],
         map_provider,
@@ -153,6 +227,14 @@ pub fn get_provider(db: &Database, id: &str) -> anyhow::Result<Provider> {
 // Wired in Task 11: HTTP API layer.
 #[allow(dead_code)]
 pub fn create_provider(db: &Database, new: NewProvider) -> anyhow::Result<Provider> {
+    // 防御性：user 在 UI 里手输 "official:claude-code" 或撞上官方 display_name
+    // 都不允许，避免 list 出现「同样 id/名字」两行打 UI 的情况.
+    if official::OFFICIAL_PROVIDER_REGISTRY
+        .iter()
+        .any(|s| s.id == new.name || s.display_name == new.name)
+    {
+        anyhow::bail!("name collides with an official provider");
+    }
     let supported: Vec<Protocol> = new
         .supported_protocols
         .iter()
@@ -186,6 +268,9 @@ pub fn create_provider(db: &Database, new: NewProvider) -> anyhow::Result<Provid
 // Wired in Task 11: HTTP API layer.
 #[allow(dead_code)]
 pub fn update_provider(db: &Database, id: &str, patch: UpdateProvider) -> anyhow::Result<Provider> {
+    if official::is_official_id(id) {
+        anyhow::bail!("official provider cannot be updated");
+    }
     let now = chrono::Utc::now().to_rfc3339();
     let conn = db.conn()?;
     let mut sets: Vec<&'static str> = Vec::new();
@@ -231,6 +316,9 @@ pub fn update_provider(db: &Database, id: &str, patch: UpdateProvider) -> anyhow
 // Wired in Task 11: HTTP API layer.
 #[allow(dead_code)]
 pub fn delete_provider(db: &Database, id: &str) -> anyhow::Result<()> {
+    if official::is_official_id(id) {
+        anyhow::bail!("official provider cannot be deleted");
+    }
     let conn = db.conn()?;
     conn.execute("delete from ap_providers where id = ?1", [id])?;
     Ok(())
@@ -411,6 +499,70 @@ mod tests {
         .unwrap();
         let p = get_provider(&db, "legacy").unwrap();
         assert_eq!(p.supported_protocols, vec![Protocol::Anthropic]);
+    }
+
+    #[test]
+    fn list_providers_includes_official_entries() {
+        let (_d, db) = test_db();
+        // 用户先建一个 custom provider
+        let p = create_provider(
+            &db,
+            NewProvider {
+                name: "Custom".into(),
+                supported_protocols: vec!["openai".into()],
+                base_url: "https://x".into(),
+                api_key: None,
+                website: None,
+                notes: None,
+            },
+        )
+        .unwrap();
+        let list = list_providers(&db).unwrap();
+        assert_eq!(list.len(), 5); // 1 custom + 4 official
+        let official: Vec<&Provider> = list
+            .iter()
+            .filter(|x| x.kind == ProviderKind::Official)
+            .collect();
+        assert_eq!(official.len(), 4);
+        assert!(official.iter().any(|x| x.id == "official:claude-code"));
+        let custom: Vec<&Provider> = list
+            .iter()
+            .filter(|x| x.kind == ProviderKind::Custom)
+            .collect();
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].id, p.id);
+    }
+
+    #[test]
+    fn get_provider_returns_official_by_id() {
+        let (_d, db) = test_db();
+        let p = get_provider(&db, "official:claude-code").unwrap();
+        assert_eq!(p.kind, ProviderKind::Official);
+        assert_eq!(p.name, "Claude Code Official");
+        assert_eq!(p.supported_protocols, vec![Protocol::Anthropic]);
+        assert_eq!(p.base_url, "");
+    }
+
+    #[test]
+    fn update_provider_rejects_official_id() {
+        let (_d, db) = test_db();
+        let err = update_provider(
+            &db,
+            "official:codex",
+            UpdateProvider {
+                name: Some("Hacked".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("official"));
+    }
+
+    #[test]
+    fn delete_provider_rejects_official_id() {
+        let (_d, db) = test_db();
+        let err = delete_provider(&db, "official:hermes").unwrap_err();
+        assert!(err.to_string().contains("official"));
     }
 }
 
