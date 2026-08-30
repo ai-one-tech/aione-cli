@@ -14,6 +14,12 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
   const { t } = useI18n()
   const [activeRole, setActiveRole] = useState<string>('')
   const [draft, setDraft] = useState<string>('')
+  // 保存状态：'ok' | 'disk' | 'conflict' | 'error' | null。
+  // 区分「已写入 DB + 磁盘」、「磁盘写失败回滚」、「版本冲突」、「其它错误」
+  // —— 让用户清楚知道后端 upsert_config 的双写结果；不再 fire-and-forget。
+  const [saveStatus, setSaveStatus] = useState<
+    { kind: 'ok' } | { kind: 'disk' | 'conflict' | 'error'; message: string } | null
+  >(null)
   const updateMut = useUpdateAgentConfig(agentId)
 
   const active = configs.find((c) => c.role === activeRole) ?? configs[0]
@@ -37,13 +43,28 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
 
   async function handleSave() {
     if (!active) return
+    setSaveStatus(null)
     const req: UpsertConfig = {
       role: active.role,
       format: active.format,
       content: draft,
       expected_version: active.version,
     }
-    await updateMut.mutateAsync({ role: active.role, req })
+    try {
+      await updateMut.mutateAsync({ role: active.role, req })
+      // 后端 upsert_config 已写入 DB，且对 builtin agent 同步落盘。
+      // 单 success 文案"已写入数据库和配置文件"。
+      setSaveStatus({ kind: 'ok' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (msg.includes('disk write failed')) {
+        setSaveStatus({ kind: 'disk', message: msg })
+      } else if (msg.includes('version conflict')) {
+        setSaveStatus({ kind: 'conflict', message: msg })
+      } else {
+        setSaveStatus({ kind: 'error', message: msg })
+      }
+    }
   }
 
   return (
@@ -70,6 +91,26 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
         spellCheck={false}
         className="w-full rounded-md border bg-background p-2 font-mono text-xs"
       />
+      {saveStatus && saveStatus.kind === 'ok' && (
+        <p className="text-xs text-emerald-600">
+          {t('agentProvider.settings.configEdit.savedWithDisk')}
+        </p>
+      )}
+      {saveStatus && saveStatus.kind === 'disk' && (
+        <p className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
+          {t('agentProvider.settings.configEdit.diskWriteFailed')}（{saveStatus.message}）
+        </p>
+      )}
+      {saveStatus && saveStatus.kind === 'conflict' && (
+        <p className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
+          {t('agentProvider.settings.configEdit.versionConflict')}
+        </p>
+      )}
+      {saveStatus && saveStatus.kind === 'error' && (
+        <p className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
+          {t('agentProvider.settings.configEdit.genericError', { error: saveStatus.message })}
+        </p>
+      )}
       <div className="flex justify-end gap-2">
         <Button variant="ghost" onClick={() => setDraft(active.content)}>
           {t('agentProvider.common.reset')}

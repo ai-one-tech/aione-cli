@@ -116,29 +116,50 @@ pub struct UpsertConfig {
 }
 
 // Wired in Task 9: Binding apply path (and Task 11: HTTP API editor).
+//
+// `write_to_disk` 控制是否在 DB 写入成功后，把 `req.content` 落到 builtin 路径
+// 对应的磁盘配置文件（如 `~/.claude/settings.json`）。设计动机：
+// - `api::update_agent_config` (PUT /configs/:role) 传 `true`：用户在设置面板里
+//   改的「全局配置」要同时落 DB + 磁盘，使设置面板成为该 agent 的全局配置界面。
+// - `apply_binding` / `multi_user_apply` / `preview` / `backups::restore_backup` 等
+//   自身已处理落盘的路径传 `false`，避免「落盘二次副作用」。
+// - custom agent / 未注册 role 不命中 builtin 路径表 → 静默跳过落盘。
+//
+// 失败语义：DB 写入成功后磁盘写入失败时，**回滚 DB**（DELETE 新行 / UPDATE 回到
+// 旧 content / version），让 DB 不留「version 已 bump 但磁盘未更新」的不一致。
+// 返回 Err 时错误信息含 "disk write failed" 以便前端 toast 区分。
+// spec: agents-refresh-seed-configs/config-edit-persistence § Disk write failure
 #[allow(dead_code)]
 pub fn upsert_config(
     db: &Database,
     agent_id: &str,
     req: UpsertConfig,
+    write_to_disk: bool,
 ) -> anyhow::Result<AgentConfig> {
     let format = ConfigFormat::parse(&req.format)?;
     let content_hash = hash_content(&req.content);
     let now = chrono::Utc::now().to_rfc3339();
     let conn = db.conn()?;
 
-    let existing: Option<(String, i64)> = conn
+    // 读出旧值以便回滚 —— UPDATE 路径要还原到 (content, format, version) 三元组，
+    // INSERT 路径在失败时直接 DELETE 新行。
+    let existing: Option<(String, i64, String, String)> = conn
         .query_row(
-            "select id, version from ap_agent_configs where agent_id = ?1 and role = ?2",
+            "select id, version, content, format from ap_agent_configs where agent_id = ?1 and role = ?2",
             [agent_id, &req.role],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok();
 
-    match existing {
-        Some((id, version)) => {
+    let new_id: String = match existing.as_ref() {
+        Some((id, _, _, _)) => id.clone(),
+        None => Uuid::new_v4().to_string(),
+    };
+
+    match &existing {
+        Some((id, version, _, _)) => {
             if let Some(expected) = req.expected_version {
-                if expected != version {
+                if expected != *version {
                     anyhow::bail!("version conflict: expected {expected}, current {version}");
                 }
             }
@@ -150,15 +171,68 @@ pub fn upsert_config(
             )?;
         }
         None => {
-            let new_id = Uuid::new_v4().to_string();
             conn.execute(
                 "insert into ap_agent_configs (id, agent_id, role, format, content, content_hash, version, updated_at) \
                  values (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
-                rusqlite::params![new_id, agent_id, req.role, format.as_str(), req.content, content_hash, now],
+                rusqlite::params![new_id.clone(), agent_id, &req.role, format.as_str(), req.content, content_hash, now],
             )?;
         }
     }
+
+    // DB 写入成功后再尝试落盘 —— 失败时回滚 DB（保留旧的 content / version），
+    // 让 DB 与磁盘保持一致。
+    if write_to_disk {
+        if let Err(err) = write_config_to_disk_if_builtin(agent_id, &req.role, &req.content) {
+            tracing::warn!(
+                agent_id,
+                role = %req.role,
+                error = %err,
+                "disk write failed; rolling back DB change"
+            );
+            let conn = db.conn()?;
+            match &existing {
+                Some((id, version, content, prev_format)) => {
+                    conn.execute(
+                        "update ap_agent_configs set format = ?1, content = ?2, content_hash = ?3, version = ?4, updated_at = ?5 \
+                         where id = ?6",
+                        rusqlite::params![prev_format, content, hash_content(content), version, now, id],
+                    )?;
+                }
+                None => {
+                    // INSERT 的新行 → 直接删
+                    conn.execute(
+                        "delete from ap_agent_configs where id = ?1",
+                        [&new_id],
+                    )?;
+                }
+            }
+            anyhow::bail!("disk write failed: {err}");
+        }
+    }
+
     get_config(db, agent_id, &req.role)
+}
+
+/// 若 (agent_id, role) 命中 builtin 路径表，把 content 写到对应磁盘文件。
+/// 未命中（custom agent / 未注册 role）静默返回 `Ok(())` —— custom 不落盘。
+///
+/// 父目录若不存在会自动创建（`mkdir -p`）。
+pub fn write_config_to_disk_if_builtin(
+    agent_id: &str,
+    role: &str,
+    content: &str,
+) -> anyhow::Result<()> {
+    let Some(path) = crate::agent_provider::bindings::target_path_for(agent_id, role) else {
+        return Ok(());
+    };
+    let p = std::path::Path::new(&path);
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(p, content)?;
+    Ok(())
 }
 
 /// 把 content 中的 `{{KEY}}` 占位符替换为 ctx 中的值；缺失 KEY 保留原样。
@@ -244,6 +318,7 @@ mod tests {
                 content: "{\"k\":\"v1\"}".into(),
                 expected_version: None,
             },
+            false,
         )
         .unwrap();
         assert_eq!(c1.version, 1);
@@ -257,6 +332,7 @@ mod tests {
                 content: "{\"k\":\"v2\"}".into(),
                 expected_version: Some(1),
             },
+            false,
         )
         .unwrap();
         assert_eq!(c2.version, 2);
@@ -272,8 +348,88 @@ mod tests {
                 content: "x".into(),
                 expected_version: Some(99),
             },
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("version conflict"));
+    }
+
+    #[test]
+    fn upsert_writes_disk_file_for_builtin_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        // 用 set_var("HOME", ...) 让 builtin_target_paths 解析到 tmp 目录。
+        // 注意：dirs::home_dir 在 Linux 下读 $HOME，set_var 在同一进程生效。
+        let prev_home = std::env::var_os("HOME");
+        // SAFETY: 测试串行执行；同进程内 set_var 不跨线程 race。
+        unsafe {
+            std::env::set_var("HOME", home);
+        }
+        let result = std::panic::catch_unwind(|| {
+            let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
+            crate::agent_provider::agents::sync_registry_to_db(&db).unwrap();
+
+            let new_content = r#"{"env":{"ANTHROPIC_BASE_URL":"https://proxy.example"}}"#;
+            let cfg = upsert_config(
+                &db,
+                "claude-code",
+                UpsertConfig {
+                    role: "settings".into(),
+                    format: "json".into(),
+                    content: new_content.into(),
+                    expected_version: None,
+                },
+                true,
+            )
+            .unwrap();
+            assert_eq!(cfg.content, new_content);
+            assert_eq!(cfg.version, 1);
+
+            let path = home.join(".claude/settings.json");
+            assert!(path.exists(), "expected disk file at {}", path.display());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), new_content);
+        });
+        // 恢复 HOME，避免污染后续测试
+        match prev_home {
+            Some(v) => unsafe { std::env::set_var("HOME", v) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    #[test]
+    fn upsert_skips_disk_for_custom_agent() {
+        let (_d, db) = test_db();
+        // custom agent: builtin_target_paths("custom-id", "settings") 返回 None
+        crate::agent_provider::agents::create_custom_agent(
+            &db,
+            crate::agent_provider::agents::NewCustomAgent {
+                id: Some("my-agent".into()),
+                display_name: "My Agent".into(),
+                binary_name: "my-agent".into(),
+                version_arg: None,
+                website: None,
+            },
+        )
+        .unwrap();
+
+        let cfg = upsert_config(
+            &db,
+            "my-agent",
+            UpsertConfig {
+                role: "settings".into(),
+                format: "json".into(),
+                content: r#"{"x":1}"#.into(),
+                expected_version: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.version, 1);
+        // 不能断言文件不存在（其它 agent 可能写过 ~/.claude/settings.json），
+        // 但我们可以确认 custom agent 的 role 在 builtin_target_paths 里返回 None：
+        assert!(crate::agent_provider::bindings::target_path_for("my-agent", "settings").is_none());
     }
 }

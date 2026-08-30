@@ -8,6 +8,7 @@ use crate::agent_provider;
 use crate::api::AppState;
 // Bring the `Transport` trait into scope so `transport.get_json(...)` and
 // `transport.post_json(...)` resolve on `HttpTransport`.
+use crate::agent_provider::providers::ProviderKind;
 use crate::agent_provider::test_runner::Transport;
 use axum::{
     extract::{Path, State},
@@ -139,6 +140,12 @@ async fn delete_custom_agent(
 
 async fn refresh_agents(State(s): State<AppState>) -> Json<serde_json::Value> {
     agent_provider::agents::sync_registry_to_db(&s.inner.db).ok();
+    // Seed builtin agent 的官方默认配置到 ap_agent_configs。
+    // 只 seed 不存在行（用户的修改是 source of truth）；失败用 warn 兜底，
+    // 不阻塞 refresh 响应。spec: agents-refresh-seed-configs/builtin-config-seed
+    let _ = agent_provider::agents::seed_builtin_configs(&s.inner.db).map_err(|e| {
+        tracing::warn!(error = %e, "seed_builtin_configs failed; refresh returning partial state");
+    });
     let agents = agent_provider::agents::scan_agents(&s.inner.db).unwrap_or_default();
     Json(json!(agents))
 }
@@ -159,7 +166,7 @@ async fn update_agent_config(
     if req.role != role {
         return Err(axum::http::StatusCode::BAD_REQUEST);
     }
-    agent_provider::configs::upsert_config(&s.inner.db, &id, req)
+    agent_provider::configs::upsert_config(&s.inner.db, &id, req, true)
         .map(Json)
         // version conflict (expected_version mismatch) → 409; other errors → 500.
         .map_err(|e| {
@@ -250,10 +257,13 @@ async fn preview_binding(
     Path(id): Path<String>,
     Json(req): Json<agent_provider::preview::PreviewRequest>,
 ) -> Result<Json<Vec<agent_provider::bindings::RenderedFile>>, axum::http::StatusCode> {
+    // 路径里的 agent_id 是 single source of truth; body 携带的老调用点
+    // 也尊重 (req.agent_id 不为空时优先).
+    let agent_id = req.agent_id.unwrap_or(id);
     agent_provider::preview::preview(
         &s.inner.db,
         &agent_provider::preview::PreviewRequest {
-            agent_id: id,
+            agent_id: Some(agent_id),
             ..req
         },
     )
@@ -351,6 +361,11 @@ async fn fetch_provider_models(
 ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
     let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
+    // Official provider 无模型列表 (官方 CLI 自己选模型). 直接 400, 与
+    // spec 5.4 一致; UI 应禁用按钮, 不该走到这里.
+    if provider.kind == ProviderKind::Official {
+        return Err(axum::http::StatusCode::BAD_REQUEST);
+    }
     // 多协议 provider 下, fetch 一次只走一个协议. 默认取首项 (主协议);
     // 后续要 fan-out / 指定协议再加 query 参数.
     let protocol = provider
@@ -402,6 +417,14 @@ async fn list_provider_models(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Json<serde_json::Value> {
+    // Official provider 没有模型列表 —— 返空数组而不是 400, 让
+    // `useProviderModels(official:id)` 这种纯读路径永远不报错 (UI 拉数据
+    // 不会崩). 与 spec 5.4 的 "list 返空" 一致.
+    if let Ok(provider) = agent_provider::providers::get_provider(&s.inner.db, &id) {
+        if provider.kind == ProviderKind::Official {
+            return Json(json!([]));
+        }
+    }
     let m = agent_provider::provider_models::list_models_for_provider(&s.inner.db, &id)
         .unwrap_or_default();
     Json(json!(m))
@@ -449,6 +472,9 @@ async fn add_provider_model(
 > {
     let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
+    if provider.kind == ProviderKind::Official {
+        return Err(axum::http::StatusCode::BAD_REQUEST);
+    }
     let model_id = req.model_id.trim();
     if model_id.is_empty() {
         return Err(axum::http::StatusCode::BAD_REQUEST);
@@ -504,6 +530,13 @@ async fn set_provider_model_enabled(
     Path((id, model_id)): Path<(String, String)>,
     Json(req): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
+    // Official provider 没有模型; toggle 该走的不会到这里 (UI 也已禁用按钮).
+    // 防御: 直接 400.
+    if let Ok(provider) = agent_provider::providers::get_provider(&s.inner.db, &id) {
+        if provider.kind == ProviderKind::Official {
+            return Err(axum::http::StatusCode::BAD_REQUEST);
+        }
+    }
     let enabled = req
         .get("enabled")
         .and_then(|v| v.as_bool())
@@ -542,6 +575,9 @@ async fn test_provider(
 ) -> Result<Json<agent_provider::test_runner::TestReport>, axum::http::StatusCode> {
     let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
+    if provider.kind == ProviderKind::Official {
+        return Err(axum::http::StatusCode::BAD_REQUEST);
+    }
     let model_id = req
         .get("model_id")
         .and_then(|v| v.as_str())
@@ -610,16 +646,12 @@ async fn restore_backup(
             content: b.content.clone(),
             expected_version: None,
         },
+        // restore_backup 语义是"让 DB 与磁盘都恢复到备份内容"；
+        // upsert_config 内部接管 builtin 路径落盘（custom agent 自动跳过）。
+        // 失败时 upsert_config 会回滚 DB，与既有"DB 与磁盘一致"语义对齐。
+        true,
     )
     .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
-    // 落盘到 builtin target path（如果有）
-    if let Some(path) = agent_provider::bindings::builtin_target_paths(&b.agent_id, &b.role) {
-        if let Some(parent) = std::path::Path::new(&path).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(&path, &b.content)
-            .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
     Ok(Json(json!({"ok": true, "config": cfg})))
 }
 

@@ -50,6 +50,16 @@
       "notConfigured": "未配置",
       "newProviderModelsHint": "保存后可获取模型列表并测试连通性",
       "disabledUntilSaved": "请先保存提供商",
+      "officialHint": "官方提供商（如 Claude Code Official、Codex Official 等）在「设置 Agent」弹窗的服务商下拉里可见，此处不展示。",
+      "kind": {
+        "official": "官方"
+      },
+      "official": {
+        "badgeHint": "官方预设，不可编辑"
+      },
+      "apply": {
+        "official": "恢复 {name} 官方配置"
+      },
       "fields": {
         "name": "提供商名称",
         "protocol": "协议",
@@ -120,6 +130,7 @@
       "providerPlaceholder": "请选择服务商",
       "model": "模型",
       "modelPlaceholder": "请选择模型",
+      "modelPlaceholderOfficial": "官方默认模型（不可选）",
       "noProviders": "请先在「LLM 提供商」中添加服务商",
       "roles": "配置文件",
       "users": {
@@ -153,7 +164,13 @@
         "expandAll": "展开全部",
         "collapseAll": "折叠全部"
       },
-      "cancel": "取消"
+      "cancel": "取消",
+      "configEdit": {
+        "savedWithDisk": "已写入数据库和配置文件",
+        "diskWriteFailed": "磁盘写入失败，未保存",
+        "versionConflict": "版本冲突，请刷新后重试",
+        "genericError": "保存失败：{error}"
+      }
     }
   }
 }

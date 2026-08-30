@@ -20,6 +20,28 @@
 use crate::agent_provider::configs::ConfigFormat;
 use crate::agent_provider::providers::Protocol;
 
+// --- 官方默认配置字面量（refresh seed 与官方 render 策略共享同一份字符串）---
+//
+// 这些常量是「单一字面量源」：refresh 端点用它们把 builtin agent 的官方默认
+// seed 进 `ap_agent_configs`；`render_official_config` 在「恢复官方」切换时
+// 也用同一份字面量。两处必须保持同步（任何一边改了会让另一边的语义漂移），
+// 所以放在 `pub const` 里集中管理。
+
+/// claude-code/settings 的官方默认内容（保留文件、清空 env）。
+pub const OFFICIAL_DEFAULT_CLAUDE_SETTINGS: &str = r#"{"env":{}}"#;
+
+/// codex/auth 的官方默认内容（空 api_key + apikey 模式占位）。
+pub const OFFICIAL_DEFAULT_CODEX_AUTH: &str = r#"{"OPENAI_API_KEY":"","auth_mode":"apikey"}"#;
+
+/// codex/config 的官方默认内容（空 TOML —— codex CLI 用 OAuth/自家登录）。
+pub const OFFICIAL_DEFAULT_CODEX_CONFIG: &str = "";
+
+/// gemini-cli/settings 的官方默认内容（空 JSON object；apply 走 Delete 分支）。
+pub const OFFICIAL_DEFAULT_GEMINI_SETTINGS: &str = "{}";
+
+/// hermes/config 的官方默认内容（空 JSON object）。
+pub const OFFICIAL_DEFAULT_HERMES_CONFIG: &str = "{}";
+
 /// 官方 provider 的静态描述（不入 DB，列表接口按需注入）。
 // Wired in Task 3: providers 列表注入虚拟行；Task 4: binding apply 解析 agent/protocol.
 #[allow(dead_code)]
@@ -81,20 +103,30 @@ pub enum OfficialRender {
 
 /// 按 (agent_id, role) 解析官方策略。未覆盖的组合返回
 /// [`OfficialRender::Unsupported`]，由调用方跳过而非报错。
+///
+/// 字面量引用 [`OFFICIAL_DEFAULT_*`] 常量 —— 与 refresh seed 路径共享同一份
+/// 字符串源，避免两处漂移。
 // Wired in Task 4-7: binding apply / preview / multi-user apply.
 #[allow(dead_code)]
 pub fn render_official_config(agent_id: &str, role: &str) -> OfficialRender {
     match (agent_id, role) {
-        ("claude-code", "settings") => {
-            OfficialRender::Write(r#"{"env":{}}"#.to_string(), ConfigFormat::Json)
-        }
-        ("codex", "config") => OfficialRender::Write(String::new(), ConfigFormat::Toml),
+        ("claude-code", "settings") => OfficialRender::Write(
+            OFFICIAL_DEFAULT_CLAUDE_SETTINGS.to_string(),
+            ConfigFormat::Json,
+        ),
+        ("codex", "config") => OfficialRender::Write(
+            OFFICIAL_DEFAULT_CODEX_CONFIG.to_string(),
+            ConfigFormat::Toml,
+        ),
         ("codex", "auth") => OfficialRender::Write(
-            r#"{"OPENAI_API_KEY":"","auth_mode":"apikey"}"#.to_string(),
+            OFFICIAL_DEFAULT_CODEX_AUTH.to_string(),
             ConfigFormat::Json,
         ),
         ("gemini-cli", "settings") => OfficialRender::Delete,
-        ("hermes", "config") => OfficialRender::Write("{}".to_string(), ConfigFormat::Json),
+        ("hermes", "config") => OfficialRender::Write(
+            OFFICIAL_DEFAULT_HERMES_CONFIG.to_string(),
+            ConfigFormat::Json,
+        ),
         _ => OfficialRender::Unsupported,
     }
 }

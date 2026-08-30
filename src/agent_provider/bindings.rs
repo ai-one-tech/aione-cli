@@ -24,10 +24,11 @@
 
 use crate::agent_provider::backups::{record_backup, NewBackup};
 use crate::agent_provider::configs::{
-    hash_content, list_configs, render, upsert_config, ConfigFormat, UpsertConfig,
+    hash_content, list_configs, render, upsert_config, AgentConfig, ConfigFormat, UpsertConfig,
 };
 use crate::agent_provider::mappings::{list_mappings, mappings_to_lookup};
-use crate::agent_provider::providers::get_provider;
+use crate::agent_provider::official::{self, OfficialRender};
+use crate::agent_provider::providers::{get_provider, Provider, ProviderKind};
 use crate::db::Database;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -143,17 +144,85 @@ pub fn current_binding_renders(
     Ok(out)
 }
 
+/// 落盘时对目标文件的处置方式。
+///
+/// custom provider 永远是 `Write`；official provider 由
+/// [`official::render_official_config`] 决定（gemini-cli 是 `Delete`，
+/// 其余内置组合都是 `Write`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAction {
+    Write,
+    Delete,
+}
+
+/// 一个 config 在 apply 时应当产生的结果。`None` 表示这一条要整个跳过
+/// （official 下未覆盖的 (agent, role) 组合），调用方不落盘也不记入
+/// `rendered_files`。
+pub struct RenderedForApply {
+    pub content: String,
+    pub format: ConfigFormat,
+    pub action: PathAction,
+}
+
+/// 按 provider 种类决定单个 config 的落盘内容与动作。
+///
+/// - [`ProviderKind::Custom`]：老路径——把 `{{BASE_URL}}` / `{{API_KEY}}` /
+///   `{{MODEL}}` 替换进 config 里存的模板。
+/// - [`ProviderKind::Official`]：查 [`official::render_official_config`]，
+///   `Write` 用官方的最小化内容与格式，`Delete` 只标动作（内容留空，
+///   删除路径不写文件），`Unsupported` 返回 `None` 让调用方跳过。
+///
+/// 抽成函数是为了让 Task 5/6（multi_user_apply / preview）能照同一套规则
+/// 分支，而不是各自复制一份 match。
+pub fn render_for_apply(
+    provider: &Provider,
+    cfg: &AgentConfig,
+    resolved_model: &str,
+) -> Option<RenderedForApply> {
+    match provider.kind {
+        ProviderKind::Custom => {
+            let mut ctx = std::collections::HashMap::new();
+            ctx.insert("BASE_URL", provider.base_url.as_str());
+            ctx.insert("API_KEY", provider.api_key.as_str());
+            ctx.insert("MODEL", resolved_model);
+            Some(RenderedForApply {
+                content: render(&cfg.content, &ctx),
+                format: cfg.format.clone(),
+                action: PathAction::Write,
+            })
+        }
+        ProviderKind::Official => match official::render_official_config(&cfg.agent_id, &cfg.role) {
+            OfficialRender::Write(content, format) => Some(RenderedForApply {
+                content,
+                format,
+                action: PathAction::Write,
+            }),
+            OfficialRender::Delete => Some(RenderedForApply {
+                content: String::new(),
+                format: cfg.format.clone(),
+                action: PathAction::Delete,
+            }),
+            OfficialRender::Unsupported => None,
+        },
+    }
+}
+
 /// 一键切换：渲染 + 备份 + 落盘 + 更新 binding。
 ///
 /// 流程：
-/// 1. 读 provider（base_url / api_key）
+/// 1. 读 provider（kind / base_url / api_key）
 /// 2. 读 agent 所有 configs + 所有 mappings
 /// 3. 对每个 config：
-///    - 备份原内容（reason='switch'，同日幂等）
+///    - 备份原内容（custom 用 reason='switch'，official 用
+///      reason='switch-to-official'，同日幂等）——**必须在改盘之前**，
+///      这是唯一的还原凭据
 ///    - 解析 default_model_id：若 mappings 里有 (source_model == default_model_id)，
 ///      使用映射的 target_model；否则直接用 default_model_id
-///    - 构造 ctx（BASE_URL / API_KEY / MODEL）→ render → hash
-///    - 通过 `target_path_for` 找 builtin 路径 → 创建父目录 → 写文件
+///    - 走 [`render_for_apply`] 得到 (content, format, action)；official 下
+///      未覆盖的 (agent, role) 返回 None → 整条跳过，不落盘也不进
+///      `rendered_files`
+///    - 通过 `target_path_for` 找 builtin 路径 → 创建父目录 →
+///      `Write` 写文件 / `Delete` 删文件（文件不存在时静默跳过）
 ///    - `upsert_config` 同步 db content
 ///    - 追加一条 RenderedFile
 /// 4. UPSERT binding 表
@@ -168,37 +237,68 @@ pub fn apply_binding(
     req: ApplyBindingRequest,
 ) -> anyhow::Result<ApplyBindingResult> {
     let provider = get_provider(db, &req.provider_id)?;
-    let configs = list_configs(db, agent_id)?;
     let mappings = list_mappings(db, agent_id)?;
     let lookup = mappings_to_lookup(&mappings);
 
+    // 官方 provider 不依赖 DB `ap_agent_configs` —— 用户即使从没在
+    // 「配置文件」区手动添加, 也能"恢复官方". 直接从 builtin roles 构造
+    // 内存行. custom 路径仍走 list_configs.
+    let configs: Vec<AgentConfig> = if provider.kind == ProviderKind::Official {
+        builtin_roles_for_agent(agent_id)
+            .into_iter()
+            .map(|(role, format)| AgentConfig {
+                id: format!("builtin:{role}"),
+                agent_id: agent_id.to_string(),
+                role,
+                format,
+                content: String::new(),
+                content_hash: String::new(),
+                version: 0,
+                updated_at: String::new(),
+            })
+            .collect()
+    } else {
+        list_configs(db, agent_id)?
+    };
+
     let mut rendered_files = Vec::new();
+    // 模型解析：mapping source 命中 → 用 target；否则原样。与 cfg 无关，
+    // 循环外算一次即可。
+    let (resolved_model, _extra) = lookup
+        .get(&req.default_model_id)
+        .cloned()
+        .unwrap_or_else(|| (req.default_model_id.clone(), None));
+
+    // official 切换单独用一个 reason，让备份面板能把「恢复官方」与普通
+    // 换服务商区分开（Task 10 冒烟就是按这个字段核对的）。
+    let backup_reason = match provider.kind {
+        ProviderKind::Custom => "switch",
+        ProviderKind::Official => "switch-to-official",
+    };
+
     for cfg in &configs {
-        // 备份切换前的内容（record_backup 内同日幂等）
+        // 备份切换前的内容（record_backup 内同日幂等）。放在渲染之前，
+        // 保证任何写/删之前盘上内容都已存档。
         let _ = record_backup(
             db,
             NewBackup {
                 agent_id: cfg.agent_id.clone(),
                 role: cfg.role.clone(),
                 format: cfg.format.clone(),
-                content: cfg.content.clone(),
-                reason: "switch".into(),
+                // 官方路径下 `cfg.content` 是占位空串 (我们从 builtin roles
+                // 构造内存行时填的). 备份应该录"切换前盘上文件的内容",
+                // 这样用户在「备份历史」点恢复能拿到原本的内容.
+                content: backup_source_content(agent_id, &cfg.role, &cfg.content),
+                reason: backup_reason.into(),
                 target_user: None,
             },
         )?;
 
-        // 模型解析：mapping source 命中 → 用 target；否则原样
-        let (resolved_model, _extra) = lookup
-            .get(&req.default_model_id)
-            .cloned()
-            .unwrap_or_else(|| (req.default_model_id.clone(), None));
-
-        let mut ctx = std::collections::HashMap::new();
-        ctx.insert("BASE_URL", provider.base_url.as_str());
-        ctx.insert("API_KEY", provider.api_key.as_str());
-        ctx.insert("MODEL", resolved_model.as_str());
-        let rendered = render(&cfg.content, &ctx);
-        let content_hash = hash_content(&rendered);
+        // official 下未覆盖的 (agent, role) → 整条跳过。
+        let Some(rendered) = render_for_apply(&provider, cfg, &resolved_model) else {
+            continue;
+        };
+        let content_hash = hash_content(&rendered.content);
 
         // 落盘（builtin 路径由 `target_path_for` 解析）
         let path = target_path_for(agent_id, &cfg.role).ok_or_else(|| {
@@ -207,32 +307,52 @@ pub fn apply_binding(
                 cfg.role
             )
         })?;
-        if let Some(parent) = std::path::Path::new(&path).parent() {
-            std::fs::create_dir_all(parent)?;
+        match rendered.action {
+            PathAction::Write => {
+                if let Some(parent) = std::path::Path::new(&path).parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&path, &rendered.content)?;
+            }
+            // 已经不存在就当作已达成目标——重复「恢复官方」不该报错。
+            PathAction::Delete => {
+                let p = std::path::Path::new(&path);
+                if p.exists() {
+                    std::fs::remove_file(p)?;
+                }
+            }
         }
-        std::fs::write(&path, &rendered)?;
 
         // 同步 db（保持 content 与磁盘一致）
+        // write_to_disk=false：该路径自身的「落盘」由上方 PathAction::Write 完成，
+        // 这里只把渲染后成品写回 DB（不二次落盘）。
         upsert_config(
             db,
             agent_id,
             UpsertConfig {
                 role: cfg.role.clone(),
-                format: cfg.format.as_str().into(),
-                content: rendered.clone(),
+                format: rendered.format.as_str().into(),
+                content: rendered.content.clone(),
                 expected_version: None,
             },
+            false,
         )?;
 
         rendered_files.push(RenderedFile {
             role: cfg.role.clone(),
             path,
-            content: rendered,
+            content: rendered.content,
             content_hash,
         });
     }
 
-    // UPSERT binding
+    // UPSERT binding. official provider 在内存里虚拟, 不在 ap_providers
+    // 表里 —— FK references 会失败, 所以先插一条占位 row (id/name 与
+    // OFFICIAL_PROVIDER_REGISTRY 对齐, 其它字段空). 已存在则 no-op,
+    // 不会污染用户行为.
+    if provider.kind == ProviderKind::Official {
+        ensure_official_provider_row(db, &provider)?;
+    }
     let now = chrono::Utc::now().to_rfc3339();
     db.conn()?.execute(
         "insert into ap_agent_provider_bindings (agent_id, provider_id, default_model_id, updated_at) \
@@ -253,6 +373,44 @@ pub fn apply_binding(
     })
 }
 
+/// 给官方 provider 写一条占位行到 `ap_providers`，让
+/// `ap_agent_provider_bindings.provider_id` 的 FK 能过. 幂等（id 用
+/// PRIMARY KEY, 已存在则 `ON CONFLICT DO NOTHING`). 用户视角上看不到
+/// 这条行: `list_providers` 仍走 OFFICIAL_PROVIDER_REGISTRY 路径不读表,
+/// `create_provider` 仍有 name 撞官方 id 的守卫.
+pub fn ensure_official_provider_row(db: &Database, provider: &Provider) -> anyhow::Result<()> {
+    debug_assert_eq!(provider.kind, ProviderKind::Official);
+    let conn = db.conn()?;
+    let supported = crate::agent_provider::providers::Protocol::encode_list(&provider.supported_protocols);
+    conn.execute(
+        "insert or ignore into ap_providers \
+         (id, name, kind, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at) \
+         values (?1, ?2, 'official', ?3, ?4, '', '', ?5, NULL, ?6, ?6)",
+        rusqlite::params![
+            provider.id,
+            provider.name,
+            provider.supported_protocols.first().map(|p| p.as_str()).unwrap_or("custom"),
+            supported,
+            provider.website,
+            chrono::Utc::now().to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// 给官方 apply 路径用的备份源读取: 先尝试盘上 builtin target path, 读不到
+/// 则 fallback 到 cfg.content (custom 路径的"模板占位符"内容). 官方切换
+/// 的备份语义是"切换前的真实盘上文件", 这才是用户在「备份历史」里点恢复
+/// 想拿回的东西.
+fn backup_source_content(agent_id: &str, role: &str, cfg_content: &str) -> String {
+    match target_path_for(agent_id, role) {
+        Some(path) if std::path::Path::new(&path).exists() => {
+            std::fs::read_to_string(&path).unwrap_or_else(|_| cfg_content.to_string())
+        }
+        _ => cfg_content.to_string(),
+    }
+}
+
 /// builtin agent 的文件系统路径约定。
 /// 本期 hard-code（与 cc-switch / aione-cli 习惯一致）：
 /// - claude-code: ~/.claude/settings.json
@@ -270,6 +428,34 @@ pub fn apply_binding(
 pub fn builtin_target_paths(agent_id: &str, role: &str) -> Option<String> {
     let home = dirs::home_dir()?;
     builtin_target_paths_for(agent_id, role, &home)
+}
+
+/// 列出 `agent_id` 在 builtin 路径表里覆盖的所有 (role, format) 组合.
+/// `multi_user_apply` 的官方路径用它当"工作表": 用户即使没在 DB 里
+/// seed 过 `ap_agent_configs` 行, 也能恢复官方. format 由 builtin
+/// 路径的扩展名反推 (.json → Json, .toml → Toml); 不会与现有 builtin
+/// 表冲突, 改 [`builtin_target_relpath`] 时必须同步这里.
+pub fn builtin_roles_for_agent(
+    agent_id: &str,
+) -> Vec<(String, crate::agent_provider::configs::ConfigFormat)> {
+    use crate::agent_provider::configs::ConfigFormat;
+    let roles: Vec<String> = match agent_id {
+        "claude-code" => vec!["settings".into()],
+        "codex" => vec!["auth".into(), "config".into()],
+        "gemini-cli" => vec!["settings".into()],
+        "hermes" => vec!["config".into()],
+        _ => Vec::new(),
+    };
+    roles
+        .into_iter()
+        .map(|role| {
+            let fmt = match builtin_target_relpath(agent_id, &role) {
+                Some(s) if s.ends_with(".toml") => ConfigFormat::Toml,
+                _ => ConfigFormat::Json,
+            };
+            (role, fmt)
+        })
+        .collect()
 }
 
 /// Resolve `(agent_id, role)` against a caller-provided home directory.

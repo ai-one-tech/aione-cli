@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::process::Command;
 use uuid::Uuid;
 
+use crate::agent_provider::configs::ConfigFormat;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub id: String,
@@ -221,6 +223,134 @@ pub fn delete_custom_agent(db: &Database, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 返回 builtin agent 的官方默认 (content, format) 元组。
+///
+/// 与 [`crate::agent_provider::official::render_official_config`] 共享同一份
+/// 字符串字面量（[`OFFICIAL_DEFAULT_*`](crate::agent_provider::official) 常量）；
+/// seed 路径只关心「写 DB 时的初始 content + format」，所以直接返回
+/// `(String, ConfigFormat)` 而不是 `OfficialRender` 枚举 —— 后者还会携带
+/// Delete / Unsupported 分支，与 seed 语义不符。
+///
+/// 未覆盖的 (agent_id, role) 返回 `None`。custom agent 没有官方默认，亦返回
+/// `None`（由调用方按「custom 不 seed」处理）。
+pub fn builtin_default_content(
+    agent_id: &str,
+    role: &str,
+) -> Option<(String, ConfigFormat)> {
+    use crate::agent_provider::official;
+    match (agent_id, role) {
+        ("claude-code", "settings") => Some((
+            official::OFFICIAL_DEFAULT_CLAUDE_SETTINGS.to_string(),
+            ConfigFormat::Json,
+        )),
+        ("codex", "auth") => Some((
+            official::OFFICIAL_DEFAULT_CODEX_AUTH.to_string(),
+            ConfigFormat::Json,
+        )),
+        ("codex", "config") => Some((
+            official::OFFICIAL_DEFAULT_CODEX_CONFIG.to_string(),
+            ConfigFormat::Toml,
+        )),
+        ("gemini-cli", "settings") => Some((
+            official::OFFICIAL_DEFAULT_GEMINI_SETTINGS.to_string(),
+            ConfigFormat::Json,
+        )),
+        ("hermes", "config") => Some((
+            official::OFFICIAL_DEFAULT_HERMES_CONFIG.to_string(),
+            ConfigFormat::Json,
+        )),
+        _ => None,
+    }
+}
+
+/// 把 builtin agent 的官方默认配置 seed 到 `ap_agent_configs`。
+///
+/// 行为契约：
+/// - 只 seed **不存在**的 `(agent_id, role)` 行 —— 用户的修改是 source of truth，
+///   任何已有行 MUST NOT 被修改（由 `Scenario: Refresh skips configs that already exist`
+///   强制）。
+/// - 遍历 [`AGENT_REGISTRY`] 的每个 builtin spec；custom agent 不参与。
+/// - 用 `bindings::builtin_roles_for_agent` 解析 (role, format)；通过
+///   [`builtin_default_content`] 取官方默认字符串。
+/// - 失败路径走 `tracing::warn!` + 继续 —— seed 失败不允许阻塞 refresh 响应。
+///
+/// 返回成功 seed 的行数（仅供日志/调试；HTTP 响应体不需要）。
+pub fn seed_builtin_configs(db: &Database) -> anyhow::Result<usize> {
+    use crate::agent_provider::bindings;
+    use crate::agent_provider::configs::hash_content;
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut inserted = 0usize;
+
+    for spec in AGENT_REGISTRY {
+        let agent_id = spec.id;
+        // 防御性：DB 里也许还没有 ap_agents 行（极端：手动 truncate 表的场景）。
+        // 用 INSERT-or-not-exists 写法跳过；后续 sync_registry_to_db 会兜底。
+        let roles = bindings::builtin_roles_for_agent(agent_id);
+        for (role, _format) in roles {
+            // 只 seed 不存在行 —— 用 SQLite RETURNING 一步拿「目标行是否存在」。
+            // 若存在 → existing 行为；不存在 → INSERT 后回读新行。
+            let already_exists: bool = db.conn()?.query_row(
+                "select exists(select 1 from ap_agent_configs where agent_id = ?1 and role = ?2)",
+                rusqlite::params![agent_id, &role],
+                |r| r.get(0),
+            )?;
+            if already_exists {
+                continue;
+            }
+            let Some((content, fmt)) = builtin_default_content(agent_id, &role) else {
+                tracing::warn!(
+                    agent_id,
+                    role,
+                    "builtin_default_content returned None for a registered role; skipping seed"
+                );
+                continue;
+            };
+            let new_id = Uuid::new_v4().to_string();
+            let content_hash = hash_content(&content);
+            let result = db.conn()?.execute(
+                "insert into ap_agent_configs \
+                 (id, agent_id, role, format, content, content_hash, version, updated_at) \
+                 values (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                rusqlite::params![
+                    new_id,
+                    agent_id,
+                    &role,
+                    fmt.as_str(),
+                    content,
+                    content_hash,
+                    now
+                ],
+            );
+            match result {
+                Ok(_) => {
+                    tracing::info!(
+                        agent_id,
+                        role,
+                        "seeded builtin config from official default"
+                    );
+                    inserted += 1;
+                }
+                Err(err) => {
+                    // 单行失败不阻塞 —— warn 后继续后续 (agent, role)。
+                    // 可能的失败场景：unique constraint 冲突（理论不会，already_exists 已
+                    // 检查过；可能是并发 refresh）、磁盘临时不可用（ap_agent_configs 不
+                    // 涉及磁盘，纯 DB 失败可能是事务冲突）。这里不返回 Err，让 refresh
+                    // 整体继续。
+                    tracing::warn!(
+                        agent_id,
+                        role,
+                        error = %err,
+                        "failed to seed builtin config; continuing"
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(inserted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +417,66 @@ mod tests {
         sync_registry_to_db(&db).unwrap();
         let err = delete_custom_agent(&db, "claude-code").unwrap_err();
         assert!(err.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn builtin_default_content_covers_all_registered_roles() {
+        // builtin_roles_for_agent 的每个 (role, format) 都 MUST 命中 builtin_default_content。
+        // 防止 AGENT_REGISTRY / builtin_roles_for_agent / builtin_default_content 三处漂移。
+        for spec in AGENT_REGISTRY {
+            let roles = crate::agent_provider::bindings::builtin_roles_for_agent(spec.id);
+            for (role, _fmt) in &roles {
+                let got = builtin_default_content(spec.id, role);
+                assert!(
+                    got.is_some(),
+                    "builtin_default_content missing for {}/{}",
+                    spec.id,
+                    role
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn seed_builtin_configs_only_seeds_missing_rows() {
+        let (_d, db) = test_db();
+        sync_registry_to_db(&db).unwrap();
+
+        let inserted = seed_builtin_configs(&db).unwrap();
+        // 首次 seed: claude(settings) + codex(auth, config) + gemini(settings) + hermes(config) = 5
+        assert_eq!(inserted, 5);
+
+        // 第二次 seed MUST NOT 再插任何行（虽然 refreshed_at 已更新）
+        let inserted_again = seed_builtin_configs(&db).unwrap();
+        assert_eq!(inserted_again, 0);
+    }
+
+    #[test]
+    fn seed_builtin_configs_does_not_overwrite_user_edited_configs() {
+        let (_d, db) = test_db();
+        sync_registry_to_db(&db).unwrap();
+        seed_builtin_configs(&db).unwrap();
+
+        // 用户编辑了 claude-code/settings
+        let user_content = r#"{"env":{"MY_KEY":"abc"}}"#;
+        crate::agent_provider::configs::upsert_config(
+            &db,
+            "claude-code",
+            crate::agent_provider::configs::UpsertConfig {
+                role: "settings".into(),
+                format: "json".into(),
+                content: user_content.into(),
+                expected_version: Some(1),
+            },
+            false,
+        )
+        .unwrap();
+
+        // 再次 refresh → seed MUST NOT 覆盖用户内容
+        let _ = seed_builtin_configs(&db).unwrap();
+
+        let cfg = crate::agent_provider::configs::get_config(&db, "claude-code", "settings").unwrap();
+        assert_eq!(cfg.content, user_content);
+        assert_eq!(cfg.version, 2, "version was bumped by upsert, not reset by seed");
     }
 }
