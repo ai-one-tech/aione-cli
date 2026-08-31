@@ -51,7 +51,6 @@ dependencies = [
  "serde_yaml",
  "sha2",
  "sysinfo",
- "tempfile",
  "tokio",
  "toml_edit 0.22.27",
  "tower-http 0.5.2",

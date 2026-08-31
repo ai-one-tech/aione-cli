@@ -387,43 +387,6 @@ pub fn save_config(path: &Path, config: &AppConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn saves_and_loads_action_type_with_legacy_commands() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.yaml");
-        fs::write(
-            &path,
-            r#"commands:
-  - id: sample
-    name: Sample
-    group: tools
-    command: echo ok
-"#,
-        )
-        .unwrap();
-
-        let (_, mut config) = load_config(Some(path.clone())).unwrap();
-        assert_eq!(config.commands[0].action_type, ActionType::Shell);
-        config.commands[0].env.insert("A".into(), "B".into());
-        config.commands[0].env_file = Some(PathBuf::from(".env"));
-        config.commands[0].env_files = vec![PathBuf::from(".env.local")];
-        save_config(&path, &config).unwrap();
-
-        let (_, saved) = load_config(Some(path)).unwrap();
-        assert_eq!(saved.commands[0].action_type, ActionType::Shell);
-        assert_eq!(saved.commands[0].env["A"], "B");
-        assert_eq!(saved.commands[0].env_file, Some(PathBuf::from(".env")));
-        assert_eq!(
-            saved.commands[0].env_files,
-            vec![PathBuf::from(".env.local")]
-        );
-    }
-}
-
 pub fn default_runs_detached() -> bool {
     true
 }

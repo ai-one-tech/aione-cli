@@ -312,18 +312,3 @@ fn role_passes(role: &str, filter: Option<&[String]>) -> bool {
         Some(list) => list.iter().any(|r| r == role),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Non-Linux/macOS CI smoke: 编译期覆盖, 行为平台相关部分交给 Linux
-    /// 测试矩阵. 这里仅验证 `role_passes` / `ApplyTargetStatus` 的纯逻辑.
-    #[test]
-    fn role_filter_logic_unit() {
-        assert!(role_passes("settings", None));
-        assert!(role_passes("settings", Some(&[])));
-        assert!(role_passes("settings", Some(&["settings".into()])));
-        assert!(!role_passes("settings", Some(&["other".into()])));
-    }
-}

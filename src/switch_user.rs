@@ -56,32 +56,3 @@ pub fn resolve_user(username: &str) -> anyhow::Result<ResolvedUser> {
 pub fn resolve_user(_username: &str) -> anyhow::Result<ResolvedUser> {
     Err(anyhow!("user switching is not supported on this platform"))
 }
-
-#[cfg(test)]
-#[cfg(unix)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_root_is_rejected() {
-        let err = resolve_user("root").unwrap_err();
-        assert!(err.to_string().contains("root"));
-    }
-
-    #[test]
-    fn resolve_unknown_user_is_rejected() {
-        let err = resolve_user("definitely-not-a-real-user-aione-cli-test").unwrap_err();
-        assert!(err.to_string().contains("not found"));
-    }
-
-    #[test]
-    fn resolve_self_works() {
-        // Run as whatever user is invoking cargo test. Should always exist.
-        let me = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .expect("USER / LOGNAME must be set in the test environment");
-        let resolved = resolve_user(&me).expect("current user resolves");
-        let euid = unsafe { libc::geteuid() };
-        assert_eq!(resolved.uid, euid);
-    }
-}

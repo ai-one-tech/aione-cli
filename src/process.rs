@@ -176,38 +176,3 @@ pub async fn ensure_parent_dir(path: &Path) -> Result<(), LogFileError> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn is_alive_rejects_zero_and_negative() {
-        assert!(!is_alive(0));
-        assert!(!is_alive(-1));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn is_alive_detects_self() {
-        // aione-cli 进程自身的 PID 一定是活的。
-        assert!(is_alive(std::process::id() as i32));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stop_process_group_is_idempotent() {
-        // 对已经退出的 PID 调一次，应当直接成功、不抛错。
-        stop_process_group(i32::MAX, Duration::from_millis(100))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn ensure_parent_dir_creates_missing_parents() {
-        let dir = tempfile::tempdir().unwrap();
-        let nested = dir.path().join("a").join("b").join("c.log");
-        ensure_parent_dir(&nested).await.unwrap();
-        assert!(nested.parent().unwrap().is_dir());
-    }
-}

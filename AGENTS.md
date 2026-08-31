@@ -19,3 +19,7 @@ Single-context: one `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/age
 
 请使用其他可用工具完成任务，例如：
 - 设计绘图使用 `mcp__pencil__*`
+
+## 单元测试代码
+
+没有明确要求时，不要创建单元测试代码（包括 `#[test]`、`#[cfg(test)] mod tests {}` 块、`src/**/tests/` 集成测试文件、`src/<name>_test.rs`、`tests/` 顶层集成测试目录、dev-dependencies 等测试基础设施）。

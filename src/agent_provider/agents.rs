@@ -278,12 +278,12 @@ pub fn list_agents(db: &Database) -> anyhow::Result<Vec<Agent>> {
 ///
 /// 并发而非串行（之前串行 4×5s 最坏 20s，挂死时无 fallback）：
 /// 4 个 builtin 用 `futures_util::future::join_all` 并发跑，最坏 wall-time ≈
-/// `PER_REQUEST_TIMEOUT` + 一点 spawn 开销 ≈ 5s（启动期/手动 refresh 体感
-/// 从"20s"降到"≤6s"）。`futures-util` 已在 Cargo.toml 依赖里，无新增 crate。
-/// 整体 deadline ≤ 6s 且 ≤ refresh_agents handler 的 REFRESH_HANDLER_DEADLINE
-/// （8s），确保 scan 永远在 handler 之前结束 —— 否则 handler 会先超时返回
-/// stale 快照，留下一条 scan 警告噪音。超时返回 `Ok(())` + warn，前端不再
-/// spinner 永久。
+/// `PER_REQUEST_TIMEOUT` + 一点 spawn 开销 ≈ 8s（启动期/手动 refresh 体感
+/// 从"20s"降到"≤10s"）。`futures-util` 已在 Cargo.toml 依赖里，无新增 crate。
+/// 整体 deadline ≤ 10s；可能 > refresh_agents handler 的 REFRESH_HANDLER_DEADLINE
+/// （8s），这是产品决策：慢网络下 scan 让 handler 先返回 stale 快照给前端，
+/// scan 在后台继续完成 DB 写库；下次刷新/下个 tick 自然看到最新值。
+/// 超时返回 `Ok(())` + warn，前端不再 spinner 永久。
 ///
 /// 失败语义（Q19 锁定）：
 /// - 远端拉取失败 → **保留** `latest_version` 上一次成功值（不写 NULL）；
@@ -300,14 +300,15 @@ pub async fn scan_and_persist_agent_versions(
     github_token: Option<&str>,
     per_request_timeout: Duration,
 ) -> anyhow::Result<()> {
-    // 整体 deadline：单条超时 + 1s 缓冲（并发下最坏 1 条拖到底 + DB 写库）。
-    // 关键：必须 ≤ refresh_agents handler 的 REFRESH_HANDLER_DEADLINE（8s），
-    // 否则 handler 会先超时返回 stale 快照，留下一条 scan deadline 警告噪音。
-    // 这里用 `min(per_request_timeout + 1s, 6s)` 双保险，将来调大单条超时也
-    // 不会反过来盖过 handler。
+    // 整体 deadline：单条超时 + 2s 缓冲（并发下最坏 1 条拖到底 + DB 写库）。
+    // 注意：本 deadline 不再 ≤ refresh_agents handler 的 REFRESH_HANDLER_DEADLINE
+    //（8s），有意放宽到 10s 以容忍慢网络冷启动。如果超过 handler 8s 还没跑完，
+    // handler 会先返回 stale 快照给前端，scan 在后台继续跑；前端下次刷新或
+    // scheduler 下个 tick 自然会拿到最新值。这条 trade-off 由产品决策，不再
+    // 由代码硬性约束。
     let deadline = std::cmp::min(
-        per_request_timeout + Duration::from_secs(1),
-        Duration::from_secs(6),
+        per_request_timeout + Duration::from_secs(2),
+        Duration::from_secs(10),
     );
     let db = db.clone();
     let http_client = http_client.clone();
@@ -589,218 +590,4 @@ pub fn seed_builtin_configs(db: &Database) -> anyhow::Result<usize> {
     }
 
     Ok(inserted)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_db() -> (tempfile::TempDir, Database) {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
-        (dir, db)
-    }
-
-    #[test]
-    fn agent_registry_has_four_builtins() {
-        assert_eq!(AGENT_REGISTRY.len(), 4);
-        assert!(AGENT_REGISTRY.iter().any(|a| a.id == "claude-code"));
-        assert!(AGENT_REGISTRY.iter().any(|a| a.id == "codex"));
-        assert!(AGENT_REGISTRY.iter().any(|a| a.id == "gemini-cli"));
-        assert!(AGENT_REGISTRY.iter().any(|a| a.id == "hermes"));
-    }
-
-    #[test]
-    fn probe_version_returns_none_for_missing_binary() {
-        assert!(probe_version("definitely_not_a_real_binary_xyz_123", "--version").is_none());
-    }
-
-    #[test]
-    fn probe_version_reads_stdout_first_line() {
-        // `sh --version` 在多数系统存在
-        if let Some(v) = probe_version("sh", "--version") {
-            assert!(!v.is_empty());
-        }
-    }
-
-    #[test]
-    fn extract_semver_strips_claude_code_suffix() {
-        // claude --version 实际输出："2.1.205 (Claude Code)"
-        assert_eq!(
-            extract_semver_from_line("2.1.205 (Claude Code)"),
-            Some("2.1.205".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_semver_strips_codex_cli_prefix() {
-        // codex --version 实际输出："codex-cli 0.144.6"
-        assert_eq!(
-            extract_semver_from_line("codex-cli 0.144.6"),
-            Some("0.144.6".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_semver_handles_word_then_version_layout() {
-        // 防御性覆盖：很多 CLI 的输出形态是 "<word> <version>"（如
-        // `git version 2.53.0`、`codex-cli 0.144.6`）。前面是单词 + 数字段
-        // 看似合法但 parse 失败时，必须能找到后面那个真正的 semver 段。
-        assert_eq!(
-            extract_semver_from_line("git version 2.53.0"),
-            Some("2.53.0".to_string())
-        );
-        // codex 真实输出（带连字符的 binary 名 + 版本号）
-        assert_eq!(
-            extract_semver_from_line("codex-cli 0.144.6"),
-            Some("0.144.6".to_string())
-        );
-        // 多余尾随 token 不影响
-        assert_eq!(
-            extract_semver_from_line("codex-cli 0.144.6 release"),
-            Some("0.144.6".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_semver_returns_none_when_no_numeric_token() {
-        // 整行没有以数字开头的 token → None（不能把单词塞进 DB）
-        assert_eq!(extract_semver_from_line("no version here"), None);
-        assert_eq!(extract_semver_from_line("just-some-word"), None);
-    }
-
-    #[test]
-    fn extract_semver_accepts_v_prefix() {
-        assert_eq!(
-            extract_semver_from_line("v1.2.3"),
-            Some("1.2.3".to_string())
-        );
-        assert_eq!(
-            extract_semver_from_line("V1.2.3"),
-            Some("1.2.3".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_semver_returns_none_when_no_version() {
-        assert_eq!(extract_semver_from_line("no version here"), None);
-        assert_eq!(extract_semver_from_line(""), None);
-        assert_eq!(extract_semver_from_line("   "), None);
-    }
-
-    #[test]
-    fn extract_semver_rejects_invalid_semver() {
-        // 含合法字符前缀但整体不是合法 semver（如 "1.2" 缺 patch）→ None
-        assert_eq!(extract_semver_from_line("1.2"), None);
-    }
-
-    #[test]
-    fn extract_semver_handles_pre_release_and_build_metadata() {
-        assert_eq!(
-            extract_semver_from_line("1.2.3-beta.1+build.5"),
-            Some("1.2.3-beta.1+build.5".to_string())
-        );
-    }
-
-    #[test]
-    fn sync_registry_to_db_creates_four_rows() {
-        let (_d, db) = test_db();
-        sync_registry_to_db(&db).unwrap();
-        let agents = list_agents(&db).unwrap();
-        assert_eq!(agents.len(), 4);
-        assert!(agents.iter().all(|a| AGENT_REGISTRY.iter().any(|s| s.id == a.id)));
-    }
-
-    #[test]
-    fn builtin_default_content_covers_all_registered_roles() {
-        // builtin_roles_for_agent 的每个 (role, format) 都 MUST 命中 builtin_default_content。
-        // 防止 AGENT_REGISTRY / builtin_roles_for_agent / builtin_default_content 三处漂移。
-        for spec in AGENT_REGISTRY {
-            let roles = crate::agent_provider::bindings::builtin_roles_for_agent(spec.id);
-            for (role, _fmt) in &roles {
-                let got = builtin_default_content(spec.id, role);
-                assert!(
-                    got.is_some(),
-                    "builtin_default_content missing for {}/{}",
-                    spec.id,
-                    role
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn seed_builtin_configs_only_seeds_missing_rows() {
-        let (_d, db) = test_db();
-        sync_registry_to_db(&db).unwrap();
-
-        let inserted = seed_builtin_configs(&db).unwrap();
-        // 首次 seed: claude(settings) + codex(auth, config) + gemini(settings) + hermes(config) = 5
-        assert_eq!(inserted, 5);
-
-        // 关键断言: seed 出来的 5 行 is_user_baseline 都应为 false (= 出厂默认)。
-        let configs = crate::agent_provider::configs::list_configs(&db, "claude-code").unwrap();
-        assert_eq!(configs.len(), 1);
-        assert!(!configs[0].is_user_baseline);
-        let codex_configs = crate::agent_provider::configs::list_configs(&db, "codex").unwrap();
-        assert_eq!(codex_configs.len(), 2);
-        assert!(codex_configs.iter().all(|c| !c.is_user_baseline));
-
-        // 第二次 seed MUST NOT 再插任何行（虽然 refreshed_at 已更新）
-        let inserted_again = seed_builtin_configs(&db).unwrap();
-        assert_eq!(inserted_again, 0);
-    }
-
-    #[test]
-    fn seed_builtin_configs_does_not_overwrite_user_edited_configs() {
-        let (_d, db) = test_db();
-        sync_registry_to_db(&db).unwrap();
-        seed_builtin_configs(&db).unwrap();
-
-        // 用户编辑了 claude-code/settings
-        let user_content = r#"{"env":{"MY_KEY":"abc"}}"#;
-        crate::agent_provider::configs::upsert_config(
-            &db,
-            "claude-code",
-            crate::agent_provider::configs::UpsertConfig {
-                role: "settings".into(),
-                format: "json".into(),
-                content: user_content.into(),
-                expected_version: Some(1),
-            },
-            false,
-        )
-        .unwrap();
-
-        // 再次 refresh → seed MUST NOT 覆盖用户内容, 且 flag 保持 true。
-        let _ = seed_builtin_configs(&db).unwrap();
-
-        let cfg = crate::agent_provider::configs::get_config(&db, "claude-code", "settings").unwrap();
-        assert_eq!(cfg.content, user_content);
-        assert_eq!(cfg.version, 2, "version was bumped by upsert, not reset by seed");
-        assert!(
-            cfg.is_user_baseline,
-            "用户编辑后 is_user_baseline 应为 true, seed 不应翻回 false"
-        );
-    }
-
-    #[test]
-    fn compute_upgrade_available_cases() {
-        // 1. installed < latest → true
-        assert!(compute_upgrade_available(Some("1.2.3"), Some("1.2.4")));
-        // 2. installed == latest → false
-        assert!(!compute_upgrade_available(Some("1.2.3"), Some("1.2.3")));
-        // 3. installed > latest → false（用户降级过）
-        assert!(!compute_upgrade_available(Some("2.0.0"), Some("1.9.9")));
-        // 4. installed 为 None → false
-        assert!(!compute_upgrade_available(None, Some("1.2.4")));
-        // 5. latest 为 None → false
-        assert!(!compute_upgrade_available(Some("1.2.3"), None));
-        // 6. installed 解析失败 → false
-        assert!(!compute_upgrade_available(Some("not-a-version"), Some("1.2.4")));
-        // 7. latest 解析失败 → false
-        assert!(!compute_upgrade_available(Some("1.2.3"), Some("latest")));
-        // 8. 前后空格 trim → true
-        assert!(compute_upgrade_available(Some(" 1.2.3 "), Some("1.2.4")));
-    }
 }

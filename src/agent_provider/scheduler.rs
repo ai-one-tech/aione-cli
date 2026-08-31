@@ -19,9 +19,9 @@ use tokio::time::MissedTickBehavior;
 
 /// 每小时一次（Q3 锁定）。
 pub const SCAN_INTERVAL: Duration = Duration::from_secs(3600);
-/// 单条远端拉取超时（Q15 锁定）。4 个 agent 串行各 5s，启动期最坏 20s
+/// 单条远端拉取超时（Q15 锁定）。4 个 agent 并发各 8s，启动期最坏 8s
 ///（含本地 probe 几乎瞬时）。
-pub const PER_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PER_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 /// 远端拉取用的 reqwest::Client 创建超时。reqwest::Client::builder() 没有
 /// 单独的 timeout 配置项；复用 PER_REQUEST_TIMEOUT 作为 Client 整体默认。
 pub const HTTP_CLIENT_TIMEOUT: Duration = PER_REQUEST_TIMEOUT;

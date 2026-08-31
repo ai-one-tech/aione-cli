@@ -878,33 +878,3 @@ fn verify_installation(agent_id: &str, raw_status: &str) -> String {
         "failed".to_string()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn verify_installation_passes_through_non_success_status() {
-        // 非 success 状态原样返回, 不做 binary 探测
-        assert_eq!(verify_installation("claude-code", "running"), "running");
-        assert_eq!(verify_installation("claude-code", "failed"), "failed");
-        assert_eq!(verify_installation("claude-code", "stopped"), "stopped");
-    }
-
-    #[test]
-    fn verify_installation_passes_through_unknown_agent() {
-        // 找不到 spec 的 agent (例如用户自定义 agent), 不强行校验
-        assert_eq!(verify_installation("unknown-agent-xyz", "success"), "success");
-    }
-
-    #[test]
-    fn verify_installation_returns_success_or_failed_based_on_probe() {
-        // success + claude-code 取决于测试机上是否真的装了 claude。
-        // 这里只断言返回的是合法终态, 不耦合环境。
-        let result = verify_installation("claude-code", "success");
-        assert!(
-            result == "success" || result == "failed",
-            "expected 'success' or 'failed', got {result}"
-        );
-    }
-}

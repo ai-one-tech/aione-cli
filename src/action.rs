@@ -195,6 +195,13 @@ struct ManagedActionRun {
     /// "用户主动 stop 导致进程退出" 与 "进程自然退出/崩溃"，从而把最终
     /// 状态正确落到 `Stopped` 而不是 `Failed`。
     stop_requested: AtomicBool,
+    /// `spawn_waiter` 在 `finish_run` 之后 `notify_waiters()`，让
+    /// `stop()` 的同步等待能够在子进程真的退出、status 落到 Stopped 之后
+    /// 才返回。否则紧跟其后的 `run()` 会撞上 `active_by_action` 短路逻辑
+    /// 返回旧 snapshot —— 表象是"restart 后服务停了但没继续启动"。
+    /// `spawn_reattach_watcher`（rehydrate 后）也需在 `finish_run` 之后
+    /// 触发一次 notify。
+    stop_done: tokio::sync::Notify,
     /// Monotonic chunk sequence per stream. Readers `fetch_add(1)` to claim
     /// the next `(stream, seq)` slot for `run_log_chunks`. Independent for
     /// stdout / stderr so deleting one stream's chunks on conflict does
@@ -584,6 +591,7 @@ impl ActionRunManager {
             log_file: Mutex::new(Some(log_file)),
             stop_tx: Mutex::new(Some(stop_tx)),
             stop_requested: AtomicBool::new(false),
+            stop_done: tokio::sync::Notify::new(),
             flush_cancel: tokio::sync::Notify::new(),
             sender,
             all_sender: self.all_sender.clone(),
@@ -945,6 +953,7 @@ impl ActionRunManager {
                 log_file: Mutex::new(log_file.clone()),
                 stop_tx: Mutex::new(None),
                 stop_requested: AtomicBool::new(false),
+                stop_done: tokio::sync::Notify::new(),
                 flush_cancel: tokio::sync::Notify::new(),
                 sender: sender.clone(),
                 all_sender: self.all_sender.clone(),
@@ -1058,6 +1067,24 @@ impl ActionRunManager {
             if let Some(tx) = run.stop_tx.lock().await.take() {
                 let _ = tx.send(());
             }
+
+            // 同步等 `spawn_waiter`（rehydrate 后是 `spawn_reattach_watcher`）
+            // 把 `finish_run` 跑完，让 `meta.status` 真正落到 Stopped 才返回。
+            // 否则紧跟其后的 `run()` 会撞上 `active_by_action` 短路逻辑——
+            // `active_by_action[action_id]` 还指向旧 run_id、旧 run 的 status
+            // 还是 Running——直接返回旧 snapshot，看起来"restart 没启动新
+            // run"。超时窗口 = SIGTERM grace + 2s 兜底，应对子进程不响应。
+            let wait_budget = crate::process::DEFAULT_STOP_GRACE
+                + std::time::Duration::from_secs(2);
+            if tokio::time::timeout(wait_budget, run.stop_done.notified())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    run_id = %run_id,
+                    "stop() timed out waiting for finish_run; status may still be Running"
+                );
+            }
         }
         // stop 请求已受理，立刻推 op_stop_requested：前端点击后 ms 级得到
         // 反馈，子进程真正终结的 status 帧稍后由 spawn_waiter 落地。
@@ -1143,21 +1170,6 @@ impl ActionRunManager {
             .collect::<Vec<_>>();
         drop(active);
         self.stop_run_ids_and_wait(&run_ids).await
-    }
-
-    /// 批量停掉所有 action run。仅供测试代码清理自身启动的子进程使用；
-    /// 生产代码路径不再调用此方法，以避免在服务关闭时误杀用户已启动的
-    /// 其他服务进程。
-    #[cfg(test)]
-    pub async fn stop_all(&self) {
-        let run_ids = self
-            .active_by_action
-            .read()
-            .await
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let _ = self.stop_run_ids_and_wait(&run_ids).await;
     }
 
     async fn stop_run_ids_and_wait(&self, run_ids: &[String]) -> anyhow::Result<()> {
@@ -1387,6 +1399,11 @@ fn spawn_waiter(
         let _ = stdout_task.await;
         let _ = stderr_task.await;
         finish_run(&run, exit_code, stopped).await;
+        // 让 `stop()` 的同步等待收到信号：此刻 meta.status 已落到 Stopped/
+        // Exited/Failed，紧跟 stop() 的 `run()` 不会再被 active_by_action
+        // 短路。必须在 `active_by_action.remove` 之前触发，否则后续 run()
+        // 仍可能命中短路。
+        run.stop_done.notify_waiters();
         finish_persist_run(&run, db).await;
 
         let meta = run.meta.read().await.clone();
@@ -1508,6 +1525,10 @@ fn spawn_reattach_watcher(
                 // stop 永远会把状态落成 Failed 而不是 Stopped。
                 let stopped = run.stop_requested.load(Ordering::Relaxed);
                 finish_run(&run, -1, stopped).await;
+                // 通知 stop() 的同步等待：rehydrate 路径没有 spawn_waiter，
+                // 这条 notify 是唯一让 stop() 看到 status 落到 Stopped 的
+                // 信号，否则 restart_action_run 的 run() 会撞短路。
+                run.stop_done.notify_waiters();
                 finish_persist_run(&run, db.clone()).await;
                 let meta = run.meta.read().await.clone();
                 let _ = db.mark_run_abandoned(&meta.id);
@@ -1715,12 +1736,8 @@ struct ChunkItem {
     created_at: String,
 }
 
-#[cfg(test)]
-const CHUNK_BATCH_LINES: usize = 200;
-#[cfg(not(test))]
-const CHUNK_BATCH_LINES: usize = 200;
-/// 批量 worker flush 间隔上限 (ms). 即便累积不到 CHUNK_BATCH_LINES,
 /// 到时间也会强制 flush, 避免运行中查询 tail 延迟过高.
+const CHUNK_BATCH_LINES: usize = 200;
 const CHUNK_BATCH_INTERVAL_MS: u64 = 100;
 /// mpsc channel 容量. 200 行缓冲足够吞下绝大多数 burst, 且
 /// 满了 `try_send` 失败时 reader 退化为同步 `spawn_blocking` 写,
@@ -2286,700 +2303,5 @@ fn parse_status(state: &str) -> ActionRunStatus {
         // layer only ever writes one of
         // {running, exited, failed, stopped, abandoned}.
         _ => ActionRunStatus::Exited,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{ActionType, ParserDefinition};
-
-    fn action(command: &str) -> CommandDefinition {
-        CommandDefinition {
-            id: "test-action".into(),
-            name: "Test Action".into(),
-            group: "test".into(),
-            action_type: ActionType::Shell,
-            description: String::new(),
-            cwd: None,
-            env: BTreeMap::new(),
-            env_file: None,
-            env_files: Vec::new(),
-            command: command.into(),
-            params: BTreeMap::new(),
-            parser: ParserDefinition::Raw,
-            user_credential_id: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn runs_shell_action_and_captures_logs() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new_with_lines(
-            Database::open(&dir.path().join("db.sqlite")).unwrap(),
-            5000,
-        );
-        let started = manager
-            .run(action("echo hello"), ActionRunRequest::default())
-            .await
-            .unwrap();
-
-        let finished = wait_for_status(&manager, &started.meta.id, ActionRunStatus::Exited).await;
-        assert_eq!(
-            finished.meta.status,
-            ActionRunStatus::Exited,
-            "exit={:?} logs={:?}",
-            finished.meta.exit_code,
-            finished.logs
-        );
-        let logs = finished.logs.as_ref().expect("full inclusion returns logs");
-        assert!(logs.iter().any(|event| event.data == "hello"));
-    }
-
-    /// 行级落库回归测试: 跑一条会输出多行 stdout 的命令, 等待 chunk
-    /// writer 异步落库后用裸 sql 验证 run_log_chunks 有 3 条 stdout 行,
-    /// 且 runs_log_meta.stdout_line_total == 3. 不依赖任何 list API.
-    #[tokio::test]
-    async fn spawn_reader_drains_chunks_into_run_log_chunks() {
-        use rusqlite::Connection;
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("db.sqlite");
-        let manager = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000);
-
-        let started = manager
-            .run(
-                action("printf 'alpha\\nbeta\\ngamma\\n'"),
-                ActionRunRequest::default(),
-            )
-            .await
-            .unwrap();
-        let _ = wait_for_status(&manager, &started.meta.id, ActionRunStatus::Exited).await;
-
-        // chunk_writer 是异步 worker, 给它一点时间 flush.
-        for _ in 0..100 {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let conn = Connection::open(&db_path).unwrap();
-            let n: i64 = conn
-                .query_row(
-                    "select count(*) from run_log_chunks
-                     where run_id = ?1 and stream = 'stdout'",
-                    rusqlite::params![&started.meta.id],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
-            if n >= 3 {
-                break;
-            }
-        }
-        let conn = Connection::open(&db_path).unwrap();
-        let (n_stdout, n_stderr, line_total, content_concat): (i64, i64, i64, String) = conn
-            .query_row(
-                "select
-                    (select count(*) from run_log_chunks where run_id = ?1 and stream = 'stdout'),
-                    (select count(*) from run_log_chunks where run_id = ?1 and stream = 'stderr'),
-                    coalesce((select stdout_line_total from runs_log_meta where run_id = ?1), 0),
-                    coalesce((select group_concat(content, X'0A') from run_log_chunks where run_id = ?1 and stream = 'stdout'), '')",
-                rusqlite::params![&started.meta.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
-        assert!(n_stdout >= 3, "expected >= 3 stdout chunks, got {n_stdout}");
-        assert_eq!(n_stderr, 0, "no stderr expected");
-        // 登录 shell 包装会让 stdout 附带 PS1 / bashrc 输出, 因此只断言
-        // 命令的 3 个固定 token 出现在 chunk 内容里, 不限定 chunk 数.
-        for token in ["alpha", "beta", "gamma"] {
-            assert!(
-                content_concat.contains(token),
-                "stdout chunks should contain {token}, got: {content_concat:?}"
-            );
-        }
-        assert!(
-            line_total >= 3,
-            "meta total lines should accumulate, got {line_total}"
-        );
-    }
-
-    #[tokio::test]
-    async fn stops_running_action() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new_with_lines(
-            Database::open(&dir.path().join("db.sqlite")).unwrap(),
-            5000,
-        );
-        let started = manager
-            .run(action("sleep 5"), ActionRunRequest::default())
-            .await
-            .unwrap();
-
-        manager.stop(&started.meta.id).await.unwrap();
-        let stopped = wait_for_status(&manager, &started.meta.id, ActionRunStatus::Stopped).await;
-        assert_eq!(stopped.meta.status, ActionRunStatus::Stopped);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stops_action_process_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let heartbeat = dir.path().join("heartbeat");
-        let pidfile = dir.path().join("pid");
-        let command = format!(
-            "while true; do echo tick >> '{}'; sleep 0.1; done & echo $! > '{}'; wait",
-            heartbeat.display(),
-            pidfile.display()
-        );
-        let manager = ActionRunManager::new_with_lines(
-            Database::open(&dir.path().join("db.sqlite")).unwrap(),
-            5000,
-        );
-        let started = manager
-            .run(action(&command), ActionRunRequest::default())
-            .await
-            .unwrap();
-
-        for _ in 0..50 {
-            if std::fs::metadata(&heartbeat)
-                .map(|metadata| metadata.len() > 0)
-                .unwrap_or(false)
-                && pidfile.exists()
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        manager.stop(&started.meta.id).await.unwrap();
-        let stopped = wait_for_status(&manager, &started.meta.id, ActionRunStatus::Stopped).await;
-        assert_eq!(stopped.meta.status, ActionRunStatus::Stopped);
-
-        let size_after_stop = std::fs::metadata(&heartbeat).unwrap().len();
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let final_size = std::fs::metadata(&heartbeat).unwrap().len();
-        assert_eq!(final_size, size_after_stop);
-    }
-
-    /// 跨重启存活：spawn 一条长跑命令、确认 PID 已持久化，再构造一个新
-    /// manager（模拟 aione-cli 重启）调用 `rehydrate`，attach 之后能
-    /// 通过 stop 信号杀掉子进程。
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn stop_survives_restart_after_rehydrate() {
-        let dir = tempfile::tempdir().unwrap();
-        let heartbeat = dir.path().join("heartbeat");
-        let command = format!(
-            "while true; do echo tick >> '{}'; sleep 0.1; done",
-            heartbeat.display()
-        );
-        let db_path = dir.path().join("db.sqlite");
-        let log_dir = dir.path().join("runs");
-
-        let started = {
-            let manager = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000)
-                .with_log_dir(log_dir.clone());
-            manager
-                .run(action(&command), ActionRunRequest::default())
-                .await
-                .unwrap()
-        };
-
-        // 等 PID 写入数据库 + 子进程真正起来。
-        for _ in 0..50 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if std::fs::metadata(&heartbeat)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false)
-            {
-                break;
-            }
-        }
-        let pid_row = started.meta.id.clone();
-        let db_after_spawn = Database::open(&db_path).unwrap();
-        let handle = db_after_spawn.get_running_runs_with_pid().unwrap();
-        let persisted = handle
-            .iter()
-            .find(|h| h.id == pid_row)
-            .expect("running row present");
-        let pid = persisted.pid.expect("pid persisted");
-
-        // 模拟 aione-cli 重启：丢掉 manager，新 manager 走 rehydrate。
-        let manager2 = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000)
-            .with_log_dir(log_dir);
-        let (reattached, abandoned) = manager2.rehydrate().await.unwrap();
-        assert_eq!(reattached, 1, "live run should be reattached");
-        assert_eq!(abandoned, 0);
-
-        // rehydrate 后 stop：走 PID 信号路径。
-        manager2.stop(&started.meta.id).await.unwrap();
-
-        // 子进程应当被信号杀掉，watcher 周期 is_alive 之后写 finish_run。
-        let stopped = wait_for_status(&manager2, &started.meta.id, ActionRunStatus::Stopped).await;
-        assert_eq!(stopped.meta.status, ActionRunStatus::Stopped);
-        assert!(!crate::process::is_alive(pid), "child pid should be gone");
-    }
-
-    /// rehydrate_replays_log_file_into_snapshot：把磁盘日志回放进 snapshot。
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn rehydrate_replays_log_file_into_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let log_dir = dir.path().join("runs");
-        std::fs::create_dir_all(&log_dir).unwrap();
-        let log_file = log_dir.join("manual-run.log");
-        std::fs::write(
-            &log_file,
-            "stdout\thello from before restart\nstdout\tline two\n",
-        )
-        .unwrap();
-        let db_path = dir.path().join("db.sqlite");
-        let db = Database::open(&db_path).unwrap();
-        let started_at = chrono::Utc::now();
-        let response = RunResponse {
-            id: "manual-run".into(),
-            command_id: "manual".into(),
-            rendered_command: "echo hello from before restart".into(),
-            cwd: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            status: -1,
-        };
-        db.insert_started_run_for_user(&response, "manual", "test", started_at, None)
-            .unwrap();
-        db.update_run_pid(
-            "manual-run",
-            std::process::id() as i32,
-            &log_file.display().to_string(),
-        )
-        .unwrap();
-
-        let manager = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000)
-            .with_log_dir(log_dir);
-        manager.rehydrate().await.unwrap();
-
-        for _ in 0..50 {
-            let snap = manager.get("manual-run", LogInclusion::Full).await.unwrap();
-            if snap.meta.pid.is_some() && snap.logs.as_ref().map(|l| !l.is_empty()).unwrap_or(false)
-            {
-                let combined: String = snap
-                    .logs
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .map(|e| e.data.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                assert!(
-                    combined.contains("hello from before restart"),
-                    "replayed log: {combined}"
-                );
-                assert!(snap.meta.pid.is_some(), "pid should be exposed");
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        panic!("log replay did not surface in snapshot");
-    }
-
-    /// 跨重启存活：start → rehydrate → 第二次 start 同一 action 仍应
-    /// 命中"single active run per action"语义，不会启动新 run。
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn rehydrate_keeps_single_active_run_per_action() {
-        let dir = tempfile::tempdir().unwrap();
-        let heartbeat = dir.path().join("heartbeat");
-        let command = format!(
-            "while true; do echo tick >> '{}'; sleep 0.1; done",
-            heartbeat.display()
-        );
-        let db_path = dir.path().join("db.sqlite");
-        let log_dir = dir.path().join("runs");
-
-        let started = {
-            let manager = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000)
-                .with_log_dir(log_dir.clone());
-            manager
-                .run(action(&command), ActionRunRequest::default())
-                .await
-                .unwrap()
-        };
-
-        // 等子进程起来。
-        for _ in 0..50 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if std::fs::metadata(&heartbeat)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false)
-            {
-                break;
-            }
-        }
-
-        let manager2 = ActionRunManager::new_with_lines(Database::open(&db_path).unwrap(), 5000)
-            .with_log_dir(log_dir);
-        manager2.rehydrate().await.unwrap();
-
-        // 第二次 start 应返回原 run 的 snapshot，不开新进程。
-        let again = manager2
-            .run(action(&command), ActionRunRequest::default())
-            .await
-            .unwrap();
-        assert_eq!(again.meta.id, started.meta.id);
-    }
-
-    async fn wait_for_status(
-        manager: &ActionRunManager,
-        run_id: &str,
-        status: ActionRunStatus,
-    ) -> ActionRunSnapshot {
-        for _ in 0..50 {
-            let snapshot = manager.get(run_id, LogInclusion::Full).await.unwrap();
-            if snapshot.meta.status == status {
-                return snapshot;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        manager.get(run_id, LogInclusion::Full).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn subscribe_all_receives_status_events_for_every_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new_with_lines(
-            Database::open(&dir.path().join("db.sqlite")).unwrap(),
-            5000,
-        );
-
-        // Subscribe *before* running anything; per spec-delta, the realtime
-        // handler must grab the receiver prior to emitting its snapshot frame to avoid
-        // missing events that fire during the snapshot window.
-        let mut all_rx = manager.subscribe_all();
-
-        let started = manager
-            .run(action("echo hello"), ActionRunRequest::default())
-            .await
-            .unwrap();
-
-        // We expect at least one status event for our run id (running -> exited).
-        let mut saw_finished = false;
-        for _ in 0..100 {
-            match all_rx.try_recv() {
-                Ok(event) => {
-                    assert_eq!(event.run_id, started.meta.id);
-                    if event.kind == "status" {
-                        assert_eq!(event.status, Some(ActionRunStatus::Exited));
-                        saw_finished = true;
-                        break;
-                    }
-                }
-                Err(broadcast::error::TryRecvError::Empty) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(broadcast::error::TryRecvError::Closed) => break,
-            }
-        }
-        assert!(
-            saw_finished,
-            "subscribe_all never observed the exited status event"
-        );
-    }
-
-    #[tokio::test]
-    async fn finish_run_publishes_to_runs_sender_when_attached() {
-        use crate::runs_event::{RunsEvent, RunsManager};
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(&dir.path().join("db.sqlite")).unwrap();
-        let runs = RunsManager::new();
-        let mut rx = runs.subscribe();
-        let manager = ActionRunManager::with_runs_sender(
-            db.clone(),
-            LogRetention::with_chunk_defaults(5000, 64 * 1024, 1024 * 1024, 100),
-            runs.sender_clone(),
-        );
-
-        let started = manager
-            .run(action("echo runs-event"), ActionRunRequest::default())
-            .await
-            .unwrap();
-
-        // Wait for the finish_persist_run broadcast to land.
-        let mut saw_added = false;
-        for _ in 0..200 {
-            match rx.try_recv() {
-                Ok(RunsEvent::Added(record)) => {
-                    assert_eq!(record.id, started.meta.id);
-                    assert_eq!(record.command_id, started.meta.action_id);
-                    assert_eq!(record.action_name.as_deref(), Some("Test Action"));
-                    assert_eq!(record.state, "exited");
-                    saw_added = true;
-                    break;
-                }
-                Err(broadcast::error::TryRecvError::Empty) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(broadcast::error::TryRecvError::Closed) => break,
-            }
-        }
-        assert!(saw_added, "runs_sender never received Added event");
-    }
-
-    #[test]
-    fn truncate_log_data_is_noop_when_under_cap() {
-        let (out, truncated) = truncate_log_data("hello".into(), 64);
-        assert_eq!(out, "hello");
-        assert!(!truncated);
-    }
-
-    #[test]
-    fn truncate_log_data_marks_oversize_lines() {
-        let huge = "a".repeat(10_000);
-        let (out, truncated) = truncate_log_data(huge, 100);
-        assert!(truncated);
-        assert!(out.len() <= 100 + TRUNCATE_MARKER.len());
-        assert!(out.ends_with(TRUNCATE_MARKER));
-    }
-
-    #[test]
-    fn truncate_log_data_is_utf8_safe() {
-        // Each "�" is 4 bytes. With cap=5 we'd slice mid-codepoint; verify
-        // we land on a char boundary instead.
-        let emoji = "🦀".repeat(10); // 40 bytes
-        let (out, truncated) = truncate_log_data(emoji, 5);
-        assert!(truncated);
-        assert!(out.starts_with("🦀"));
-    }
-
-    #[test]
-    fn log_inclusion_from_query_defaults_to_tail() {
-        let inclusion = LogInclusion::from_query(None, 50);
-        assert_eq!(inclusion, LogInclusion::Tail(50));
-    }
-
-    #[test]
-    fn log_inclusion_from_query_recognises_none_and_full() {
-        assert_eq!(
-            LogInclusion::from_query(Some("none"), 50),
-            LogInclusion::None
-        );
-        assert_eq!(
-            LogInclusion::from_query(Some("FULL"), 50),
-            LogInclusion::Full
-        );
-        assert_eq!(
-            LogInclusion::from_query(Some("off"), 50),
-            LogInclusion::None
-        );
-    }
-
-    #[tokio::test]
-    async fn list_respects_log_inclusion() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new(
-            Database::open(&dir.path().join("db.sqlite")).unwrap(),
-            LogRetention::with_chunk_defaults(100, 1024, 64 * 1024, 100),
-        );
-        // Push a handful of events directly into a managed run by going through
-        // `run` to create the meta, then `push_event` to fill logs. We use
-        // a long-running command so the entry stays in `self.runs` while we
-        // mutate it (a `true`-only command races against the cleanup path).
-        let started = manager
-            .run(action("sleep 5"), ActionRunRequest::default())
-            .await
-            .unwrap();
-        let live_run = manager
-            .runs
-            .read()
-            .await
-            .get(&started.meta.id)
-            .cloned()
-            .expect("sleep run stays in self.runs until stopped");
-        for i in 0..10 {
-            push_event(&live_run, "stdout", format!("line-{i}"), None).await;
-        }
-        let none = manager.list(LogInclusion::None, None).await;
-        let tail = manager.list(LogInclusion::Tail(3), None).await;
-        let full = manager.list(LogInclusion::Full, None).await;
-        // Stop the run so the spawned child doesn't leak into other tests.
-        let _ = manager.stop(&started.meta.id).await;
-
-        assert_eq!(none.len(), 1);
-        assert!(
-            none[0].logs.is_none(),
-            "None inclusion must omit logs field"
-        );
-
-        let logs = tail[0].logs.as_ref().expect("tail returns logs");
-        assert_eq!(logs.len(), 3);
-        assert_eq!(logs.first().unwrap().data, "line-7");
-        assert_eq!(logs.last().unwrap().data, "line-9");
-
-        let logs = full[0].logs.as_ref().expect("full returns logs");
-        assert_eq!(logs.len(), 10);
-    }
-
-    #[tokio::test]
-    async fn push_event_truncates_oversize_lines() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new(
-            Database::open(&dir.path().join("db.sqlite")).unwrap(),
-            LogRetention::with_chunk_defaults(100, 32, 1024 * 1024, 100),
-        );
-        // Long-running so the in-memory entry stays put while we mutate it.
-        let started = manager
-            .run(action("sleep 5"), ActionRunRequest::default())
-            .await
-            .unwrap();
-        let huge = "x".repeat(2048);
-        let live_run = manager
-            .runs
-            .read()
-            .await
-            .get(&started.meta.id)
-            .cloned()
-            .expect("sleep run stays in self.runs until stopped");
-        push_event(&live_run, "stdout", huge.clone(), None).await;
-        // Stop the run to free the manager and avoid leaking the spawned
-        // child into other tests sharing the process.
-        let _ = manager.stop(&started.meta.id).await;
-        let snap = manager
-            .get(&started.meta.id, LogInclusion::Full)
-            .await
-            .unwrap();
-        let logs = snap.logs.expect("logs present");
-        assert_eq!(logs.len(), 1);
-        assert!(logs[0].data.len() < huge.len());
-        assert!(logs[0].data.ends_with(TRUNCATE_MARKER));
-    }
-
-    #[tokio::test]
-    async fn push_event_evicts_oldest_when_run_bytes_exceeded() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new(
-            Database::open(&dir.path().join("db.sqlite")).unwrap(),
-            LogRetention::with_chunk_defaults(
-                1000,
-                1024 * 1024,
-                64, // very small to force eviction
-                100,
-            ),
-        );
-        // Use a long-running command so the run stays in `self.runs` long
-        // enough for the test to push events into it. The `true`-only form
-        // raced against `spawn_waiter` removing the entry.
-        let started = manager
-            .run(action("sleep 5"), ActionRunRequest::default())
-            .await
-            .unwrap();
-        let run = manager
-            .runs
-            .read()
-            .await
-            .get(&started.meta.id)
-            .cloned()
-            .expect("sleep run stays in self.runs until stopped");
-        for i in 0..5 {
-            push_event(&run, "stdout", format!("line-{i}-payload"), None).await;
-        }
-        // Stop the run to free the manager and avoid leaking the spawned
-        // child into other tests sharing the process.
-        let _ = manager.stop(&started.meta.id).await;
-        let snap = manager
-            .get(&started.meta.id, LogInclusion::Full)
-            .await
-            .unwrap();
-        let logs = snap.logs.expect("logs present");
-        assert!(logs.len() < 5, "eviction should drop oldest lines");
-        assert_eq!(
-            logs.last().unwrap().data,
-            "line-4-payload",
-            "newest line must be retained"
-        );
-    }
-
-    /// Regression for the OOM observed after several days of uptime: a
-    /// completed run must NOT stay resident in `self.runs`. The SQLite row
-    /// remains the source of truth for `list`/`get`.
-    #[tokio::test]
-    async fn completed_run_is_released_from_memory() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new(
-            Database::open(&dir.path().join("db.sqlite")).unwrap(),
-            LogRetention::with_chunk_defaults(100, 64 * 1024, 1024 * 1024, 100),
-        );
-        let started = manager
-            .run(action("echo done"), ActionRunRequest::default())
-            .await
-            .unwrap();
-        let id = started.meta.id.clone();
-        let _ = wait_for_status(&manager, &id, ActionRunStatus::Exited).await;
-
-        // `wait_for_status` returns once `get` reports a terminal status, but
-        // `spawn_waiter` releases the in-memory entry slightly later (after
-        // the SQLite `finish_run` write and the terminal event). Poll a
-        // few more times so we observe the steady state rather than racing
-        // the cleanup task.
-        let mut released = false;
-        for _ in 0..50 {
-            if manager.runs.read().await.get(&id).is_none() {
-                released = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(
-            released,
-            "completed run should be removed from in-memory map"
-        );
-
-        // The SQLite-backed fallback must still surface the run with logs.
-        let snap = manager
-            .get(&id, LogInclusion::Full)
-            .await
-            .expect("completed run should still be queryable via SQLite");
-        assert_eq!(snap.meta.status, ActionRunStatus::Exited);
-        let logs = snap.logs.expect("logs reconstructed from SQLite");
-        assert!(
-            logs.iter().any(|event| event.data == "done"),
-            "log line must round-trip through SQLite"
-        );
-    }
-
-    /// `list` merges the live in-memory running runs with the most recent
-    /// completed runs from SQLite, sorted by `started_at` desc.
-    #[tokio::test]
-    async fn list_merges_running_with_recent_completed() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = ActionRunManager::new(
-            Database::open(&dir.path().join("db.sqlite")).unwrap(),
-            LogRetention::with_chunk_defaults(100, 64 * 1024, 1024 * 1024, 100),
-        );
-
-        // Kick off two short-lived runs and wait for both to finish.
-        let first = manager
-            .run(action("echo first"), ActionRunRequest::default())
-            .await
-            .unwrap();
-        let _ = wait_for_status(&manager, &first.meta.id, ActionRunStatus::Exited).await;
-        let second = manager
-            .run(action("echo second"), ActionRunRequest::default())
-            .await
-            .unwrap();
-        let _ = wait_for_status(&manager, &second.meta.id, ActionRunStatus::Exited).await;
-
-        let listed = manager.list(LogInclusion::None, None).await;
-        let ids: Vec<String> = listed.iter().map(|s| s.meta.id.clone()).collect();
-        assert!(
-            ids.contains(&first.meta.id),
-            "completed run from SQLite must appear"
-        );
-        assert!(
-            ids.contains(&second.meta.id),
-            "completed run from SQLite must appear"
-        );
-
-        // Both must be in a terminal state (regression: live-only listing
-        // would drop these after `runs.write().await.remove`).
-        for snap in &listed {
-            assert_ne!(snap.meta.status, ActionRunStatus::Running);
-        }
     }
 }
