@@ -19,7 +19,7 @@ import { UserMultiSelect } from './UserMultiSelect'
 import { RenderedPreview } from './RenderedPreview'
 import { supportedProtocols } from './ProvidersPanel'
 import { AgentConfigEditor } from './AgentConfigEditor'
-import type { Agent, Provider, RenderedFile } from './types'
+import type { Agent, Protocol, Provider, RenderedFile } from './types'
 
 interface Props {
   open: boolean
@@ -46,7 +46,23 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
   // `id === "official:" + agentId` 即可精准命中. 这样:
   // - "设置 Claude Code" 只看到 "★ Claude Code Official"
   // - "设置 Codex" 只看到 "★ Codex Official", 不会被其它 agent 的官方混淆.
+  //
+  // 自建 provider (custom) 按当前 agent 调用的协议过滤, 避免出现"选了
+  // anthropic provider 给 codex 用"这类协议不匹配的脏状态. 协议映射:
+  //   claude-code → anthropic
+  //   gemini-cli  → gemini
+  //   codex/hermes → openai
+  // 用 `supportedProtocols` 兜底读取, 保证缓存里旧 schema 对象也不会让过滤崩.
+  // 当 agentId 拿不到 / agent 不在映射表里时, custom 不过滤 (保持原行为,
+  // 避免未知场景把可用 provider 全部隐藏).
+  const ALLOWED_PROTOCOLS_BY_AGENT: Record<string, Protocol[]> = {
+    'claude-code': ['anthropic'],
+    'gemini-cli': ['gemini'],
+    codex: ['openai'],
+    hermes: ['openai'],
+  }
   const sortedProviders = useMemo(() => {
+    const allowed = agentId ? ALLOWED_PROTOCOLS_BY_AGENT[agentId] : undefined
     const officials: Provider[] = []
     const customs: Provider[] = []
     for (const p of providers) {
@@ -56,7 +72,15 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
         }
         continue
       }
-      customs.push(p)
+      // 未知 agent / 拿不到 agentId 时, 不强行过滤 (兜底保留所有 custom)
+      if (!allowed) {
+        customs.push(p)
+        continue
+      }
+      const protocols = supportedProtocols(p)
+      if (protocols.some((proto) => allowed.includes(proto))) {
+        customs.push(p)
+      }
     }
     return [...officials, ...customs]
   }, [providers, agentId])
