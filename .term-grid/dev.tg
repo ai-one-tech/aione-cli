@@ -2,6 +2,9 @@ cells:
   - borderColor: "#22c55e"
     command:
       default: >-
+        export RUST_LOG="aione_cli=debug"
+
+
         curl -fsSL https://static.ai-one.org/scripts/kill-process.sh  | bash -s
         -- --port 37891
 
