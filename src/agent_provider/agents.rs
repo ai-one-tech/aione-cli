@@ -212,6 +212,30 @@ pub fn compute_upgrade_available(installed: Option<&str>, latest: Option<&str>) 
     iv < lv
 }
 
+/// 写 `ap_agents.installed_version` 单列：在 install/upgrade 完成的 SSE handler
+/// 里把探测到的真实 binary 版本同步到 DB，避免前端「已安装」一栏在弹窗关闭后
+/// 仍显示旧版本。
+///
+/// 只动 `installed_version` 这一列 —— `latest_version` / `latest_version_checked_at`
+/// / `upgrade_available` 由 `scan_one_agent` 或 scheduler tick 负责，本 helper 不参与。
+///
+/// - `Some(v)`：探测到合法 semver（"0.151.0" 这种字符串），写库；前端刷新后即可看到。
+/// - `None`：探测失败（binary 不存在 / 退出码非 0 / 输出无合法 semver），写 NULL；
+///   前端走"未安装"分支，避免「已安装：X.Y.Z」+ 实际 binary 不存在的僵尸状态。
+///
+/// 同步阻塞 SQL（参考同模块 `mark_finished` / `sync_registry_to_db` 风格）。
+pub fn persist_installed_version(
+    db: &Database,
+    agent_id: &str,
+    version: Option<&str>,
+) -> anyhow::Result<()> {
+    db.conn()?.execute(
+        "update ap_agents set installed_version = ?2 where id = ?1",
+        rusqlite::params![agent_id, version],
+    )?;
+    Ok(())
+}
+
 /// 根据 agent_id 在内置注册表里查 spec。找不到返回 None。
 /// 公开后给 api.rs 的 SSE handler 做「install 进程退出后再 probe 一次」用。
 pub fn spec_for(agent_id: &str) -> Option<&'static AgentSpec> {

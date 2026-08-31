@@ -6,6 +6,7 @@
 use crate::action::ActionRunStatus;
 use crate::agent_provider;
 use crate::api::AppState;
+use crate::db::Database;
 use axum::{
     extract::{Path, State},
     response::sse::{Event, KeepAlive, Sse},
@@ -726,7 +727,7 @@ async fn stream_installation_logs(
             Err(_) => "running".to_string(),
         };
         // 终态时做一次 binary --version 校验，避免 install 命令是空跑/伪退出
-        let initial_status = verify_installation(&installation.agent_id, &initial_status);
+        let initial_status = verify_installation(&db, &installation.agent_id, &initial_status);
         yield Ok::<_, axum::Error>(Event::default()
             .event("snapshot")
             .data(serde_json::json!({
@@ -765,7 +766,7 @@ async fn stream_installation_logs(
 
                     if let Some(new_status) = evt.status {
                         let new_status_str =
-                            verify_installation(&installation.agent_id, status_to_ap_status(&new_status));
+                            verify_installation(&db, &installation.agent_id, status_to_ap_status(&new_status));
                         if new_status_str != current_status {
                             current_status = new_status_str.clone();
                             yield Ok::<_, axum::Error>(Event::default()
@@ -794,6 +795,7 @@ async fn stream_installation_logs(
                     // service restart / cleaned buses).
                     if let Ok(Some(record)) = db.get_run(&action_run_id) {
                         let new_status = verify_installation(
+                            &db,
                             &installation.agent_id,
                             status_to_ap_status(&status_from_state(&record.state)),
                         );
@@ -854,11 +856,17 @@ fn is_ap_status_terminal(s: &str) -> bool {
     matches!(s, "success" | "failed" | "stopped")
 }
 
-/// 进程退出成功 (`Exited` → "success") 时, 探测一下 binary 确认真实可执行。
-/// 返回值就是要推给前端的 status: 探测成功保留 "success"；探测失败降级为 "failed"。
+/// 进程退出成功 (`Exited` → "success") 时, 探测一下 binary 确认真实可执行，
+/// 并把探测到的真实 version 同步到 `ap_agents.installed_version`。
 ///
-/// 对于找不到 spec 的 agent (例如用户自定义 agent), 或者非 success 状态, 原样返回。
-fn verify_installation(agent_id: &str, raw_status: &str) -> String {
+/// 返回值就是要推给前端的 status: 探测成功保留 "success"；探测失败降级为 "failed"，
+/// 并把 DB 里的 `installed_version` 清空（避免「已安装：X.Y.Z」+ 实际 binary 不可用
+/// 的僵尸状态）。非 success 的 raw_status（如 install 进程真失败退出）原样返回，
+/// 不动 `installed_version`（保留上次值，failed install 不该擦掉旧版本记录）。
+///
+/// 对于找不到 spec 的 agent (例如用户自定义 agent), 或者非 success 状态, 原样返回
+/// 也不写库（custom agent 没有 builtin spec，verify_installation 不适用）。
+fn verify_installation(db: &Database, agent_id: &str, raw_status: &str) -> String {
     if raw_status != "success" {
         return raw_status.to_string();
     }
@@ -867,14 +875,37 @@ fn verify_installation(agent_id: &str, raw_status: &str) -> String {
     };
     // 内置 agent 的 version_arg 当前统一是 "--version" (见 sync_registry_to_db);
     // 后续如果 spec 加了 version_arg 字段, 改成 spec.version_arg 即可
-    if agent_provider::agents::probe_version(spec.binary_name, "--version").is_some() {
-        raw_status.to_string()
-    } else {
-        tracing::warn!(
-            agent_id = %agent_id,
-            binary = %spec.binary_name,
-            "install 进程退出 0 但 binary --version 探测失败, 标记为 failed"
-        );
-        "failed".to_string()
+    match agent_provider::agents::probe_version(spec.binary_name, "--version") {
+        Some(version) => {
+            if let Err(e) =
+                agent_provider::agents::persist_installed_version(db, agent_id, Some(&version))
+            {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %e,
+                    "verify_installation: persist installed_version failed"
+                );
+            }
+            raw_status.to_string()
+        }
+        None => {
+            tracing::warn!(
+                agent_id = %agent_id,
+                binary = %spec.binary_name,
+                "install 进程退出 0 但 binary --version 探测失败, 标记为 failed"
+            );
+            // 探测不到时清空 DB 里的 installed_version，让前端立刻回到「未安装」
+            // 状态，而不是继续显示上次的版本号（实际 binary 此刻不可用）。
+            if let Err(e) =
+                agent_provider::agents::persist_installed_version(db, agent_id, None)
+            {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %e,
+                    "verify_installation: clear installed_version failed"
+                );
+            }
+            "failed".to_string()
+        }
     }
 }
