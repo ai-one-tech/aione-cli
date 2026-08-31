@@ -142,6 +142,7 @@
       "noProviders": "请先在「LLM 提供商」中添加服务商",
       "roles": "配置文件",
       "previewToggle": "预览生成内容",
+      "previewHint": "由后端实时渲染，保存基线/切换服务商后自动同步，与最终写入磁盘内容一致",
       "users": {
         "title": "目标用户",
         "selectAll": "全选",
@@ -159,7 +160,8 @@
         "missingProviderModel": "请先选择服务商和模型，再预览生成内容",
         "errorTitle": "预览失败",
         "pathTemplate": "实际写入：<HOME>/{path}",
-        "noContent": "（空）"
+        "noContent": "（空）",
+        "refresh": "刷新预览"
       },
       "overwriteWarning": "将写入 {total} 个文件，部分可能覆盖现有内容；写错可在「备份历史」恢复",
       "apply": {

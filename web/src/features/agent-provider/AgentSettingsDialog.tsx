@@ -80,12 +80,16 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
   // 表单状态
   const [providerId, setProviderId] = useState('')
   const [modelId, setModelId] = useState('')
+  // apply 时真正需要写入的角色集合；预览不再挑 role (全部一次渲染),
+  // 但 apply 走的是同一份 role 列表, 所以这里仍要存它。
   const [roles, setRoles] = useState<string[]>([])
   const [selectedUsers, setSelectedUsers] = useState<string[]>([])
   const [previewFiles, setPreviewFiles] = useState<RenderedFile[]>([])
-  // 默认折叠预览 — 弹窗常态不再展示与 AgentConfigEditor 重复的 settings.json 内容;
-  // 真正想看"切换服务商后落盘长什么样"时,在"模型映射"段下方的"预览生成内容"按钮展开.
-  const [showPreview, setShowPreview] = useState(false)
+  // 手动刷新计数器 — 每次 RenderedPreview 标题行的刷新按钮被点击,
+  // 我们只是 bump 这个数字, 让下方"依赖项变化触发预览"的 useEffect
+  // 再跑一次。这样保证自动 + 手动两条路径走的是同一份 mutateAsync 调用,
+  // 不会出现"按钮走的代码路径和 effect 走的代码路径不一致"。
+  const [refreshSeq, setRefreshSeq] = useState(0)
 
   const previewMut = usePreviewBinding(agentId ?? '')
   const applyMut = useMultiUserApply(agentId ?? '')
@@ -117,7 +121,6 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     setRoles([])
     setSelectedUsers([])
     setPreviewFiles([])
-    setShowPreview(false)
     previewMut.reset()
     applyMut.reset()
   }, [open, agentId, binding])
@@ -141,10 +144,23 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [providerId])
 
-  // 任意 (providerId, modelId, roles) 变化触发预览
+  // 任意 (providerId, modelId, baseline configs) 变化触发预览。
+  // configs.content_hash 进依赖是关键 —— 用户在 AgentConfigEditor 里
+  // 「保存」一份新的基线后,DB 行 content_hash 会变 → 这里重新调 preview,
+  // 保证预览和最终写入磁盘的内容来自同一条后端 render 路径 (applies 落地
+  // 与 preview 走的是同一份 render_for_apply / render_configs 逻辑)。
+  //
+  // refreshSeq 进依赖: RenderedPreview 顶部"刷新"按钮只是 bump 这个
+  // 数字,让本 effect 再跑一次。两条路径 (自动 + 手动) 走的是同一份
+  // mutateAsync 调用,保证行为一致。
+  //
+  // roles 不再参与预览 — RenderedPreview 默认一次性渲染全部 configs。
+  // 传 `roles: null` 给后端 = 渲染该 agent 的所有角色, 与 preview API
+  // 文档 (PreviewRequest.roles: Option<Vec<String>>) 的语义一致。
+  const configsHash = configs.map((c) => `${c.role}:${c.content_hash}`).join('|')
   useEffect(() => {
     if (!open || !agentId) return
-    if (!providerId || roles.length === 0) {
+    if (!providerId) {
       setPreviewFiles([])
       return
     }
@@ -158,7 +174,7 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
       .mutateAsync({
         provider_id: providerId,
         default_model_id: modelId || 'official-default',
-        roles,
+        roles: null,
       })
       .then((files) => {
         if (!cancelled) setPreviewFiles(files)
@@ -170,7 +186,7 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, agentId, providerId, modelId, JSON.stringify(roles), isOfficialSelected])
+  }, [open, agentId, providerId, modelId, isOfficialSelected, configsHash, refreshSeq])
 
   const title = useMemo(() => {
     if (!agent) return t('agentProvider.settings.button')
@@ -388,45 +404,27 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
           </CollapsibleSection>
         )}
 
-        {/* 预览生成内容:从弹窗 footer 移到"模型映射"段下一行,与 mappings
-            保持同一可折叠 segment 风格;点击后在按钮下方展开 RenderedPreview。
-            内容、role 勾选仍由原有 effect 持续维护,折叠只影响可见性。 */}
+        {/* 预览生成内容:常驻显示,与"模型映射"段并列。预览内容由后端
+            preview endpoint 渲染 (与 apply 落盘走同一 render 路径), 上方
+            服务商 / 模型 / 基线配置任意变化都会自动重新生成。 */}
         <div className="border-t pt-3">
-          <Button
-            variant="ghost"
-            onClick={() => {
-              // 折叠 → 展开需要先满足 canPreview;否则发 toast 提示,
-              // 不展开 RenderedPreview (避免无意义的"请选择服务商和模型"
-              // 占位条在弹窗里持续占位).
-              if (!showPreview && !canPreview) {
-                pushToast('error', t('agentProvider.settings.preview.missingProviderModel'))
-                return
-              }
-              setShowPreview((v) => !v)
-            }}
-            aria-expanded={showPreview}
-          >
-            {t('agentProvider.settings.previewToggle')}
-            {showPreview ? (
-              <ChevronDown className="ml-1 h-4 w-4" />
-            ) : (
-              <ChevronRight className="ml-1 h-4 w-4" />
-            )}
-          </Button>
-          {showPreview && (
-            <div className="mt-2">
-              <RenderedPreview
-                agentId={agentId ?? ''}
-                providerId={providerId}
-                defaultModelId={modelId}
-                roles={roles}
-                onRolesChange={setRoles}
-                files={previewFiles}
-                loading={previewMut.isPending}
-                error={previewMut.error as Error | null}
-              />
-            </div>
-          )}
+          <div className="mb-2 flex items-center gap-2">
+            <span className="text-sm font-medium">
+              {t('agentProvider.settings.previewToggle')}
+            </span>
+            <span className="text-xs text-muted-foreground">
+              {t('agentProvider.settings.previewHint')}
+            </span>
+          </div>
+          <RenderedPreview
+            providerId={providerId}
+            defaultModelId={modelId}
+            configs={configs}
+            files={previewFiles}
+            loading={previewMut.isPending}
+            error={previewMut.error as Error | null}
+            onRefresh={() => setRefreshSeq((n) => n + 1)}
+          />
         </div>
       </div>
     </Dialog>
