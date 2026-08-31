@@ -161,7 +161,6 @@ pub enum PathAction {
 /// `rendered_files`。
 pub struct RenderedForApply {
     pub content: String,
-    pub format: ConfigFormat,
     pub action: PathAction,
 }
 
@@ -204,7 +203,6 @@ pub fn render_for_apply(
                     .ok()?;
                     return Some(RenderedForApply {
                         content: merged,
-                        format: ConfigFormat::Json,
                         action: PathAction::Write,
                     });
                 }
@@ -216,7 +214,6 @@ pub fn render_for_apply(
             ctx.insert("MODEL", resolved_model);
             Some(RenderedForApply {
                 content: render(&cfg.content, &ctx),
-                format: cfg.format.clone(),
                 action: PathAction::Write,
             })
         }
@@ -240,7 +237,6 @@ pub fn render_for_apply(
                         .ok()?;
                         return Some(RenderedForApply {
                             content: merged,
-                            format: ConfigFormat::Json,
                             action: PathAction::Write,
                         });
                     }
@@ -249,13 +245,11 @@ pub fn render_for_apply(
                 // merge 路径未覆盖 → 直接用官方字面量 (旧行为)。
                 Some(RenderedForApply {
                     content: default_content,
-                    format,
                     action: PathAction::Write,
                 })
             }
             OfficialRender::Delete => Some(RenderedForApply {
                 content: String::new(),
-                format: cfg.format.clone(),
                 action: PathAction::Delete,
             }),
             OfficialRender::Unsupported => None,

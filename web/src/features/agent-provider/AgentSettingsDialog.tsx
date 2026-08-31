@@ -20,7 +20,7 @@ import { RenderedPreview } from './RenderedPreview'
 import { supportedProtocols } from './ProvidersPanel'
 import { AgentConfigEditor } from './AgentConfigEditor'
 import { AgentMappingsEditor } from './AgentMappingsEditor'
-import type { Agent, MultiApplyResult, Provider, RenderedFile } from './types'
+import type { Agent, Provider, RenderedFile } from './types'
 
 interface Props {
   open: boolean
@@ -83,10 +83,8 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
   const [roles, setRoles] = useState<string[]>([])
   const [selectedUsers, setSelectedUsers] = useState<string[]>([])
   const [previewFiles, setPreviewFiles] = useState<RenderedFile[]>([])
-  const [applyResult, setApplyResult] = useState<MultiApplyResult | null>(null)
-  const [showErrors, setShowErrors] = useState(false)
   // 默认折叠预览 — 弹窗常态不再展示与 AgentConfigEditor 重复的 settings.json 内容;
-  // 真正想看"切换服务商后落盘长什么样"时点 footer 的"预览"按钮展开.
+  // 真正想看"切换服务商后落盘长什么样"时,在"模型映射"段下方的"预览生成内容"按钮展开.
   const [showPreview, setShowPreview] = useState(false)
 
   const previewMut = usePreviewBinding(agentId ?? '')
@@ -101,21 +99,28 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
   )
   const isOfficialSelected = (selectedProvider?.kind ?? 'custom') === 'official'
 
-  // open 切换 + agentId 切换 → 重置所有表单状态
+  // open 切换 + agentId 切换 → 重置所有表单状态。
+  //
+  // 必须等 binding 异步回来再初始化 providerId/modelId —— 否则 mount 瞬间
+  // binding 是 undefined, state 被错误地设成空字符串; 等 react-query 数据
+  // 回来时 effect 依赖 (只 [open, agentId]) 没变又不重跑, 用户点 Apply 后
+  // 下次打开弹窗仍然看不到上次选的 provider/model。
+  //
+  // binding 进依赖后, apply 成功 useMultiUserApply 会 invalidate 它, 引用
+  // 变 → effect 重跑 → 把 provider/model 重新初始化为后端最新值。关闭弹窗
+  // 走 onClose → open=false → 这里早 return, 不会污染草稿。
   useEffect(() => {
     if (!open) return
-    setProviderId(binding?.provider_id ?? '')
-    setModelId(binding?.default_model_id ?? '')
+    if (!binding) return
+    setProviderId(binding.provider_id)
+    setModelId(binding.default_model_id)
     setRoles([])
     setSelectedUsers([])
     setPreviewFiles([])
-    setApplyResult(null)
-    setShowErrors(false)
     setShowPreview(false)
     previewMut.reset()
     applyMut.reset()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, agentId])
+  }, [open, agentId, binding])
 
   // configs 加载后默认勾选所有 role
   useEffect(() => {
@@ -194,31 +199,75 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
 
   async function handleApply() {
     if (!agentId) return
-    setApplyResult(null)
-    setShowErrors(false)
-    const result = await applyMut.mutateAsync({
-      provider_id: providerId,
-      // 官方 provider 后端 apply 路径会用官方渲染策略, 与 default_model
-      // 无关 —— 但 schema 仍要求非空, 传占位串以满足类型.
-      default_model_id: modelId || 'official-default',
-      roles,
-      usernames: selectedUsers,
-    })
-    setApplyResult(result)
-  }
-
-  function dismissResult() {
-    setApplyResult(null)
-    onClose()
+    try {
+      const result = await applyMut.mutateAsync({
+        provider_id: providerId,
+        // 官方 provider 后端 apply 路径会用官方渲染策略, 与 default_model
+        // 无关 —— 但 schema 仍要求非空, 传占位串以满足类型.
+        default_model_id: modelId || 'official-default',
+        roles,
+        usernames: selectedUsers,
+      })
+      const successCount = result.per_target.filter((t) => t.status === 'ok').length
+      const failureCount = result.per_target.filter((t) => t.status === 'err').length
+      const firstError = result.per_target.find((t) => t.status === 'err')?.error ?? ''
+      if (failureCount === 0) {
+        pushToast(
+          'success',
+          t('agentProvider.settings.apply.toastSuccess', { n: successCount }),
+        )
+      } else if (successCount === 0) {
+        pushToast(
+          'error',
+          t('agentProvider.settings.apply.toastFailureOnly', {
+            n: failureCount,
+            error: firstError,
+          }),
+        )
+      } else {
+        pushToast(
+          'error',
+          t('agentProvider.settings.apply.toastPartial', {
+            success: successCount,
+            failure: failureCount,
+            error: firstError,
+          }),
+        )
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      pushToast('error', t('agentProvider.settings.apply.toastFailed', { error: msg }))
+    }
   }
 
   if (!open) return null
 
-  const successCount = applyResult?.per_target.filter((t) => t.status === 'ok').length ?? 0
-  const failureCount = applyResult?.per_target.filter((t) => t.status === 'err').length ?? 0
-
   return (
-    <Dialog open={open} title={title} onClose={onClose} className="max-w-3xl">
+    <Dialog
+      open={open}
+      title={title}
+      onClose={onClose}
+      className="max-w-3xl"
+      footer={
+        // footer slot 让"取消 / 应用x个用户"始终固定在弹窗底部,
+        // 内容滚动时按钮行不被一起滚走 —— 用户在长配置弹窗里始终能
+        // 看到这两个操作按钮。Dialog 已用 flex / items-center /
+        // justify-end / gap-2 包了一层,这里用 Fragment 直传按钮即可,
+        // 与 SettingsDialog / BackupsPanel 风格一致。
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={applyMut.isPending}>
+            {t('agentProvider.settings.cancel')}
+          </Button>
+          <Button onClick={handleApply} disabled={!canApply}>
+            {applyMut.isPending
+              ? t('agentProvider.settings.apply.running')
+              : isOfficialSelected
+                ? t('agentProvider.providers.apply.official', { name: selectedProvider?.name ?? '' })
+                : t('agentProvider.settings.apply.button').replace('{n}', String(selectedUsers.length))}
+          </Button>
+        </>
+      }
+    >
       <div className="space-y-4">
         {unsupportedPlatform && (
           <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-sm text-destructive">
@@ -305,23 +354,6 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
           </label>
         </div>
 
-        {/* RenderedPreview 默认折叠 — 与 AgentConfigEditor 显示同一份
-            settings.json 内容,常态下隐藏避免重复;只在 footer 点 "预览"
-            按钮后才展开供校对. 预览内容、role 勾选仍由原有 effect 持续
-            维护,折叠只影响可见性. */}
-        {showPreview && (
-          <RenderedPreview
-            agentId={agentId ?? ''}
-            providerId={providerId}
-            defaultModelId={modelId}
-            roles={roles}
-            onRolesChange={setRoles}
-            files={previewFiles}
-            loading={previewMut.isPending}
-            error={previewMut.error as Error | null}
-          />
-        )}
-
         <div className="border-t pt-3">
           <UserMultiSelect
             credentials={credentials}
@@ -356,99 +388,44 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
           </CollapsibleSection>
         )}
 
-        {applyMut.error instanceof Error && (
-          <p className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-sm text-destructive">
-            {applyMut.error.message}
-          </p>
-        )}
-
-        {applyResult && (
-          <div className="space-y-2 rounded-md border bg-muted/30 p-3 text-sm">
-            <div className="font-medium">{t('agentProvider.settings.apply.resultTitle')}</div>
-            <div className="flex gap-4 text-xs">
-              <span className="text-emerald-600">
-                ✓ {t('agentProvider.settings.apply.successCount').replace('{n}', String(successCount))}
-              </span>
-              <span className="text-destructive">
-                ✗ {t('agentProvider.settings.apply.failureCount').replace('{n}', String(failureCount))}
-              </span>
-            </div>
-            {failureCount > 0 && (
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setShowErrors((v) => !v)}
-                  className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
-                >
-                  {showErrors ? (
-                    <ChevronDown className="h-3 w-3" />
-                  ) : (
-                    <ChevronRight className="h-3 w-3" />
-                  )}
-                  {showErrors
-                    ? t('agentProvider.settings.apply.hideErrors')
-                    : t('agentProvider.settings.apply.showErrors')}
-                </button>
-                {showErrors && (
-                  <ul className="mt-1 space-y-1 text-xs">
-                    {applyResult.per_target
-                      .filter((p) => p.status === 'err')
-                      .map((p) => (
-                        <li key={`${p.username}-${p.role}`} className="text-destructive">
-                          [{p.username} / {p.role}] {p.error ?? ''}
-                        </li>
-                      ))}
-                  </ul>
-                )}
-              </div>
+        {/* 预览生成内容:从弹窗 footer 移到"模型映射"段下一行,与 mappings
+            保持同一可折叠 segment 风格;点击后在按钮下方展开 RenderedPreview。
+            内容、role 勾选仍由原有 effect 持续维护,折叠只影响可见性。 */}
+        <div className="border-t pt-3">
+          <Button
+            variant="ghost"
+            onClick={() => {
+              // 折叠 → 展开需要先满足 canPreview;否则发 toast 提示,
+              // 不展开 RenderedPreview (避免无意义的"请选择服务商和模型"
+              // 占位条在弹窗里持续占位).
+              if (!showPreview && !canPreview) {
+                pushToast('error', t('agentProvider.settings.preview.missingProviderModel'))
+                return
+              }
+              setShowPreview((v) => !v)
+            }}
+            aria-expanded={showPreview}
+          >
+            {t('agentProvider.settings.previewToggle')}
+            {showPreview ? (
+              <ChevronDown className="ml-1 h-4 w-4" />
+            ) : (
+              <ChevronRight className="ml-1 h-4 w-4" />
             )}
-          </div>
-        )}
-      </div>
-
-      <div className="mt-4 flex items-center justify-between gap-2 border-t pt-3">
-        {/* 左下角:展开/收起 RenderedPreview;与右下"应用"按钮同行。折叠时
-            不渲染面板,避免弹窗与 AgentConfigEditor 重复展示 settings.json. */}
-        <Button
-          variant="ghost"
-          onClick={() => {
-            // 折叠 → 展开需要先满足 canPreview;否则发 toast 提示,
-            // 不展开 RenderedPreview (避免无意义的"请选择服务商和模型"
-            // 占位条在弹窗里持续占位).
-            if (!showPreview && !canPreview) {
-              pushToast('error', t('agentProvider.settings.preview.missingProviderModel'))
-              return
-            }
-            setShowPreview((v) => !v)
-          }}
-          aria-expanded={showPreview}
-        >
-          {t('agentProvider.settings.previewToggle')}
-          {showPreview ? (
-            <ChevronDown className="ml-1 h-4 w-4" />
-          ) : (
-            <ChevronRight className="ml-1 h-4 w-4" />
-          )}
-        </Button>
-        <div className="flex items-center gap-2">
-          {applyResult ? (
-            <Button onClick={dismissResult}>{t('agentProvider.settings.apply.dismiss')}</Button>
-          ) : (
-            <>
-              <Button variant="ghost" onClick={onClose} disabled={applyMut.isPending}>
-                {t('agentProvider.settings.cancel')}
-              </Button>
-              <Button
-                onClick={handleApply}
-                disabled={!canApply || !canPreview}
-              >
-                {applyMut.isPending
-                  ? t('agentProvider.settings.apply.running')
-                  : isOfficialSelected
-                    ? t('agentProvider.providers.apply.official', { name: selectedProvider?.name ?? '' })
-                    : t('agentProvider.settings.apply.button').replace('{n}', String(selectedUsers.length))}
-              </Button>
-            </>
+          </Button>
+          {showPreview && (
+            <div className="mt-2">
+              <RenderedPreview
+                agentId={agentId ?? ''}
+                providerId={providerId}
+                defaultModelId={modelId}
+                roles={roles}
+                onRolesChange={setRoles}
+                files={previewFiles}
+                loading={previewMut.isPending}
+                error={previewMut.error as Error | null}
+              />
+            </div>
           )}
         </div>
       </div>

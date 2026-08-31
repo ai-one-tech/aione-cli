@@ -153,11 +153,6 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
         spellCheck={false}
         className="w-full rounded-md border bg-background p-2 font-mono text-xs"
       />
-      {saveStatus && saveStatus.kind === 'ok' && (
-        <p className="text-xs text-emerald-600">
-          {t('agentProvider.settings.configEdit.savedWithDisk')}
-        </p>
-      )}
       {saveStatus && saveStatus.kind === 'disk' && (
         <p className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
           {t('agentProvider.settings.configEdit.diskWriteFailed')}（{saveStatus.message}）
@@ -174,6 +169,11 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
         </p>
       )}
       <div className="flex justify-end gap-2">
+        {saveStatus && saveStatus.kind === 'ok' && (
+          <p className="self-center text-xs text-emerald-600">
+            {t('agentProvider.settings.configEdit.savedWithDisk')}
+          </p>
+        )}
         <Button
           variant="outline"
           onClick={handleRefreshBaseline}

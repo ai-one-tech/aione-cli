@@ -376,6 +376,15 @@ async fn delete_provider(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
+    // 官方 provider 是由 `OFFICIAL_PROVIDER_REGISTRY` seed 进来的出厂行, 不允许删除.
+    // 若直接 `delete_provider` 会把官方行抹掉, 下次 migrate 才会被 seed 复活,
+    // 中间窗口里所有「官方」apply / fetch-models / 模型-协议校验都会找不到这条 provider.
+    // 这里用 400 + 明确 error message 兜住, 让前端在「不允许删除」时给个友好提示.
+    let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
+        .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
+    if matches!(provider.kind, agent_provider::providers::ProviderKind::Official) {
+        return Err(axum::http::StatusCode::BAD_REQUEST);
+    }
     agent_provider::providers::delete_provider(&s.inner.db, &id)
         .map(|_| Json(json!({"ok": true})))
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)
@@ -642,8 +651,14 @@ async fn list_backups(
 ) -> Json<serde_json::Value> {
     let agent_id = q.get("agent_id").cloned().unwrap_or_default();
     let role = q.get("role").cloned();
-    let list = agent_provider::backups::list_backups(&s.inner.db, &agent_id, role.as_deref())
-        .unwrap_or_default();
+    // agent_id 为空时走"全部 agent"分支 —— 前端 BackupsPanel 默认 / 切到
+    // "全部" 时不带 agent_id, 这时列出所有 agent 的备份, 按 created_at desc。
+    let list = if agent_id.is_empty() {
+        agent_provider::backups::list_all_backups(&s.inner.db, role.as_deref())
+    } else {
+        agent_provider::backups::list_backups(&s.inner.db, &agent_id, role.as_deref())
+    }
+    .unwrap_or_default();
     Json(json!(list))
 }
 

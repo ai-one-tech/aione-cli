@@ -51,6 +51,7 @@
       "newProviderModelsHint": "保存后可获取模型列表并测试连通性",
       "disabledUntilSaved": "请先保存提供商",
       "officialHint": "官方提供商（如 Claude Code Official、Codex Official 等）在「设置 Agent」弹窗的服务商下拉里可见，此处不展示。",
+      "deleteDisabledTitle": "官方预设不可删除，如需自定义请先复制",
       "kind": {
         "official": "官方"
       },
@@ -112,7 +113,14 @@
       "title": "备份历史",
       "restore": "恢复此版本",
       "reasonSwitch": "切换触发",
-      "reasonScheduled": "定时备份"
+      "reasonScheduled": "定时备份",
+      "allAgents": "全部",
+      "agentTag": "Agent",
+      "viewFile": "查看备份文件",
+      "viewFileTitle": "查看备份文件",
+      "previewEmpty": "（空）",
+      "restoreSuccess": "恢复成功",
+      "restoreFailed": "恢复失败：{error}"
     },
     "common": {
       "save": "保存",
@@ -157,12 +165,10 @@
       "apply": {
         "button": "应用到 {n} 个用户",
         "running": "写入中…",
-        "resultTitle": "应用结果",
-        "successCount": "成功 {n} 项",
-        "failureCount": "失败 {n} 项",
-        "showErrors": "查看错误",
-        "hideErrors": "隐藏错误",
-        "dismiss": "完成",
+        "toastSuccess": "已成功写入 {n} 项配置",
+        "toastPartial": "应用完成：成功 {success} 项，失败 {failure} 项；首条错误：{error}",
+        "toastFailureOnly": "应用失败 {n} 项：{error}",
+        "toastFailed": "应用失败：{error}",
         "expandAll": "展开全部",
         "collapseAll": "折叠全部"
       },

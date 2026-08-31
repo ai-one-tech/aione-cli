@@ -15,7 +15,7 @@ import type { Agent, Installation } from './types'
 
 export function AgentsPanel() {
   const { t } = useI18n()
-  const { data: agents = [] } = useAgents()
+  const { data: agents = [], isLoading: agentsLoading } = useAgents()
   const refreshMut = useRefreshAgents()
   const installMut = useInstallAgent()
   const upgradeMut = useUpgradeAgent()
@@ -54,9 +54,11 @@ export function AgentsPanel() {
           {t('agentProvider.agents.refresh')}
         </Button>
       </div>
-      {agents.length === 0 && (
+      {agentsLoading && agents.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{t('agentProvider.common.loading')}</p>
+      ) : agents.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t('agentProvider.common.empty')}</p>
-      )}
+      ) : null}
       <ul className="space-y-2">
         {agents.map((a) => (
           <AgentRow

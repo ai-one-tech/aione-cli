@@ -179,8 +179,15 @@ fn refresh_json_role(
     let Some(deny) = denied_top_level_keys(agent_id, role) else {
         anyhow::bail!("no baseline filter for {agent_id}/{role}");
     };
-    let mut parsed: Value = serde_json::from_str(raw)
-        .with_context(|| format!("parsing disk file as JSON for {agent_id}/{role}"))?;
+    // 0 字节或全空白 = "磁盘上文件存在但用户还没填" (codex 安装后未 login
+    // 会先 `touch` 一个空的 auth.json 占位)。视作"未配置",走空 JSON object
+    // 路径,而不是 Failed —— 否则新装用户的 baseline 永远起不来。
+    let mut parsed: Value = if raw.trim().is_empty() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        serde_json::from_str(raw)
+            .with_context(|| format!("parsing disk file as JSON for {agent_id}/{role}"))?
+    };
     let Some(obj) = parsed.as_object_mut() else {
         anyhow::bail!("disk file for {agent_id}/{role} is not a JSON object");
     };
@@ -250,9 +257,15 @@ fn refresh_toml_role(
     let Some(deny) = denied_top_level_keys(agent_id, role) else {
         anyhow::bail!("no baseline filter for {agent_id}/{role}");
     };
-    let mut doc: toml_edit::DocumentMut = raw
-        .parse()
-        .with_context(|| format!("parsing disk file as TOML for {agent_id}/{role}"))?;
+    // 0 字节或全空白 → 空 DocumentMut (codex 装好后用户可能 `touch` 一个
+    // 空的 config.toml 占位), 序列化后就是空字符串 —— 与 codex config
+    // 的官方默认形态一致 (`render_codex_config_is_empty_string` 测试覆盖)。
+    let mut doc: toml_edit::DocumentMut = if raw.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        raw.parse()
+            .with_context(|| format!("parsing disk file as TOML for {agent_id}/{role}"))?
+    };
 
     let table = doc.as_table_mut();
     for key in deny {
@@ -487,6 +500,78 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("parsing disk file"));
+    }
+
+    /// 0 字节空文件 (例如 codex 安装后未 login,auth.json 被 `touch` 占位)
+    /// 视作"未配置" —— 落空 JSON object 进 DB,is_user_baseline=true。
+    /// 与 "文件不存在" (NotFound) 的差别: 文件存在但用户还未填,这种状态
+    /// refresh 后必须有基线行,后续 apply 才能用上;否则 UI 上看不到这个 role。
+    #[test]
+    fn refresh_empty_json_file_treated_as_empty_object() {
+        let home = HomeGuard::new();
+        let db = Database::open(&home.path().join("test.sqlite")).unwrap();
+        sync_registry_to_db(&db).unwrap();
+
+        // 模拟 codex 装好但用户未 login 的状态:auth.json 存在但是 0 字节。
+        let auth_path = home.path().join(".codex/auth.json");
+        std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+        std::fs::write(&auth_path, "").unwrap();
+
+        let results = refresh_baseline_for_agent(&db, "codex").unwrap();
+        let auth = results.iter().find(|r| r.role == "auth").unwrap();
+        assert_eq!(auth.status, RefreshStatus::Updated);
+        assert!(auth.error.is_none(), "空文件不应报错: {:?}", auth.error);
+
+        // DB 里落的是空 JSON object,deny 列表里没字段就保持空。
+        let cfg = crate::agent_provider::configs::get_config(&db, "codex", "auth").unwrap();
+        let parsed: Value = serde_json::from_str(&cfg.content).unwrap();
+        assert_eq!(parsed, Value::Object(Default::default()));
+        assert!(cfg.is_user_baseline, "refresh 后 is_user_baseline 应为 true");
+    }
+
+    /// 全空白字符 (空格 / 换行) 也视作"未配置" —— 容错友好,
+    /// 不让用户因编辑器多敲一个空行就被报错。
+    #[test]
+    fn refresh_whitespace_only_json_file_treated_as_empty_object() {
+        let home = HomeGuard::new();
+        let db = Database::open(&home.path().join("test.sqlite")).unwrap();
+        sync_registry_to_db(&db).unwrap();
+
+        let disk_path = home.path().join(".claude/settings.json");
+        std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+        std::fs::write(&disk_path, "  \n\t\n  ").unwrap();
+
+        let results = refresh_baseline_for_agent(&db, "claude-code").unwrap();
+        assert_eq!(results[0].status, RefreshStatus::Updated);
+
+        let cfg =
+            crate::agent_provider::configs::get_config(&db, "claude-code", "settings").unwrap();
+        let parsed: Value = serde_json::from_str(&cfg.content).unwrap();
+        // 反向黑名单: env 键应保留 (即使值为空, 字段结构与磁盘一致)
+        assert!(parsed.get("env").is_some(), "env 键应保留 (清空值)");
+        assert_eq!(parsed["env"].as_object().map(|o| o.len()), Some(0));
+    }
+
+    /// TOML 路径同样要处理 0 字节空文件 —— codex 装好但 config.toml 被
+    /// 用户先 `touch` 占位时,refresh 不应走 Failed。
+    #[test]
+    fn refresh_empty_toml_file_treated_as_empty_document() {
+        let home = HomeGuard::new();
+        let db = Database::open(&home.path().join("test.sqlite")).unwrap();
+        sync_registry_to_db(&db).unwrap();
+
+        let config_path = home.path().join(".codex/config.toml");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(&config_path, "").unwrap();
+
+        let results = refresh_baseline_for_agent(&db, "codex").unwrap();
+        let config = results.iter().find(|r| r.role == "config").unwrap();
+        assert_eq!(config.status, RefreshStatus::Updated);
+        assert!(config.error.is_none(), "TOML 空文件不应报错: {:?}", config.error);
+
+        let cfg = crate::agent_provider::configs::get_config(&db, "codex", "config").unwrap();
+        // 空 DocumentMut 序列化为空字符串,与 codex config 的官方默认形态一致。
+        assert_eq!(cfg.content, "");
     }
 
     #[test]

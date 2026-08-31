@@ -182,6 +182,42 @@ pub fn list_backups(
     Ok(out)
 }
 
+/// 列出所有 agent 的备份；可选 role 过滤；按 created_at desc。
+///
+/// 与 `list_backups(db, agent_id, _)` 的区别是无 agent_id 过滤 —— 用于
+/// "全部 agent" 视图。后端当 query 里 `agent_id` 为空字符串时走这个分支。
+// Wired in Task 11+ follow-up: HTTP API (BackupsPanel "all agents" view).
+#[allow(dead_code)]
+pub fn list_all_backups(
+    db: &Database,
+    role: Option<&str>,
+) -> anyhow::Result<Vec<Backup>> {
+    let conn = db.conn()?;
+    let (sql, has_role): (&str, bool) = match role {
+        Some(_) => (
+            "select id, agent_id, role, format, content, content_hash, reason, target_user, created_at \
+             from ap_config_backups where role = ?1 order by created_at desc",
+            true,
+        ),
+        None => (
+            "select id, agent_id, role, format, content, content_hash, reason, target_user, created_at \
+             from ap_config_backups order by created_at desc",
+            false,
+        ),
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows: Vec<rusqlite::Result<Backup>> = if has_role {
+        stmt.query_map([role.unwrap()], backup_from_row)?.collect()
+    } else {
+        stmt.query_map([], backup_from_row)?.collect()
+    };
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 /// 按 id 查单条备份；找不到返回 anyhow::Error（rusqlite::Error::QueryReturnedNoRows）。
 // Wired in Task 11: HTTP API (restore preview before applying).
 #[allow(dead_code)]

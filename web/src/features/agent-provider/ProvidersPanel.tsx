@@ -145,6 +145,15 @@ export function ProvidersPanel() {
                   </Button>
                   <Button
                     variant="destructive"
+                    disabled={(p.kind ?? 'custom') === 'official'}
+                    // 官方预设由 OFFICIAL_PROVIDER_REGISTRY seed, 删除后下一次 migrate
+                    // 才会被复活, 中间窗口会导致「官方」apply / fetch-models 等操作找不到行.
+                    // 这里直接禁用按钮, 后端 delete_provider 路由同时也用 400 兜底.
+                    title={
+                      (p.kind ?? 'custom') === 'official'
+                        ? t('agentProvider.providers.deleteDisabledTitle')
+                        : undefined
+                    }
                     onClick={() => {
                       // 由 DeleteProviderDialog 二次确认后真正发起 deleteMut.mutate.
                       // 这里只 setPendingDelete, 弹窗关闭前不要碰 deleteMut —— 否则

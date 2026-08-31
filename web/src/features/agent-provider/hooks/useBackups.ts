@@ -6,29 +6,33 @@ import { agentKeys } from './useAgents'
 export const backupKeys = {
   list: (agentId: string, role?: string) =>
     ['agent-provider', 'backups', agentId, role ?? '*'] as const,
+  /** "全部 agent" 视图的列表键 —— 不绑定具体 agent_id, 一并缓存. */
+  all: (role?: string) =>
+    ['agent-provider', 'backups', 'all', role ?? '*'] as const,
 }
 
 export function useBackups(agentId: string | null, role?: string) {
   return useQuery({
     queryKey: agentId
       ? backupKeys.list(agentId, role)
-      : (['agent-provider', 'backups', 'noop'] as const),
-    queryFn: () =>
-      agentId ? agentProviderApi.listBackups(agentId, role) : Promise.resolve([]),
-    enabled: !!agentId,
+      : backupKeys.all(role),
+    queryFn: () => agentProviderApi.listBackups(agentId, role),
   })
 }
 
-export function useRestoreBackup(agentId: string) {
+/** 恢复一个备份. 因为在 "全部 agent" 视图里点恢复时 caller 已经知道这条
+ *  备份属于哪个 agent, 我们把 agentId 作为变量传进来, 成功时按具体 agent
+ *  失效 configs, 而不是按一个固定值失效 (那样会漏失效/误失效). */
+export function useRestoreBackup() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (id: string) => agentProviderApi.restoreBackup(id),
-    onSuccess: () => {
-      // Restore writes a new AgentConfig row — refresh the configs list for this
-      // agent so the AgentsPanel editor sees the updated content immediately.
-      void qc.invalidateQueries({ queryKey: agentKeys.configs(agentId) })
-      // Also refresh the backups list itself so a new "switch" snapshot triggered
-      // by the restore doesn't render stale.
+    mutationFn: (vars: { id: string; agentId: string }) =>
+      agentProviderApi.restoreBackup(vars.id),
+    onSuccess: (_data, vars) => {
+      // Restore 写入一条新的 AgentConfig 行 —— 刷新该 agent 的 configs 列
+      // 表, AgentsPanel 编辑器立即看到更新后的内容.
+      void qc.invalidateQueries({ queryKey: agentKeys.configs(vars.agentId) })
+      // 同时刷新 backups 列表本身, 避免 restore 触发的新 "switch" 快照显示陈旧.
       void qc.invalidateQueries({ queryKey: ['agent-provider', 'backups'] })
     },
   })

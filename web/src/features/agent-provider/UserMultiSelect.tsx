@@ -64,10 +64,11 @@ export function UserMultiSelect({ credentials, selected, onChange, disabled }: P
       {credentials.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t('agentProvider.settings.users.empty')}</p>
       ) : (
-        <div className="space-y-1">
+        // 一行 4 列；窄屏自动退化为 2 列避免挤. 子项内部 truncate 防止长用户名撑破列宽.
+        <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
           {credentials.map((c) => {
             const checked = selected.includes(c.username)
-            const subline = c.display_name ?? (c.last_verified_at ? `${c.username} · ${c.last_verified_at}` : c.username)
+            const showSubline = !c.display_name && !!c.last_verified_at
             return (
               <label
                 key={c.id}
@@ -78,14 +79,21 @@ export function UserMultiSelect({ credentials, selected, onChange, disabled }: P
                   disabled={disabled}
                   onChange={(e) => toggle(c.username, e.target.checked)}
                 />
-                <span className="flex-1">
+                <span className="min-w-0 flex-1 truncate" title={c.username}>
                   <span className="font-medium">{c.username}</span>
                   {c.display_name ? (
-                    <span className="ml-2 text-xs text-muted-foreground">{c.display_name}</span>
+                    <span className="ml-2 truncate text-xs text-muted-foreground">
+                      {c.display_name}
+                    </span>
                   ) : null}
                 </span>
-                {!c.display_name && c.last_verified_at ? (
-                  <span className="text-xs text-muted-foreground">{subline}</span>
+                {showSubline ? (
+                  <span
+                    className="shrink-0 truncate text-xs text-muted-foreground"
+                    title={c.last_verified_at ?? undefined}
+                  >
+                    {c.last_verified_at}
+                  </span>
                 ) : null}
               </label>
             )
