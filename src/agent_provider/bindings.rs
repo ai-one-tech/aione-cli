@@ -26,7 +26,7 @@ use crate::agent_provider::backups::{record_backup, NewBackup};
 use crate::agent_provider::configs::{
     hash_content, list_configs, render, AgentConfig, ConfigFormat,
 };
-use crate::agent_provider::mappings::{list_mappings, mappings_to_lookup};
+use crate::agent_provider::mappings::mappings_to_lookup;
 use crate::agent_provider::merge;
 use crate::agent_provider::official::{self, OfficialRender};
 use crate::agent_provider::providers::{get_provider, Provider, ProviderKind};
@@ -190,23 +190,46 @@ pub fn render_for_apply(
 ) -> Option<RenderedForApply> {
     match provider.kind {
         ProviderKind::Custom => {
-            // custom 永远有 cfg.content(从 DB 读)。merge 路径未覆盖 → fallback 到 render。
+            // custom 永远有 cfg.content(从 DB 读)。按 (agent, role) 选 merge 路径:
+            // JSON 角色走 merge_into_baseline_json, TOML 角色走
+            // merge_into_baseline_toml, 两者都基于 baseline 写入 provider 字段
+            // 并保留非 provider 键。format 与 paths 变体不匹配 (例: (claude-code,
+            // settings) 但 cfg.format=Toml) → 退回老 render() 字符串占位符。
             if let Some(paths) = merge::provider_field_paths(&cfg.agent_id, &cfg.role) {
-                if matches!(cfg.format, ConfigFormat::Json) {
-                    let merged = merge::merge_into_baseline_json(
+                let merged: Option<String> = match (&paths, &cfg.format) {
+                    (
+                        merge::FieldPaths::Json(jp),
+                        ConfigFormat::Json,
+                    ) => merge::merge_into_baseline_json(
                         &cfg.content,
-                        &paths,
+                        jp,
                         &provider.base_url,
                         &provider.api_key,
                         resolved_model,
                     )
-                    .ok()?;
+                    .ok(),
+                    (
+                        merge::FieldPaths::Toml(tp),
+                        ConfigFormat::Toml,
+                    ) => merge::merge_into_baseline_toml(
+                        &cfg.content,
+                        tp,
+                        &provider.name,
+                        &provider.base_url,
+                        &provider.api_key,
+                        resolved_model,
+                    )
+                    .ok(),
+                    // paths 变体与 cfg.format 不匹配 (例: (claude-code, settings)
+                    // 但 cfg.format=Toml) → 退回老 render() 字符串占位符分支。
+                    _ => None,
+                };
+                if let Some(content) = merged {
                     return Some(RenderedForApply {
-                        content: merged,
+                        content,
                         action: PathAction::Write,
                     });
                 }
-                // TOML 暂未实现 merge, fallback 到 render。
             }
             let mut ctx = std::collections::HashMap::new();
             ctx.insert("BASE_URL", provider.base_url.as_str());
@@ -225,22 +248,44 @@ pub fn render_for_apply(
                 } else {
                     default_content.clone()
                 };
+                // 官方路径同样按 paths 变体 + format 匹配:
+                // - JSON + Json → merge_into_baseline_json (model="", official 不写 model)
+                // - TOML + Toml → merge_into_baseline_toml (model="", 同上)
+                // 不匹配时退回「用官方字面量」的旧行为。
                 if let Some(paths) = merge::provider_field_paths(&cfg.agent_id, &cfg.role) {
-                    if matches!(format, ConfigFormat::Json) {
-                        let merged = merge::merge_into_baseline_json(
+                    let merged: Option<String> = match (&paths, &format) {
+                        (
+                            merge::FieldPaths::Json(jp),
+                            ConfigFormat::Json,
+                        ) => merge::merge_into_baseline_json(
                             &baseline,
-                            &paths,
+                            jp,
                             &provider.base_url,
                             &provider.api_key,
                             "",
                         )
-                        .ok()?;
+                        .ok(),
+                        (
+                            merge::FieldPaths::Toml(tp),
+                            ConfigFormat::Toml,
+                        ) => merge::merge_into_baseline_toml(
+                            &baseline,
+                            tp,
+                            &provider.name,
+                            &provider.base_url,
+                            &provider.api_key,
+                            "",
+                        )
+                        .ok(),
+                        // paths 变体与 cfg.format 不匹配 → 退回「直接用官方字面量」。
+                        _ => None,
+                    };
+                    if let Some(content) = merged {
                         return Some(RenderedForApply {
-                            content: merged,
+                            content,
                             action: PathAction::Write,
                         });
                     }
-                    // TOML 暂未实现 merge, fallback。
                 }
                 // merge 路径未覆盖 → 直接用官方字面量 (旧行为)。
                 Some(RenderedForApply {
@@ -287,8 +332,12 @@ pub fn apply_binding(
     req: ApplyBindingRequest,
 ) -> anyhow::Result<ApplyBindingResult> {
     let provider = get_provider(db, &req.provider_id)?;
-    let mappings = list_mappings(db, agent_id)?;
-    let lookup = mappings_to_lookup(&mappings);
+    // 当前不再消费 mappings (UI 上映射编辑器已隐藏) —— 不再读表, 直接让
+    // default_model_id 原样落到磁盘。`list_mappings` / `mappings_to_lookup`
+    // 的 import 与函数仍保留以维持 module surface; 后续若要恢复 source→target
+    // 语义, 把这两行换成 `let _mappings = list_mappings(...)` + `lookup`
+    // 即可。
+    let _ = mappings_to_lookup;
 
     // 官方 provider 不依赖 DB `ap_agent_configs` —— 用户即使从没在
     // 「配置文件」区手动添加, 也能"恢复官方". 直接从 builtin roles 构造
@@ -315,12 +364,11 @@ pub fn apply_binding(
     };
 
     let mut rendered_files = Vec::new();
-    // 模型解析：mapping source 命中 → 用 target；否则原样。与 cfg 无关，
-    // 循环外算一次即可。
-    let (resolved_model, _extra) = lookup
-        .get(&req.default_model_id)
-        .cloned()
-        .unwrap_or_else(|| (req.default_model_id.clone(), None));
+    // 模型解析：当前「用户选什么模型就落什么模型」，不再走 mappings
+    // (source → target) 改写 —— 模型映射 UI 已隐藏。`lookup` 仍按 DB 行
+    // 读出来, 但不再消费; 调用方接口与 DB schema 都保留, 后续若要恢复
+    // 映射语义只需把下面这一行换回 lookup 的查询即可。
+    let resolved_model = req.default_model_id.as_str();
 
     // official 切换单独用一个 reason，让备份面板能把「恢复官方」与普通
     // 换服务商区分开（Task 10 冒烟就是按这个字段核对的）。

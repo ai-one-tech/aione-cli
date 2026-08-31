@@ -123,47 +123,44 @@ export function ProvidersPanel() {
                     </span>
                   </div>
                 </div>
-                <div className="flex gap-2">
-                  <Button
-                    variant="secondary"
-                    onClick={() => {
-                      setEditing(null)
-                      setDuplicating(p)
-                      setFormOpen(true)
-                    }}
-                  >
-                    {t('agentProvider.providers.duplicate')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    onClick={() => {
-                      setEditing(p)
-                      setFormOpen(true)
-                    }}
-                  >
-                    {t('agentProvider.providers.edit')}
-                  </Button>
-                  <Button
-                    variant="destructive"
-                    disabled={(p.kind ?? 'custom') === 'official'}
-                    // 官方预设由 OFFICIAL_PROVIDER_REGISTRY seed, 删除后下一次 migrate
-                    // 才会被复活, 中间窗口会导致「官方」apply / fetch-models 等操作找不到行.
-                    // 这里直接禁用按钮, 后端 delete_provider 路由同时也用 400 兜底.
-                    title={
-                      (p.kind ?? 'custom') === 'official'
-                        ? t('agentProvider.providers.deleteDisabledTitle')
-                        : undefined
-                    }
-                    onClick={() => {
-                      // 由 DeleteProviderDialog 二次确认后真正发起 deleteMut.mutate.
-                      // 这里只 setPendingDelete, 弹窗关闭前不要碰 deleteMut —— 否则
-                      // 用户以为还有退路, 实际已发出删除请求.
-                      setPendingDelete(p)
-                    }}
-                  >
-                    {t('agentProvider.providers.delete')}
-                  </Button>
-                </div>
+                {/* 官方预设由 OFFICIAL_PROVIDER_REGISTRY seed, 任何用户侧改动都会
+                    在下一次 migrate 时被覆盖. 这里直接把 复制 / 编辑 / 删除 三个
+                    操作按钮整体隐藏, 让列表项呈现为「只读展示」, 后端对应路由
+                    也用 kind==='official' 兜底拒绝写操作. */}
+                {(p.kind ?? 'custom') !== 'official' && (
+                  <div className="flex gap-2">
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setEditing(null)
+                        setDuplicating(p)
+                        setFormOpen(true)
+                      }}
+                    >
+                      {t('agentProvider.providers.duplicate')}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setEditing(p)
+                        setFormOpen(true)
+                      }}
+                    >
+                      {t('agentProvider.providers.edit')}
+                    </Button>
+                    <Button
+                      variant="destructive"
+                      onClick={() => {
+                        // 由 DeleteProviderDialog 二次确认后真正发起 deleteMut.mutate.
+                        // 这里只 setPendingDelete, 弹窗关闭前不要碰 deleteMut —— 否则
+                        // 用户以为还有退路, 实际已发出删除请求.
+                        setPendingDelete(p)
+                      }}
+                    >
+                      {t('agentProvider.providers.delete')}
+                    </Button>
+                  </div>
+                )}
               </div>
             </li>
           ))}

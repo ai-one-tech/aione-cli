@@ -129,15 +129,22 @@ fn apply_official_writes_minimal_claude_settings() {
 
 /// codex 官方策略：config.toml 清空（codex CLI 回落到自家登录）。
 #[test]
-fn apply_official_writes_empty_codex_config() {
+fn apply_official_merges_into_codex_config_baseline() {
+    // 与 JSON 角色对齐 —— 官方 Codex provider 走 `merge::merge_into_baseline_toml`,
+    // 保留用户 baseline (顶层 model / [model_providers.x] 段等) + 注入官方 provider
+    // 行 (name="Codex Official", base_url="", api_key="") 到 [model_providers.custom] 段。
+    // 之前 fallback 到 "清空整个文件" 是因为 TOML merge 没实现 —— 现在 merge 有了,
+    // 行为与 JSON 路径 (`apply_official_writes_minimal_claude_settings` 同款) 对齐。
     let (home, db) = db_with_home();
-    seed_config(
-        &db,
-        "codex",
-        "config",
-        "toml",
-        "model = \"custom\"\n[model_providers.x]\nbase_url=\"https://y\"",
-    );
+    let baseline = r#"model = "custom"
+
+[model_providers.x]
+base_url="https://y"
+
+[projects."/data/source/aione-cli"]
+trust_level = "trusted"
+"#;
+    seed_config(&db, "codex", "config", "toml", baseline);
 
     let provider = get_provider(&db, "official:codex").unwrap();
     apply_binding(
@@ -152,7 +159,39 @@ fn apply_official_writes_empty_codex_config() {
 
     let path = home.path().join(".codex/config.toml");
     let written = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(written, "");
+    let doc: toml_edit::DocumentMut = written.parse().unwrap();
+
+    // 官方不写 model 字段 (resolved_model 在 official 路径下传 "")。
+    assert!(doc.get("model").is_none(), "official 路径不应写顶层 model 字段");
+
+    // 顶层 model_provider = "custom"
+    assert_eq!(doc["model_provider"].as_str(), Some("custom"));
+
+    // [model_providers.custom] 段被注入, 官方 provider 的 name / base_url / api_key
+    // 都来自 seed_official_providers 的 DB 行 (name="Codex Official", base_url/api_key="").
+    assert_eq!(
+        doc["model_providers"]["custom"]["name"].as_str(),
+        Some("Codex Official")
+    );
+    assert_eq!(
+        doc["model_providers"]["custom"]["base_url"].as_str(),
+        Some("")
+    );
+    assert_eq!(
+        doc["model_providers"]["custom"]["api_key"].as_str(),
+        Some("")
+    );
+
+    // 用户基线段保留 —— [model_providers.x] 是 baseline 里的 (非 merge 目标),
+    // [projects.*] 是 user-owned 数据。
+    assert_eq!(
+        doc["model_providers"]["x"]["base_url"].as_str(),
+        Some("https://y")
+    );
+    assert_eq!(
+        doc["projects"]["/data/source/aione-cli"]["trust_level"].as_str(),
+        Some("trusted")
+    );
 }
 
 /// codex 官方策略：auth.json 落一份空模板（key 清空，auth_mode 保持 apikey）。
@@ -341,4 +380,99 @@ fn apply_preserves_non_provider_fields_for_custom_provider() {
     // 非占位符字段原样保留
     assert_eq!(parsed["env"]["MY_TOOL_TOKEN"], "abc");
     assert_eq!(parsed["mcpServers"]["x"]["url"], "https://x.example");
+}
+
+// --- TOML merge 端到端 (codex/config) ---
+
+/// 切 custom provider 写到 codex/config.toml: 顶层 model_provider/model 注入,
+/// `[model_providers.custom]` 段 base_url/api_key/name 注入, 其它顶层字段
+/// (disable_response_storage / web_search) 和 `[projects.*]` 子表原样保留。
+/// 这是 `merge::merge_into_baseline_toml` 在 apply 路径上的端到端覆盖 —— 与
+/// preview 路径走同一份 merge 函数, 保证两者字节级一致。
+#[test]
+fn apply_custom_writes_provider_into_codex_config_toml() {
+    let (home, db) = db_with_home();
+
+    // 模拟用户在设置面板里编辑过的 codex/config baseline: 顶层字段空,
+    // 已有 disable_response_storage / web_search, 一个 [projects.*] 段。
+    // [model_providers.custom] 段已经有用户手设的 wire_api / requires_openai_auth,
+    // merge 后这些 user-set 字段必须保留。
+    let baseline = r#"model_provider = ""
+model = ""
+disable_response_storage = true
+web_search = "disabled"
+
+[model_providers.custom]
+name = "old-display"
+base_url = "https://old"
+api_key = "sk-old"
+wire_api = "responses"
+requires_openai_auth = true
+
+[projects."/data/source/aione-studio"]
+trust_level = "trusted"
+"#;
+    seed_config(&db, "codex", "config", "toml", baseline);
+
+    let provider = create_provider(
+        &db,
+        NewProvider {
+            name: "minimaxi-openai".into(),
+            supported_protocols: vec!["openai".into()],
+            base_url: "https://api.minimaxi.com/v1".into(),
+            api_key: Some("sk-new".into()),
+            website: None,
+            notes: None,
+        },
+    )
+    .unwrap();
+
+    apply_binding(
+        &db,
+        "codex",
+        ApplyBindingRequest {
+            provider_id: provider.id.clone(),
+            default_model_id: "MiniMax-M3".into(),
+        },
+    )
+    .unwrap();
+
+    let path = home.path().join(".codex/config.toml");
+    let written = std::fs::read_to_string(&path).unwrap();
+    let doc: toml_edit::DocumentMut = written.parse().unwrap();
+
+    // 顶层 provider 字段被覆盖
+    assert_eq!(doc["model_provider"].as_str(), Some("custom"));
+    assert_eq!(doc["model"].as_str(), Some("MiniMax-M3"));
+
+    // [model_providers.custom] 段: provider 3 字段被覆盖
+    assert_eq!(
+        doc["model_providers"]["custom"]["name"].as_str(),
+        Some("minimaxi-openai")
+    );
+    assert_eq!(
+        doc["model_providers"]["custom"]["base_url"].as_str(),
+        Some("https://api.minimaxi.com/v1")
+    );
+    assert_eq!(
+        doc["model_providers"]["custom"]["api_key"].as_str(),
+        Some("sk-new")
+    );
+
+    // user-set 的 wire_api / requires_openai_auth 必须保留
+    assert_eq!(
+        doc["model_providers"]["custom"]["wire_api"].as_str(),
+        Some("responses")
+    );
+    assert!(doc["model_providers"]["custom"]["requires_openai_auth"]
+        .as_bool()
+        .unwrap_or(false));
+
+    // 用户基线字段保留
+    assert!(doc["disable_response_storage"].as_bool().unwrap_or(false));
+    assert_eq!(doc["web_search"].as_str(), Some("disabled"));
+    assert_eq!(
+        doc["projects"]["/data/source/aione-studio"]["trust_level"].as_str(),
+        Some("trusted")
+    );
 }

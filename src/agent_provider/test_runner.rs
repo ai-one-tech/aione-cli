@@ -102,13 +102,41 @@ impl Transport for HttpTransport {
 }
 
 // Wired in Task 11: HTTP API layer + Provider 配置页。
+
+/// 在 anthropic 协议下统一补 `/v1` 前缀。`base` 已是 trim 过末尾 `/` 的版本：
+/// - 末尾不含 `/v1` → 追加 `/v1`
+/// - 末尾已是 `/v1` → 原样返回
+/// - 末尾含 `/v1/`（调用方未 trim 干净的情况，防御性兜底）→ 也视为已含
+///
+/// 抽成独立 fn 是为了让 `list_models_url` 与 `chat_request` 共用同一份
+/// 防重逻辑，避免单边补 `/v1` 另一边漏补造成 endpoint 风格不一致。
+fn anthropic_v1_prefix(base: &str) -> String {
+    if base.ends_with("/v1") {
+        base.to_string()
+    } else if base.ends_with("/v1/") {
+        // 末尾多一个 `/`，去掉它与"已含 /v1"等价
+        base.trim_end_matches('/').to_string()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
+
+// `/v1/messages`），但用户在 UI 配置 base_url 时通常只填 host（不带
+// `/v1`），与 OpenAI / Gemini 直接挂 host 根下的风格不同 —— 这里在
+// anthropic 分支统一补 `/v1`，并在 base_url 末尾已经含 `/v1` 或 `/v1/`
+// 时跳过，避免出现 `/v1/v1/models`。OpenAI / Gemini / Custom 行为不变。
 #[allow(dead_code)]
 pub fn list_models_url(base_url: &str, protocol: &Protocol) -> String {
     let trimmed = base_url.trim_end_matches('/');
     match protocol {
-        Protocol::Openai | Protocol::Anthropic => format!("{trimmed}/models"),
-        Protocol::Gemini => format!("{trimmed}/models"),
-        Protocol::Custom => format!("{trimmed}/models"),
+        Protocol::Anthropic => {
+            let prefix = anthropic_v1_prefix(trimmed);
+            format!("{prefix}/models")
+        }
+        Protocol::Openai | Protocol::Gemini | Protocol::Custom => {
+            format!("{trimmed}/models")
+        }
     }
 }
 
@@ -130,7 +158,12 @@ pub fn chat_request(
             }),
         ),
         Protocol::Anthropic => (
-            format!("{trimmed}/messages"),
+            // 与 list_models_url 对齐：anthropic 协议下补 `/v1`，避免
+            // 用户填的 base_url 没带 `/v1` 时连不上 `/v1/messages`。
+            {
+                let prefix = anthropic_v1_prefix(trimmed);
+                format!("{prefix}/messages")
+            },
             serde_json::json!({
                 "model": model_id,
                 "max_tokens": 1,
@@ -341,5 +374,80 @@ mod tests {
         assert_eq!(g, vec![("Authorization", "Bearer k".to_string())]);
         let c = chat_headers("k", &Protocol::Custom);
         assert_eq!(c, vec![("Authorization", "Bearer k".to_string())]);
+    }
+
+    // ---------------- list_models_url / chat_request 的 anthropic /v1 前缀 ----------------
+
+    /// 用户填的 base_url 不含 /v1 → anthropic 协议下应自动补 `/v1`，最终请求
+    /// `/v1/models`（anthropic 协议下 `/v1/models` 才是真正的模型列表端点）。
+    #[test]
+    fn list_models_url_anthropic_appends_v1() {
+        assert_eq!(
+            list_models_url("https://api.example.com", &Protocol::Anthropic),
+            "https://api.example.com/v1/models"
+        );
+        // 末尾带 `/` 也应被 trim 掉再补 `/v1`，避免出现 `/v1//models`。
+        assert_eq!(
+            list_models_url("https://api.example.com/", &Protocol::Anthropic),
+            "https://api.example.com/v1/models"
+        );
+    }
+
+    /// 用户已经在 base_url 末尾写了 /v1 → 不应再补一次，避免变成 `/v1/v1/models`。
+    #[test]
+    fn list_models_url_anthropic_skips_when_v1_already_present() {
+        assert_eq!(
+            list_models_url("https://api.example.com/v1", &Protocol::Anthropic),
+            "https://api.example.com/v1/models"
+        );
+        // 末尾写成 `/v1/`（多一个 /）—— 防御性兜底, 也不应重复补。
+        assert_eq!(
+            list_models_url("https://api.example.com/v1/", &Protocol::Anthropic),
+            "https://api.example.com/v1/models"
+        );
+    }
+
+    /// OpenAI / Gemini / Custom 协议不受 /v1 前缀逻辑影响，URL 不变。
+    #[test]
+    fn list_models_url_other_protocols_unchanged() {
+        assert_eq!(
+            list_models_url("https://api.example.com", &Protocol::Openai),
+            "https://api.example.com/models"
+        );
+        assert_eq!(
+            list_models_url("https://api.example.com", &Protocol::Gemini),
+            "https://api.example.com/models"
+        );
+        assert_eq!(
+            list_models_url("https://api.example.com", &Protocol::Custom),
+            "https://api.example.com/models"
+        );
+        // 用户在 base_url 末尾显式带 /v1, 这些协议也不该被自动拆掉 —— 透传。
+        assert_eq!(
+            list_models_url("https://api.example.com/v1", &Protocol::Openai),
+            "https://api.example.com/v1/models"
+        );
+    }
+
+    /// chat_request 与 list_models_url 在 anthropic 协议下应同步补 /v1，
+    /// 即 `${base_url}/v1/messages`，避免"拉得到列表但 ping 不到 /messages"。
+    #[test]
+    fn chat_request_anthropic_appends_v1_to_messages() {
+        let (url, _body) = chat_request("https://api.example.com", &Protocol::Anthropic, "claude-x");
+        assert_eq!(url, "https://api.example.com/v1/messages");
+        // 用户已带 /v1 → 不重复补。
+        let (url2, _) = chat_request("https://api.example.com/v1", &Protocol::Anthropic, "claude-x");
+        assert_eq!(url2, "https://api.example.com/v1/messages");
+    }
+
+    /// 非 anthropic 协议的 chat 端点路径不被 /v1 前缀逻辑影响。
+    #[test]
+    fn chat_request_other_protocols_unchanged() {
+        let (url, _) = chat_request("https://api.example.com", &Protocol::Openai, "gpt-x");
+        assert_eq!(url, "https://api.example.com/chat/completions");
+        let (url, _) = chat_request("https://api.example.com", &Protocol::Gemini, "gemini-x");
+        assert_eq!(url, "https://api.example.com/models/gemini-x:generateContent");
+        let (url, _) = chat_request("https://api.example.com", &Protocol::Custom, "any");
+        assert_eq!(url, "https://api.example.com/chat/completions");
     }
 }

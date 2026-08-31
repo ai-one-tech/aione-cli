@@ -19,7 +19,6 @@ import { UserMultiSelect } from './UserMultiSelect'
 import { RenderedPreview } from './RenderedPreview'
 import { supportedProtocols } from './ProvidersPanel'
 import { AgentConfigEditor } from './AgentConfigEditor'
-import { AgentMappingsEditor } from './AgentMappingsEditor'
 import type { Agent, Provider, RenderedFile } from './types'
 
 interface Props {
@@ -395,13 +394,14 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
             <AgentConfigEditor agentId={agentId} configs={configs} />
           </CollapsibleSection>
         )}
+        {/* 模型映射（AgentMappingsEditor）暂未启用：用户选的「默认模型」
+            会由后端直接写入 Claude Code 的 ANTHROPIC_MODEL +
+            ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL env，不再做 source→target
+            的二次重写。等后续若需要按 agent / 子任务分发再打开。 */}
         {agentId && (
-          <CollapsibleSection
-            title={t('agentProvider.agents.mappings')}
-            defaultOpen
-          >
-            <AgentMappingsEditor agentId={agentId} />
-          </CollapsibleSection>
+          <div className="rounded-md border border-muted bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+            {t('agentProvider.agents.mappingsDisabledHint')}
+          </div>
         )}
 
         {/* 预览生成内容:常驻显示,与"模型映射"段并列。预览内容由后端

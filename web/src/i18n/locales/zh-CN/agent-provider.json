@@ -80,6 +80,7 @@
       "addCustom": "添加自定义",
       "configs": "配置文件",
       "mappings": "模型映射",
+      "mappingsDisabledHint": "模型映射暂未启用：所选「默认模型」会直接写入 Claude Code 的 ANTHROPIC_MODEL 及 ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL，无需再做源→目标改写。",
       "installed": "已安装",
       "notInstalled": "未安装",
       "latestVersion": "最新"
@@ -159,7 +160,7 @@
         "empty": "请选择服务商和模型以预览配置",
         "missingProviderModel": "请先选择服务商和模型，再预览生成内容",
         "errorTitle": "预览失败",
-        "pathTemplate": "实际写入：<HOME>/{path}",
+        "pathTemplate": "实际写入：<HOME>{path}",
         "noContent": "（空）",
         "refresh": "刷新预览"
       },

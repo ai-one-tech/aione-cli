@@ -84,7 +84,9 @@ export function ProviderFormDialog({ open, mode, initial, onClose, onSubmit }: P
   // 官方 provider 现在也是可编辑的 DB 行 —— 不再 early return null.
   const isOfficial = (initial?.kind ?? 'custom') === 'official'
   const [name, setName] = useState(initial?.name ?? '')
-  const [protocols, setProtocols] = useState<Protocol[]>(resolveInitialProtocols(initial))
+  // 前端只支持单选协议: 但后端 `supported_protocols` 仍是数组,
+  // 保存时再把单值包成单元素数组, 避免改后端 schema.
+  const [protocol, setProtocol] = useState<Protocol>(resolveInitialProtocols(initial)[0])
   const [baseUrl, setBaseUrl] = useState(initial?.base_url ?? '')
   const [apiKey, setApiKey] = useState(initial?.api_key ?? '')
   const [website, setWebsite] = useState(initial?.website ?? '')
@@ -129,7 +131,7 @@ export function ProviderFormDialog({ open, mode, initial, onClose, onSubmit }: P
     const baseName = initial?.name ?? ''
     // 复制模式：name 自动加 "-副本" 后缀, 让用户一眼分辨新旧两条.
     setName(mode === 'duplicate' ? `${baseName} -副本` : baseName)
-    setProtocols(resolveInitialProtocols(initial))
+    setProtocol(resolveInitialProtocols(initial)[0])
     setBaseUrl(initial?.base_url ?? '')
     // 编辑 / 复制模式回显已保存的 api_key（默认隐藏，用户点"显示"查看）.
     // 新增模式 initial 为 undefined → apiKey 留空, 与历史行为一致.
@@ -193,15 +195,6 @@ export function ProviderFormDialog({ open, mode, initial, onClose, onSubmit }: P
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [providerId])
 
-  function toggleProtocol(p: Protocol, checked: boolean) {
-    setProtocols((prev) => {
-      if (checked) {
-        return prev.includes(p) ? prev : [...prev, p]
-      }
-      return prev.filter((x) => x !== p)
-    })
-  }
-
   /**
    * baseUrl onChange：用户没填过 name 时，随手帮他预填一份推断结果。
    * 用户一旦手改过 name 就不再覆盖（避免把"Claude 官方"冲掉）。
@@ -221,7 +214,9 @@ export function ProviderFormDialog({ open, mode, initial, onClose, onSubmit }: P
       const finalName = name.trim() || inferNameFromBaseUrl(baseUrl)
       const result = await onSubmit({
         name: finalName,
-        supported_protocols: protocols,
+        // 后端 `supported_protocols` 仍是数组 — 前端单选, 保存时包成单元素数组,
+        // 避免触碰后端 schema.
+        supported_protocols: [protocol],
         base_url: baseUrl,
         api_key: apiKey || undefined,
         website: website || undefined,
@@ -530,9 +525,11 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
               {ALL_PROTOCOLS.map((p) => (
                 <label key={p} className="flex items-center gap-2 text-xs">
                   <input
-                    type="checkbox"
-                    checked={protocols.includes(p)}
-                    onChange={(e) => toggleProtocol(p, e.target.checked)}
+                    type="radio"
+                    name="provider-protocol"
+                    value={p}
+                    checked={protocol === p}
+                    onChange={() => setProtocol(p)}
                   />
                   <span className="capitalize">{p}</span>
                 </label>
@@ -863,7 +860,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
           </Button>
           <Button
             onClick={handleSubmit}
-            disabled={submitting || !baseUrl || protocols.length === 0 || !(name.trim() || inferNameFromBaseUrl(baseUrl))}
+            disabled={submitting || !baseUrl || !protocol || !(name.trim() || inferNameFromBaseUrl(baseUrl))}
           >
             {/*
               底部保存按钮文案按"是否新建未保存"切换：

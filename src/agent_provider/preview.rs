@@ -67,8 +67,15 @@ fn preview_username() -> String {
 /// resolver; the production `preview()` plugs in
 /// `target_path_for_user(agent_id, role, &current_username())` so the
 /// preview path matches what apply would write for the operator.
+///
+/// `provider_name` is fed into TOML merge (codex/config's
+/// `[model_providers.custom].name` field). preview and apply pull the
+/// same provider row, so passing `&provider.name` from `preview::preview`
+/// guarantees byte-level parity between the preview textarea and the
+/// on-disk file. JSON roles ignore this argument — pass an empty string.
 #[allow(clippy::too_many_arguments)]
 pub fn render_configs(
+    provider_name: &str,
     provider_base_url: &str,
     provider_api_key: &str,
     default_model_id: &str,
@@ -77,14 +84,13 @@ pub fn render_configs(
     role_filter: Option<&[String]>,
     path_for: impl Fn(&str, &str) -> Option<String>,
 ) -> Vec<RenderedFile> {
-    let lookup = mappings_to_lookup(mappings);
+    let _lookup = mappings_to_lookup(mappings);
 
-    // Mirror the model-resolution rule from bindings::apply_binding (line 172):
-    // mapping source hits → use the target; otherwise the source itself.
-    let (resolved_model, _extra) = lookup
-        .get(default_model_id)
-        .cloned()
-        .unwrap_or_else(|| (default_model_id.to_string(), None));
+    // 模型解析：用户选的 default_model_id 直接当作最终 model —— 不再走
+    // mappings 的 source → target 改写 (UI 已隐藏)。`mappings` 入参 /
+    // `mappings_to_lookup` 都保留以维持调用方接口稳定, 后续恢复映射语义
+    // 时只需把这一行换回 lookup 查询即可。
+    let resolved_model = default_model_id.to_string();
 
     let mut out = Vec::new();
     for cfg in configs {
@@ -93,14 +99,19 @@ pub fn render_configs(
         }
 
         // 字段级 merge (与 bindings::render_for_apply 对齐):
-        // 命中 provider_field_paths 的 JSON (agent, role) 走 merge, 在基线
-        // 上写 3 个 provider 字段, 其它键原样保留; 未命中 / TOML fallback 到
-        // 旧 `render()` 字符串占位符替换。
+        // 命中 provider_field_paths 的 (agent, role) 按 paths 变体 + cfg.format
+        // 匹配 merge 函数 —— JSON 走 merge_into_baseline_json, TOML 走
+        // merge_into_baseline_toml, 两者都在基线上写 provider 字段并保留
+        // 非 provider 键; 未命中 / format 不匹配 fallback 到旧 `render()`
+        // 字符串占位符替换。
         let rendered = if let Some(paths) = merge::provider_field_paths(&cfg.agent_id, &cfg.role) {
-            if matches!(cfg.format, ConfigFormat::Json) {
-                merge::merge_into_baseline_json(
+            match (&paths, &cfg.format) {
+                (
+                    merge::FieldPaths::Json(jp),
+                    ConfigFormat::Json,
+                ) => merge::merge_into_baseline_json(
                     &cfg.content,
-                    &paths,
+                    jp,
                     provider_base_url,
                     provider_api_key,
                     &resolved_model,
@@ -113,14 +124,34 @@ pub fn render_configs(
                     ctx.insert("API_KEY", provider_api_key);
                     ctx.insert("MODEL", resolved_model.as_str());
                     render(&cfg.content, &ctx)
-                })
-            } else {
-                // TOML 暂未实现 merge, fallback。
-                let mut ctx = std::collections::HashMap::new();
-                ctx.insert("BASE_URL", provider_base_url);
-                ctx.insert("API_KEY", provider_api_key);
-                ctx.insert("MODEL", resolved_model.as_str());
-                render(&cfg.content, &ctx)
+                }),
+                (
+                    merge::FieldPaths::Toml(tp),
+                    ConfigFormat::Toml,
+                ) => merge::merge_into_baseline_toml(
+                    &cfg.content,
+                    tp,
+                    provider_name,
+                    provider_base_url,
+                    provider_api_key,
+                    &resolved_model,
+                )
+                .unwrap_or_else(|_| {
+                    let mut ctx = std::collections::HashMap::new();
+                    ctx.insert("BASE_URL", provider_base_url);
+                    ctx.insert("API_KEY", provider_api_key);
+                    ctx.insert("MODEL", resolved_model.as_str());
+                    render(&cfg.content, &ctx)
+                }),
+                _ => {
+                    // paths 与 cfg.format 不匹配 (例如 (claude-code, settings)
+                    // 但 cfg.format=Toml) → 走老 render 字符串占位符。
+                    let mut ctx = std::collections::HashMap::new();
+                    ctx.insert("BASE_URL", provider_base_url);
+                    ctx.insert("API_KEY", provider_api_key);
+                    ctx.insert("MODEL", resolved_model.as_str());
+                    render(&cfg.content, &ctx)
+                }
             }
         } else {
             // 未覆盖的 (agent, role) → fallback 到 render。
@@ -196,11 +227,10 @@ pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<Render
             })
             .collect::<Vec<_>>();
 
-        let lookup = mappings_to_lookup(&mappings);
-        let (resolved_model, _) = lookup
-            .get(&default_model_id)
-            .cloned()
-            .unwrap_or_else(|| (default_model_id.clone(), None));
+        let _lookup = mappings_to_lookup(&mappings);
+        // 与 render_configs / apply_binding 保持一致: 用户选的模型直接
+        // 落到磁盘, 不再走映射改写。
+        let resolved_model = default_model_id.clone();
 
         let mut out = Vec::new();
         for cfg in &builtin {
@@ -236,6 +266,7 @@ pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<Render
 
     let configs = list_configs(db, &agent_id)?;
     Ok(render_configs(
+        &provider.name,
         &provider.base_url,
         &provider.api_key,
         &default_model_id,
@@ -288,7 +319,10 @@ mod tests {
     fn render_configs_substitutes_base_url_api_key_and_resolved_model() {
         // 字段级 merge (Step 2 行为): 基线 JSON 上按 JSON Pointer 注入 base_url
         // / api_key / (可选) model, 其它键原样保留。claude-code/settings 的
-        // paths.model = None, 所以 resolved model (gpt-4o) 不写入磁盘内容。
+        // paths.model = None, 改走 extra_env 把用户选的 default_model_id 同时
+        // 写入 ANTHROPIC_MODEL + ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL。
+        // 模型映射 UI 已隐藏 —— 这里 fixture 的 mapping (claude-opus-4 → gpt-4o)
+        // 不再被消费, 磁盘上必须是 default_model_id (`claude-opus-4`), 不是 target。
         let configs = vec![
             fixture_config(
                 "claude-code",
@@ -299,6 +333,7 @@ mod tests {
         let mappings = vec![fixture_mapping("claude-opus-4", "gpt-4o")];
 
         let out = render_configs(
+            "example",
             "https://api.example.com/v1",
             "sk-test-abc",
             "claude-opus-4",
@@ -318,8 +353,12 @@ mod tests {
         // 基线非 provider 字段原样保留。
         assert!(rf.content.contains("OLD_KEY"));
         assert!(rf.content.contains("dark"));
-        // claude-code/settings 不存 model 字段; resolved model 通过 mappings
-        // 解析但不入磁盘内容。
+        // 用户选定的 default_model_id 直接落到 4 个 ANTHROPIC_MODEL env,
+        // 不再走 mappings 的 source→target 改写 —— `gpt-4o` 不应出现。
+        assert!(rf.content.contains("ANTHROPIC_MODEL"));
+        assert!(rf.content.contains("ANTHROPIC_DEFAULT_HAIKU_MODEL"));
+        assert!(rf.content.contains("ANTHROPIC_DEFAULT_SONNET_MODEL"));
+        assert!(rf.content.contains("ANTHROPIC_DEFAULT_OPUS_MODEL"));
         assert!(!rf.content.contains("gpt-4o"));
         assert!(!rf.content.contains("{{"));
         // Hash should match the rendered content.
@@ -338,6 +377,7 @@ mod tests {
         )];
 
         let out = render_configs(
+            "example",
             "https://x",
             "k",
             "unmapped-model",
@@ -363,15 +403,16 @@ mod tests {
         ];
 
         // None → all three
-        let all = render_configs("u", "k", "m", &[], &configs, None, test_path_for);
+        let all = render_configs("p", "u", "k", "m", &[], &configs, None, test_path_for);
         assert_eq!(all.len(), 3);
 
         // Empty list → all three (None and empty are equivalent)
-        let empty_filter = render_configs("u", "k", "m", &[], &configs, Some(&[]), test_path_for);
+        let empty_filter = render_configs("p", "u", "k", "m", &[], &configs, Some(&[]), test_path_for);
         assert_eq!(empty_filter.len(), 3);
 
         // Single role → just that one
         let just_settings = render_configs(
+            "p",
             "u",
             "k",
             "m",
@@ -385,6 +426,7 @@ mod tests {
 
         // Multiple roles
         let two = render_configs(
+            "p",
             "u",
             "k",
             "m",
@@ -399,6 +441,7 @@ mod tests {
 
         // Unknown role filter → empty (no panic)
         let none = render_configs(
+            "p",
             "u",
             "k",
             "m",
@@ -423,6 +466,7 @@ mod tests {
         let configs = vec![fixture_config("claude-code", "settings", "{}")];
 
         let out = render_configs(
+            "p",
             "u",
             "k",
             "m",
@@ -441,5 +485,64 @@ mod tests {
         assert_eq!(parsed["env"]["ANTHROPIC_AUTH_TOKEN"], "k");
         assert_eq!(parsed["env"]["ANTHROPIC_BASE_URL"], "u");
         assert_eq!(out[0].content_hash, hash_content(&out[0].content));
+    }
+
+    #[test]
+    fn render_configs_substitutes_into_toml_baseline_for_codex_config() {
+        // 真实 codex/config.toml 样例(对齐 baseline_refresh.rs 的 disk_toml
+        // fixture),验证 preview 路径与 apply 走同一份 merge_into_baseline_toml:
+        // 顶层 model_provider/model 注入、[model_providers.custom] 段
+        // base_url/api_key/name 注入、disable_response_storage/web_search /
+        // [projects.*] 原样保留。
+        let disk_toml = r#"disable_response_storage = true
+web_search = "disabled"
+
+[projects."/root"]
+trust_level = "trusted"
+
+[projects."/data/source/aione-cli"]
+trust_level = "trusted"
+"#;
+        let configs = vec![fixture_config("codex", "config", disk_toml)];
+        let mappings = vec![];
+
+        let out = render_configs(
+            "minimaxi-openai",
+            "https://api.minimaxi.com/v1",
+            "sk-test",
+            "MiniMax-M3",
+            &mappings,
+            &configs,
+            None,
+            test_path_for,
+        );
+
+        assert_eq!(out.len(), 1);
+        let doc: toml_edit::DocumentMut = out[0].content.parse().unwrap();
+        assert_eq!(doc["model_provider"].as_str(), Some("custom"));
+        assert_eq!(doc["model"].as_str(), Some("MiniMax-M3"));
+        assert_eq!(
+            doc["model_providers"]["custom"]["name"].as_str(),
+            Some("minimaxi-openai")
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["base_url"].as_str(),
+            Some("https://api.minimaxi.com/v1")
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["api_key"].as_str(),
+            Some("sk-test")
+        );
+        // 用户基线保留
+        assert!(doc["disable_response_storage"].as_bool().unwrap_or(false));
+        assert_eq!(doc["web_search"].as_str(), Some("disabled"));
+        assert_eq!(
+            doc["projects"]["/root"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert_eq!(
+            doc["projects"]["/data/source/aione-cli"]["trust_level"].as_str(),
+            Some("trusted")
+        );
     }
 }

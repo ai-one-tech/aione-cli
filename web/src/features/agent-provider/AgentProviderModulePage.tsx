@@ -21,22 +21,35 @@ export function AgentProviderModulePage() {
       <div>
         <h2 className="text-lg font-semibold">{t('agentProvider.title')}</h2>
       </div>
-      <div className="flex gap-2 border-b">
-        {tabs.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => setTab(item.id)}
-            className={cn(
-              'rounded-t-md px-3 py-1 text-sm transition-colors',
-              tab === item.id
-                ? 'bg-background text-foreground shadow-sm'
-                : 'text-muted-foreground',
-            )}
-          >
-            {item.label}
-          </button>
-        ))}
+      <div className="flex gap-1 border-b">
+        {tabs.map((item) => {
+          const active = tab === item.id
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              aria-current={active ? 'page' : undefined}
+              className={cn(
+                'relative rounded-t-md px-3 py-1.5 text-sm transition-colors',
+                active
+                  ? 'text-foreground font-medium'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              {item.label}
+              {/* 选中态指示条 —— 只在 active 时渲染一根 primary 色横线,
+                  覆盖在外层 border-b 上,这就是唯一的"选中线",不会双线。
+                  非选中态直接不渲染,外层 border-b 自带的灰线作为 tab 容器底线。 */}
+              {active && (
+                <span
+                  aria-hidden
+                  className="absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-primary translate-y-px"
+                />
+              )}
+            </button>
+          )
+        })}
       </div>
       {tab === 'providers' && <ProvidersPanel />}
       {tab === 'agents' && <AgentsPanel />}

@@ -1,14 +1,13 @@
 // web/src/features/agent-provider/hooks/useAgents.ts
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { agentProviderApi } from '../api'
-import type { NewCustomAgent, NewMapping, UpsertConfig } from '../types'
+import type { NewCustomAgent, UpsertConfig } from '../types'
 // refresh-baseline 的 hook: 不依赖 types 里的特殊类型, 直接返回 per-role 数组。
 
 export const agentKeys = {
   all: ['agent-provider', 'agents'] as const,
   detail: (id: string) => [...agentKeys.all, id] as const,
   configs: (id: string) => [...agentKeys.all, id, 'configs'] as const,
-  mappings: (id: string) => [...agentKeys.all, id, 'mappings'] as const,
   binding: (id: string) => [...agentKeys.all, id, 'binding'] as const,
   installations: (id: string) => [...agentKeys.all, id, 'installations'] as const,
 }
@@ -81,22 +80,6 @@ export function useRefreshBaseline(agentId: string) {
   return useMutation({
     mutationFn: () => agentProviderApi.refreshBaseline(agentId),
     onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.configs(agentId) }),
-  })
-}
-
-export function useAgentMappings(agentId: string | null) {
-  return useQuery({
-    queryKey: agentId ? agentKeys.mappings(agentId) : (['agent-provider', 'agents', 'noop'] as const),
-    queryFn: () => (agentId ? agentProviderApi.listMappings(agentId) : Promise.resolve([])),
-    enabled: !!agentId,
-  })
-}
-
-export function useReplaceMappings(agentId: string) {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: (mappings: NewMapping[]) => agentProviderApi.replaceMappings(agentId, mappings),
-    onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.mappings(agentId) }),
   })
 }
 
