@@ -33,7 +33,7 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
   const { t } = useI18n()
   const { data: providers = [] } = useProviders()
   const { data: binding } = useBinding(agentId)
-  const { data: configs = [] } = useAgentConfigs(agentId)
+  const { data: configs = [], refetch: refetchConfigs } = useAgentConfigs(agentId)
   const { data: credResp } = useCredentialsList()
   const credentials = credResp?.credentials ?? []
 
@@ -114,6 +114,14 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
   // 走 onClose → open=false → 这里早 return, 不会污染草稿。
   useEffect(() => {
     if (!open) return
+    // 打开时主动 refetch: 后端基线可能在 dialog 关闭期间被修改
+    // (例如 AgentsPanel 里点了「从磁盘刷新基线」、或别的会话改了 DB),
+    // 缓存里的 configs 可能已经过期甚至为空 —— 不主动刷的话,
+    // 用户得绕一圈回到 AgentsPanel 触发查询失效, 体验割裂.
+    // 失败也不致命, 后端自身有 staleTime; 静默吞错即可.
+    if (agentId) {
+      refetchConfigs().catch(() => {})
+    }
     if (!binding) return
     setProviderId(binding.provider_id)
     setModelId(binding.default_model_id)
@@ -122,7 +130,7 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     setPreviewFiles([])
     previewMut.reset()
     applyMut.reset()
-  }, [open, agentId, binding])
+  }, [open, agentId, binding, refetchConfigs])
 
   // configs 加载后默认勾选所有 role
   useEffect(() => {

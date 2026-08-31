@@ -4,9 +4,9 @@
 //! `render(&cfg.content, &ctx)`（只对 `{{KEY}}` 占位符做字符串替换，会丢基线
 //! 里的非 provider 字段）；改走这里的 `merge_into_baseline_json` /
 //! `merge_into_baseline_toml` —— 在基线配置上写入 provider 字段（base_url /
-//! api_key / model），其它键（包括 mcpServers / permissions / theme / 自定义键
-//! / `[projects.*]` 子表 / `wire_api` / `requires_openai_auth` 等 codex 特有
-//! 配置）原样保留。
+//! experimental_bearer_token / model），其它键（包括 mcpServers / permissions /
+//! theme / 自定义键 / `[projects.*]` 子表 / `wire_api` / `requires_openai_auth`
+//! 等 codex 特有配置）原样保留。
 //!
 //! ## 当前覆盖范围
 //! - JSON: `claude-code/settings`、`codex/auth`
@@ -53,8 +53,9 @@ pub struct ProviderFieldPaths {
 /// `codex/config` 的特殊结构: provider 信息写在一个嵌套子表里, 而不是直接
 /// 覆盖顶层字段 —— codex CLI 用顶层 `model_provider = "<alias>"` 引用
 /// `[model_providers.<alias>]` 段; 切 provider 时 alias 固定 (目前固定为
-/// `"custom"`), 段内 `base_url` / `api_key` / `name` 被覆盖, 其它键
-/// (`wire_api` / `requires_openai_auth` 等用户手设项) 原样保留。
+/// `"custom"`), 段内 `base_url` / `experimental_bearer_token` / `name` /
+/// `wire_api` (默认 `"responses"`) / `requires_openai_auth` (默认 `false`)
+/// 被覆盖或补齐, 其它键原样保留。
 #[derive(Debug, Clone)]
 pub struct TomlFieldPaths {
     /// 顶层 `model_provider` 字段的值 —— 引用 `[model_providers.<alias>]` 段
@@ -230,12 +231,27 @@ pub fn merge_into_baseline_toml(
         .as_table_mut()
         .with_context(|| format!("model_providers.{} exists but is not a table", paths.model_provider_alias))?;
 
-    // 段内字段: 覆盖 3 个 provider 字段, 其它键原样保留 (wire_api /
-    // requires_openai_auth 等用户手设项不动 —— toml_edit 的 `insert` 只
-    // 替换同名键, 不会动兄弟键)。
+    // 段内字段: 覆盖 provider 核心字段, 其它键原样保留 (用户手设项不动
+    // —— toml_edit 的 `insert` 只替换同名键, 不会动兄弟键)。
     alias_table.insert("name", Item::Value(Value::from(provider_name)));
     alias_table.insert("base_url", Item::Value(Value::from(provider_base_url)));
-    alias_table.insert("api_key", Item::Value(Value::from(provider_api_key)));
+    // codex CLI 0.x 当前用 `experimental_bearer_token` 字段携带 token
+    // (走 `Authorization: Bearer ...`), 而不是历史遗留的 `api_key`。
+    alias_table.insert(
+        "experimental_bearer_token",
+        Item::Value(Value::from(provider_api_key)),
+    );
+    // wire_api / requires_openai_auth 有 codex 期望的默认值; 仅在基线
+    // 缺失时写入 —— 用户手设值保留(切 provider 时不漂移)。
+    if !alias_table.contains_key("wire_api") {
+        alias_table.insert("wire_api", Item::Value(Value::from("responses")));
+    }
+    if !alias_table.contains_key("requires_openai_auth") {
+        alias_table.insert(
+            "requires_openai_auth",
+            Item::Value(Value::from(false)),
+        );
+    }
 
     Ok(doc.to_string())
 }
@@ -583,8 +599,17 @@ mod tests {
             Some("https://api.minimaxi.com/v1")
         );
         assert_eq!(
-            doc["model_providers"]["custom"]["api_key"].as_str(),
+            doc["model_providers"]["custom"]["experimental_bearer_token"].as_str(),
             Some("sk-test")
+        );
+        // 空 baseline → 写入 codex 默认值
+        assert_eq!(
+            doc["model_providers"]["custom"]["wire_api"].as_str(),
+            Some("responses")
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["requires_openai_auth"].as_bool(),
+            Some(false)
         );
     }
 
@@ -621,7 +646,7 @@ requires_openai_auth = true
         .unwrap();
         let doc: toml_edit::DocumentMut = out.parse().unwrap();
 
-        // provider 3 个字段被覆盖
+        // provider 字段被覆盖 / 补齐
         assert_eq!(doc["model_provider"].as_str(), Some("custom"));
         assert_eq!(doc["model"].as_str(), Some("MiniMax-M3"));
         assert_eq!(
@@ -633,7 +658,7 @@ requires_openai_auth = true
             Some("https://api.minimaxi.com/v1")
         );
         assert_eq!(
-            doc["model_providers"]["custom"]["api_key"].as_str(),
+            doc["model_providers"]["custom"]["experimental_bearer_token"].as_str(),
             Some("sk-new")
         );
 
@@ -648,11 +673,20 @@ requires_openai_auth = true
             doc["projects"]["/data/source/aione-studio"]["trust_level"].as_str(),
             Some("trusted")
         );
-        // [model_providers.custom] 段内 user-set 字段保留
+        // [model_providers.custom] 段内 user-set 字段保留:
+        // merge 不再向 `api_key` 写入,改为 `experimental_bearer_token`;
+        // 基线里若已有老式 api_key 项,toml_edit 的 insert 只动同名键,
+        // 老项保留。wire_api / requires_openai_auth 已存在则不覆盖。
+        assert_eq!(
+            doc["model_providers"]["custom"]["api_key"].as_str(),
+            Some("sk-old"),
+            "merge 不再写入 api_key 字段;基线里的同名项保持原样"
+        );
         assert_eq!(
             doc["model_providers"]["custom"]["wire_api"].as_str(),
             Some("responses")
         );
+        // requires_openai_auth = true 是用户手设值 → 保留,不漂移到 false。
         assert!(doc["model_providers"]["custom"]["requires_openai_auth"]
             .as_bool()
             .unwrap_or(false));
@@ -689,8 +723,22 @@ trust_level = "trusted"
             Some("https://api.minimaxi.com/v1")
         );
         assert_eq!(
-            doc["model_providers"]["custom"]["api_key"].as_str(),
+            doc["model_providers"]["custom"]["experimental_bearer_token"].as_str(),
             Some("sk-new")
+        );
+        // 老式 api_key 仍保留(merge 不动用户手设项)
+        assert_eq!(
+            doc["model_providers"]["custom"]["api_key"].as_str(),
+            Some("sk-old")
+        );
+        // 默认值被补齐
+        assert_eq!(
+            doc["model_providers"]["custom"]["wire_api"].as_str(),
+            Some("responses")
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["requires_openai_auth"].as_bool(),
+            Some(false)
         );
         assert_eq!(
             doc["projects"]["/foo"]["trust_level"].as_str(),
@@ -720,6 +768,21 @@ web_search = "disabled"
             doc["model_providers"]["custom"]["base_url"].as_str(),
             Some("https://api.minimaxi.com/v1")
         );
+        assert_eq!(
+            doc["model_providers"]["custom"]["experimental_bearer_token"].as_str(),
+            Some("sk-test")
+        );
+        // 默认值补齐:即使基线里没 [model_providers] 段,新建时也要带
+        // wire_api / requires_openai_auth,这样 codex CLI 启动时不会因为
+        // 缺字段而用错协议.
+        assert_eq!(
+            doc["model_providers"]["custom"]["wire_api"].as_str(),
+            Some("responses")
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["requires_openai_auth"].as_bool(),
+            Some(false)
+        );
         assert!(doc["disable_response_storage"].as_bool().unwrap_or(false));
     }
 
@@ -744,6 +807,67 @@ web_search = "disabled"
         assert_eq!(
             doc["model_providers"]["custom"]["base_url"].as_str(),
             Some("https://api.minimaxi.com/v1")
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["experimental_bearer_token"].as_str(),
+            Some("sk-test")
+        );
+        // 默认值在 baseline 不存在的段里也要补
+        assert_eq!(
+            doc["model_providers"]["custom"]["wire_api"].as_str(),
+            Some("responses")
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["requires_openai_auth"].as_bool(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn toml_merge_does_not_overwrite_user_set_wire_api_and_requires_openai_auth() {
+        // 用户手设了 wire_api / requires_openai_auth → 切 provider 时 merge
+        // 只覆盖 name / base_url / experimental_bearer_token,这两个键不动。
+        let baseline = r#"
+[model_providers.custom]
+name = "old"
+base_url = "https://old"
+experimental_bearer_token = "sk-old"
+wire_api = "chat"
+requires_openai_auth = true
+"#;
+        let out = merge_into_baseline_toml(
+            baseline,
+            &codex_config_paths(),
+            "minimaxi-openai",
+            "https://api.minimaxi.com/v1",
+            "sk-new",
+            "MiniMax-M3",
+        )
+        .unwrap();
+        let doc: toml_edit::DocumentMut = out.parse().unwrap();
+        // 用户值原样保留
+        assert_eq!(
+            doc["model_providers"]["custom"]["wire_api"].as_str(),
+            Some("chat"),
+            "用户手设 wire_api 必须保留,不能漂移到默认 \"responses\""
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["requires_openai_auth"].as_bool(),
+            Some(true),
+            "用户手设 requires_openai_auth = true 必须保留,不能漂移到 false"
+        );
+        // 其它字段被覆盖
+        assert_eq!(
+            doc["model_providers"]["custom"]["name"].as_str(),
+            Some("minimaxi-openai")
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["base_url"].as_str(),
+            Some("https://api.minimaxi.com/v1")
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["experimental_bearer_token"].as_str(),
+            Some("sk-new")
         );
     }
 
