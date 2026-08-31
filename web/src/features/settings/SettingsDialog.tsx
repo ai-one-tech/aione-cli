@@ -8,28 +8,21 @@ import { UserCredentialsPanel, type UserCredentialsHandle } from './UserCredenti
 export function SettingsDialog({
   open,
   terminalLogLines,
-  terminalLogBytesPerLine,
-  terminalLogBytesPerRun,
-  terminalLogListLines,
   probeRetentionDays,
   runsRetentionDays,
-  pm2PollIntervalSecs,
-  termGridPollIntervalSecs,
   language,
   error,
   isSaving,
   onClose,
   onSubmit,
   onTerminalLogLinesChange,
-  onTerminalLogBytesPerLineChange,
-  onTerminalLogBytesPerRunChange,
-  onTerminalLogListLinesChange,
+  // 以下 props 暂不解构：对应表单项已从弹窗隐藏，但类型签名与调用方传参
+  // 全部保留，需要时把表单项恢复回来即可。
+  // terminalLogBytesPerLine / terminalLogBytesPerRun / terminalLogListLines
+  // pm2PollIntervalSecs / termGridPollIntervalSecs / autoStartDelaySecs
+  // 及各自的 onChange 回调
   onProbeRetentionDaysChange,
   onRunsRetentionDaysChange,
-  onPm2PollIntervalSecsChange,
-  onTermGridPollIntervalSecsChange,
-  autoStartDelaySecs,
-  onAutoStartDelaySecsChange,
   onLanguageChange,
   credentialsRef,
   onBeforeSubmit,
@@ -65,19 +58,14 @@ export function SettingsDialog({
   credentialsBusy?: boolean
 }) {
   const { t } = useI18n()
+  // 只校验仍在弹窗中展示的字段；已隐藏的字段由 App.tsx 维护原值，
+  // 用户无法编辑，不参与提交按钮的可用性判断。
   const canSubmit =
     !isSaving &&
     !credentialsBusy &&
     !!terminalLogLines &&
-    !!terminalLogBytesPerLine &&
-    !!terminalLogBytesPerRun &&
-    !!terminalLogListLines &&
     !!probeRetentionDays &&
-    !!runsRetentionDays &&
-    !!pm2PollIntervalSecs &&
-    !!termGridPollIntervalSecs &&
-    autoStartDelaySecs !== '' &&
-    Number(autoStartDelaySecs) >= 0
+    !!runsRetentionDays
 
   return (
     <Dialog
@@ -139,51 +127,14 @@ export function SettingsDialog({
           />
           <p className="text-xs text-muted-foreground">{t('settings.logLinesHint')}</p>
         </div>
-        <div className="space-y-2">
-          <label htmlFor="terminal-log-bytes-per-line" className="block text-sm font-medium">
-            {t('settings.logBytesPerLine')}
-          </label>
-          <Input
-            id="terminal-log-bytes-per-line"
-            type="number"
-            min={1}
-            step={1}
-            value={terminalLogBytesPerLine}
-            onChange={(event) => onTerminalLogBytesPerLineChange(event.target.value)}
-            required
-          />
-          <p className="text-xs text-muted-foreground">{t('settings.logBytesPerLineHint')}</p>
-        </div>
-        <div className="space-y-2">
-          <label htmlFor="terminal-log-bytes-per-run" className="block text-sm font-medium">
-            {t('settings.logBytesPerRun')}
-          </label>
-          <Input
-            id="terminal-log-bytes-per-run"
-            type="number"
-            min={1}
-            step={1}
-            value={terminalLogBytesPerRun}
-            onChange={(event) => onTerminalLogBytesPerRunChange(event.target.value)}
-            required
-          />
-          <p className="text-xs text-muted-foreground">{t('settings.logBytesPerRunHint')}</p>
-        </div>
-        <div className="space-y-2">
-          <label htmlFor="terminal-log-list-lines" className="block text-sm font-medium">
-            {t('settings.logListLines')}
-          </label>
-          <Input
-            id="terminal-log-list-lines"
-            type="number"
-            min={1}
-            step={1}
-            value={terminalLogListLines}
-            onChange={(event) => onTerminalLogListLinesChange(event.target.value)}
-            required
-          />
-          <p className="text-xs text-muted-foreground">{t('settings.logListLinesHint')}</p>
-        </div>
+        {/* 以下字段不再在设置弹窗展示，但 props / state / 提交链路全部保留，
+            后续需要时把对应表单项恢复即可：
+            - 单条日志字节上限 terminalLogBytesPerLine
+            - 单任务日志总字节上限 terminalLogBytesPerRun
+            - 列表接口每任务返回行数 terminalLogListLines
+            - PM2 外部变化轮询间隔 pm2PollIntervalSecs
+            - TermGrid .tg 文件轮询间隔 termGridPollIntervalSecs
+            - 自动启动延迟 autoStartDelaySecs */}
         <div className="space-y-2">
           <label htmlFor="probe-retention-days" className="block text-sm font-medium">
             {t('settings.probeRetentionDays')}
@@ -213,51 +164,6 @@ export function SettingsDialog({
             required
           />
           <p className="text-xs text-muted-foreground">{t('settings.runsRetentionDaysHint')}</p>
-        </div>
-        <div className="space-y-2">
-          <label htmlFor="pm2-poll-interval-secs" className="block text-sm font-medium">
-            {t('settings.pm2PollIntervalSecs')}
-          </label>
-          <Input
-            id="pm2-poll-interval-secs"
-            type="number"
-            min={1}
-            step={1}
-            value={pm2PollIntervalSecs}
-            onChange={(event) => onPm2PollIntervalSecsChange(event.target.value)}
-            required
-          />
-          <p className="text-xs text-muted-foreground">{t('settings.pm2PollIntervalSecsHint')}</p>
-        </div>
-        <div className="space-y-2">
-          <label htmlFor="term-grid-poll-interval-secs" className="block text-sm font-medium">
-            {t('settings.termGridPollIntervalSecs')}
-          </label>
-          <Input
-            id="term-grid-poll-interval-secs"
-            type="number"
-            min={1}
-            step={1}
-            value={termGridPollIntervalSecs}
-            onChange={(event) => onTermGridPollIntervalSecsChange(event.target.value)}
-            required
-          />
-          <p className="text-xs text-muted-foreground">{t('settings.termGridPollIntervalSecsHint')}</p>
-        </div>
-        <div className="space-y-2">
-          <label htmlFor="auto-start-delay-secs" className="block text-sm font-medium">
-            {t('settings.autoStartDelaySecs')}
-          </label>
-          <Input
-            id="auto-start-delay-secs"
-            type="number"
-            min={0}
-            step={1}
-            value={autoStartDelaySecs}
-            onChange={(event) => onAutoStartDelaySecsChange(event.target.value)}
-            required
-          />
-          <p className="text-xs text-muted-foreground">{t('settings.autoStartDelaySecsHint')}</p>
         </div>
         <div className="space-y-2 border-t border-border/60 pt-4">
           <div>

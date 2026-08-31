@@ -256,7 +256,7 @@ async fn serve(
     if let Some(n) = workers_override {
         state.inner.config.write().await.server.workers = n;
     }
-    // 启动 agent_provider 定时备份 + 清理
+    // 启动 agent_provider 定时备份 + 清理 + 版本扫描
     {
         let db = state.inner.db.clone();
         // Seed the builtin agent registry on startup. Idempotent
@@ -267,7 +267,19 @@ async fn serve(
         // Task 1 fix: cleanup_old_backups is a free function in
         // `agent_provider::backups` (the `AgentProviderDb` trait was removed).
         crate::agent_provider::backups::cleanup_old_backups(&db).ok();
-        crate::agent_provider::backups::spawn_scheduled_backup_loop(db);
+        crate::agent_provider::backups::spawn_scheduled_backup_loop(db.clone());
+        // 每小时 + 启动首轮：扫描每个 builtin agent 的本地 + 远端版本，
+        // 写回 ap_agents 的 5 个版本相关列（installed_version / latest_version /
+        // latest_version_checked_at / latest_version_error / upgrade_available）。
+        // 失败仅 warn 不阻断；单条 agent 失败由内部循环兜底，不影响其他三条。
+        let registry_url = state.inner.config.read().await.settings.npm_registry_url.clone();
+        let github_token = state.inner.config.read().await.settings.github_token.clone();
+        crate::agent_provider::scheduler::spawn_agent_version_scan_loop(
+            db,
+            registry_url,
+            github_token,
+            state.inner.heartbeats.clone(),
+        );
     }
     // Startup check: if the credentials file is present, the service MUST be
     // running as root. Spawning an Action child as a different uid is only

@@ -1,18 +1,22 @@
 //! 本地智能体管理。
 //!
 //! - `AGENT_REGISTRY` 是内置 agent 注册表（claude-code / codex / gemini-cli / hermes）。
-//! - `scan_agents()` 对每个内置 agent 跑"binary_name + --version"探活，缓存
-//!   discovered_version 到内存；用户后续可基于结果一键安装/升级。
-//! - 用户可通过 `ap_agents(kind='custom')` 添加自定义 agent。
+//! - `scan_and_persist_agent_versions()` 由定时器 / 手动刷新触发：对每个
+//!   builtin agent 并发做本地 probe + 远端拉取 + 算 upgrade_available + 写库。
+//! - `list_agents()` 直接从 DB 读（含已写入的 latest_version / upgrade_available），
+//!   由前端消费。
 //!
-//! 本文件的公开 API（[`list_agents`] / [`scan_agents`] / [`sync_registry_to_db`] /
-//! [`create_custom_agent`] / [`delete_custom_agent`]）将在后续任务（HTTP API、agent 绑定、
-//! 一键切换 Provider）中接入生产路径；当前仅单元测试引用，每个函数单独标
-//! `#[allow(dead_code)]` 以抑制 rustc 噪声。
+//! 本文件的公开 API（[`list_agents`] / [`sync_registry_to_db`] /
+//! [`scan_and_persist_agent_versions`] / [`compute_upgrade_available`]）将在
+//! 后续任务（HTTP API、agent 绑定、一键切换 Provider）中接入生产路径；当前仅
+//! 单元测试引用，每个函数单独标 `#[allow(dead_code)]` 以抑制 rustc 噪声。
 
+use crate::agent_provider::latest_version::{fetch_github_latest, fetch_npm_latest};
 use crate::db::Database;
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use std::process::Command;
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::agent_provider::configs::ConfigFormat;
@@ -21,38 +25,38 @@ use crate::agent_provider::configs::ConfigFormat;
 pub struct Agent {
     pub id: String,
     pub display_name: String,
-    pub kind: AgentKind,
     pub binary_name: String,
     pub version_arg: String,
     pub website: Option<String>,
+    /// 本地安装版本：定时器跑 `binary --version` 探测得到。失败 / 未装时 NULL。
     pub installed_version: Option<String>,
+    /// 远端最新版本（按 builtin spec 的 latest_version_source 拉取）。失败时
+    /// 保留上一次成功值（never clear on transient error 语义）。
+    pub latest_version: Option<String>,
+    /// 上次成功拉取 latest_version 的时间（RFC3339）。仅后端 observability 用，
+    /// 前端不展示。失败时也写（"检查尝试发生过"）。
+    pub latest_version_checked_at: Option<String>,
+    /// latest_version 拉取失败时的错误信息；成功 / 未尝试 时为 None。
+    pub latest_version_error: Option<String>,
+    /// 后端算好的"是否需要升级"布尔派生值。前端只判断 true/false：
+    /// - true → 显示升级按钮
+    /// - false → 不显示升级按钮（已最新 / 信息不全 / 解析失败 都走这一路）
+    pub upgrade_available: bool,
     pub created_at: String,
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentKind {
-    Builtin,
-    Custom,
-}
-
-impl AgentKind {
-    // Wired in Task 11: HTTP API layer (serializing / filtering).
-    #[allow(dead_code)]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
-            Self::Custom => "custom",
-        }
-    }
-    pub fn parse(s: &str) -> anyhow::Result<Self> {
-        match s {
-            "builtin" => Ok(Self::Builtin),
-            "custom" => Ok(Self::Custom),
-            other => Err(anyhow::anyhow!("unknown kind: {other}")),
-        }
-    }
+/// 远端"最新版本"的来源。claude-code/codex/gemini-cli 都发 npm 包；hermes 走
+/// GitHub releases（它没有 npm 包，安装来自 curl | bash）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatestVersionSource {
+    /// 从 npm registry 取 `dist-tags.latest`。`pkg` 是完整 npm 包名（含 scope）。
+    Npm(&'static str),
+    /// 从 GitHub releases 取 `tag_name`。`owner` / `repo` 是 GitHub repo 坐标。
+    Github {
+        owner: &'static str,
+        repo: &'static str,
+    },
 }
 
 /// 内置 agent 静态注册表（命令清单在安装时使用）。
@@ -63,6 +67,7 @@ pub struct AgentSpec {
     // Wired in Task 10: install/upgrade via action_runs.
     #[allow(dead_code)]
     pub install_cmd: &'static [&'static str],
+    pub latest_version_source: LatestVersionSource,
     pub website: &'static str,
 }
 
@@ -72,6 +77,7 @@ pub const AGENT_REGISTRY: &[AgentSpec] = &[
         display_name: "Claude Code",
         binary_name: "claude",
         install_cmd: &["npm", "install", "-g", "@anthropic-ai/claude-code"],
+        latest_version_source: LatestVersionSource::Npm("@anthropic-ai/claude-code"),
         website: "https://docs.claude.com/en/docs/claude-code",
     },
     AgentSpec {
@@ -79,6 +85,7 @@ pub const AGENT_REGISTRY: &[AgentSpec] = &[
         display_name: "Codex CLI",
         binary_name: "codex",
         install_cmd: &["npm", "install", "-g", "@openai/codex"],
+        latest_version_source: LatestVersionSource::Npm("@openai/codex"),
         website: "https://github.com/openai/codex",
     },
     AgentSpec {
@@ -86,6 +93,7 @@ pub const AGENT_REGISTRY: &[AgentSpec] = &[
         display_name: "Gemini CLI",
         binary_name: "gemini",
         install_cmd: &["npm", "install", "-g", "@google/gemini-cli"],
+        latest_version_source: LatestVersionSource::Npm("@google/gemini-cli"),
         website: "https://github.com/google-gemini/gemini-cli",
     },
     AgentSpec {
@@ -100,18 +108,108 @@ pub const AGENT_REGISTRY: &[AgentSpec] = &[
             "|",
             "bash",
         ],
+        latest_version_source: LatestVersionSource::Github {
+            owner: "NousResearch",
+            repo: "hermes-agent",
+        },
         website: "https://github.com/NousResearch/hermes-agent",
     },
 ];
 
-/// 探测单个 binary 的版本（调用 `binary --version` 并 trim 首行）。
+/// 探测单个 binary 的版本（调用 `binary --version` 并提取首段合法版本号）。
+///
+/// 不同 binary 的 `--version` 输出形态差异很大，例如：
+/// - `claude --version`        → `"2.1.205 (Claude Code)"`
+/// - `codex --version`         → `"codex-cli 0.144.6"`
+/// - `gemini --version`        → `"0.53.0"`
+/// - 某些工具会带 `v` 前缀   → `"v1.2.3"`
+///
+/// 这里不能简单 trim 后整行塞进 DB —— 后续 `compute_upgrade_available` 用严格
+/// `semver::Version::parse` 比对，"2.1.205 (Claude Code)" / "codex-cli 0.144.6"
+/// 这种带后缀/前缀的字符串会解析失败，导致 `upgrade_available` 永远 false，
+/// 升级按钮永远不亮。
+///
+/// 解析策略：
+/// 1. 行首剥掉可选 `v`/`V` 前缀。
+/// 2. 按"合法 semver 字符"切出首段连续子串（`is_semver_char` 包含 `-` 是因为
+///    pre-release / build metadata 需要它，但**主版本号必须以数字开头**，因
+///    此把 `-` 放在字符集里没问题，但切词时第一段不能是 "codex-cli" 之类的
+///    字母+连写）。切出后立即 `semver::Version::parse` 校验。
+/// 3. 校验失败（例如 "codex-cli 0.144.6" 的首段是 "codex-cli"，parse 不过）：
+///    按空白拆 token，跳过空 token，对每个 token 重新跑同一提取逻辑。第一个
+///    解析成功的 token 胜出；都失败返回 None（输出里确实没有合法版本号，
+///    此时不应把垃圾塞进 DB）。
+fn extract_semver_from_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    // 允许带可选的 `v` / `V` 前缀。
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    // semver 合法字符：[0-9] . - + ASCII alnum（pre-release / build metadata 用）。
+    // 按"首段连续合法字符"截取，避免 "codex-cli 0.144.6" 里的 "codex" 被吞。
+    let end = without_v
+        .find(|c: char| !is_semver_char(c))
+        .unwrap_or(without_v.len());
+    let candidate = without_v[..end].trim();
+    if !candidate.is_empty() {
+        if let Ok(v) = semver::Version::parse(candidate) {
+            return Some(v.to_string());
+        }
+    }
+    // Fallback：首段 parse 失败（典型："codex-cli 0.144.6" 切出 "codex-cli"，
+    // 不是合法 semver）。按空白拆 token 挨个试，第一个能解析的胜出。
+    for token in without_v.split_whitespace() {
+        let t = token
+            .strip_prefix('v')
+            .or_else(|| token.strip_prefix('V'))
+            .unwrap_or(token);
+        let t_end = t.find(|c: char| !is_semver_char(c)).unwrap_or(t.len());
+        let t_candidate = t[..t_end].trim();
+        if t_candidate.is_empty() {
+            continue;
+        }
+        if let Ok(v) = semver::Version::parse(t_candidate) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn is_semver_char(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'A'..='Z' | 'a'..='z')
+}
+
+/// 探测单个 binary 的版本（调用 `binary --version` 并取首段合法 semver）。
+///
+/// 返回 `Some(version)` 表示成功解析出 semver 字符串（写库后能直接进
+/// `compute_upgrade_available` 比对）；返回 `None` 表示探测失败 / 输出无
+/// 合法版本号 —— 此时 DB 写 NULL，下游走"信息不全"分支，不冒险升级。
 pub fn probe_version(binary: &str, version_arg: &str) -> Option<String> {
     let out = Command::new(binary).arg(version_arg).output().ok()?;
     if !out.status.success() {
         return None;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.lines().next().map(|s| s.trim().to_string())
+    let line = stdout.lines().next()?.trim();
+    extract_semver_from_line(line)
+}
+
+/// 计算"是否需要升级"。
+///
+/// 规则：
+/// - 任一版本为 None → false（信息不全，不冒险升级）
+/// - 任一版本无法 parse 为 semver → false（不知道哪个新）
+/// - 解析成功且 installed < latest → true
+/// - 其他情况（installed == latest / installed > latest / installed 解析成功但 latest 解析失败）→ false
+pub fn compute_upgrade_available(installed: Option<&str>, latest: Option<&str>) -> bool {
+    let (Some(i), Some(l)) = (installed, latest) else {
+        return false;
+    };
+    let (Ok(iv), Ok(lv)) = (semver::Version::parse(i.trim()), semver::Version::parse(l.trim())) else {
+        return false;
+    };
+    iv < lv
 }
 
 /// 根据 agent_id 在内置注册表里查 spec。找不到返回 None。
@@ -138,41 +236,30 @@ pub fn sync_registry_to_db(db: &Database) -> anyhow::Result<()> {
 
 // Wired in Task 11: HTTP API layer.
 #[allow(dead_code)]
-pub fn scan_agents(db: &Database) -> anyhow::Result<Vec<Agent>> {
-    let agents = list_agents(db)?;
-    Ok(agents
-        .into_iter()
-        .map(|mut a| {
-            a.installed_version = probe_version(&a.binary_name, &a.version_arg);
-            a
-        })
-        .collect())
-}
-
-// Wired in Task 11: HTTP API layer.
-#[allow(dead_code)]
 pub fn list_agents(db: &Database) -> anyhow::Result<Vec<Agent>> {
     let conn = db.conn()?;
     let mut stmt = conn.prepare(
-        "select id, display_name, kind, binary_name, version_arg, website, created_at, updated_at \
-         from ap_agents order by kind asc, display_name asc",
+        "select id, display_name, binary_name, version_arg, website, \
+                installed_version, latest_version, latest_version_checked_at, \
+                latest_version_error, upgrade_available, \
+                created_at, updated_at \
+         from ap_agents order by display_name asc",
     )?;
     let rows = stmt.query_map([], |r| {
-        let kind: String = r.get(2)?;
-        let kind = AgentKind::parse(&kind).map_err(|e| {
-            let msg = format!("invalid kind in ap_agents row: {e}");
-            rusqlite::Error::ToSqlConversionFailure(msg.into())
-        })?;
+        let upgrade_available_int: i64 = r.get(9)?;
         Ok(Agent {
             id: r.get(0)?,
             display_name: r.get(1)?,
-            kind,
-            binary_name: r.get(3)?,
-            version_arg: r.get(4)?,
-            website: r.get(5)?,
-            installed_version: None,
-            created_at: r.get(6)?,
-            updated_at: r.get(7)?,
+            binary_name: r.get(2)?,
+            version_arg: r.get(3)?,
+            website: r.get(4)?,
+            installed_version: r.get(5)?,
+            latest_version: r.get(6)?,
+            latest_version_checked_at: r.get(7)?,
+            latest_version_error: r.get(8)?,
+            upgrade_available: upgrade_available_int != 0,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
         })
     })?;
     let mut out = Vec::new();
@@ -182,45 +269,192 @@ pub fn list_agents(db: &Database) -> anyhow::Result<Vec<Agent>> {
     Ok(out)
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct NewCustomAgent {
-    pub id: Option<String>,
-    pub display_name: String,
-    pub binary_name: String,
-    pub version_arg: Option<String>,
-    pub website: Option<String>,
-}
+/// 对每个 builtin agent 做：
+/// 1) 本地 `probe_version`（spawn_blocking 跑 `binary --version`）
+/// 2) 远端拉取（按 spec 的 `latest_version_source` 走 npm / GitHub）
+/// 3) 计算 `upgrade_available`（semver < 比较）
+/// 4) UPDATE ap_agents 写 5 列：installed_version / latest_version /
+///    latest_version_checked_at / latest_version_error / upgrade_available
+///
+/// 并发而非串行（之前串行 4×5s 最坏 20s，挂死时无 fallback）：
+/// 4 个 builtin 用 `futures_util::future::join_all` 并发跑，最坏 wall-time ≈
+/// `PER_REQUEST_TIMEOUT` + 一点 spawn 开销 ≈ 5s（启动期/手动 refresh 体感
+/// 从"20s"降到"≤6s"）。`futures-util` 已在 Cargo.toml 依赖里，无新增 crate。
+/// 整体 deadline ≤ 6s 且 ≤ refresh_agents handler 的 REFRESH_HANDLER_DEADLINE
+/// （8s），确保 scan 永远在 handler 之前结束 —— 否则 handler 会先超时返回
+/// stale 快照，留下一条 scan 警告噪音。超时返回 `Ok(())` + warn，前端不再
+/// spinner 永久。
+///
+/// 失败语义（Q19 锁定）：
+/// - 远端拉取失败 → **保留** `latest_version` 上一次成功值（不写 NULL）；
+///   `latest_version_error` 记错误字符串便于排查；`upgrade_available` 保持
+///   上轮值（installed / latest 都未变）。
+/// - 本地 probe 失败 → `installed_version` 写 NULL（覆盖上次的探测结果，
+///   因为 binary 可能被卸载）。
+///
+/// 单条 agent 失败不影响其他三条；整体返回 `Ok(())` 即使部分失败。
+pub async fn scan_and_persist_agent_versions(
+    db: &Database,
+    http_client: &reqwest::Client,
+    registry_url: &str,
+    github_token: Option<&str>,
+    per_request_timeout: Duration,
+) -> anyhow::Result<()> {
+    // 整体 deadline：单条超时 + 1s 缓冲（并发下最坏 1 条拖到底 + DB 写库）。
+    // 关键：必须 ≤ refresh_agents handler 的 REFRESH_HANDLER_DEADLINE（8s），
+    // 否则 handler 会先超时返回 stale 快照，留下一条 scan deadline 警告噪音。
+    // 这里用 `min(per_request_timeout + 1s, 6s)` 双保险，将来调大单条超时也
+    // 不会反过来盖过 handler。
+    let deadline = std::cmp::min(
+        per_request_timeout + Duration::from_secs(1),
+        Duration::from_secs(6),
+    );
+    let db = db.clone();
+    let http_client = http_client.clone();
+    let registry_url = registry_url.to_string();
+    let github_token = github_token.map(|s| s.to_string());
 
-// Wired in Task 11: HTTP API layer.
-#[allow(dead_code)]
-pub fn create_custom_agent(db: &Database, new: NewCustomAgent) -> anyhow::Result<Agent> {
-    let id = new.id.unwrap_or_else(|| Uuid::new_v4().to_string());
-    let now = chrono::Utc::now().to_rfc3339();
-    let version_arg = new.version_arg.unwrap_or_else(|| "--version".into());
-    let conn = db.conn()?;
-    conn.execute(
-        "insert into ap_agents (id, display_name, kind, binary_name, version_arg, website, created_at, updated_at) \
-         values (?1, ?2, 'custom', ?3, ?4, ?5, ?6, ?6)",
-        rusqlite::params![id, new.display_name, new.binary_name, version_arg, new.website, now],
-    )?;
-    list_agents(db)?
-        .into_iter()
-        .find(|a| a.id == id)
-        .ok_or_else(|| anyhow::anyhow!("agent not found after insert"))
-}
+    let scan_futures = AGENT_REGISTRY.iter().map(|spec| {
+        let db = db.clone();
+        let http_client = http_client.clone();
+        let registry_url = registry_url.clone();
+        let github_token = github_token.clone();
+        async move {
+            scan_one_agent(
+                &db,
+                &http_client,
+                spec,
+                &registry_url,
+                github_token.as_deref(),
+                per_request_timeout,
+            )
+            .await
+            .map_err(|err| (spec.id, err))
+        }
+    });
 
-// Wired in Task 11: HTTP API layer.
-#[allow(dead_code)]
-pub fn delete_custom_agent(db: &Database, id: &str) -> anyhow::Result<()> {
-    let conn = db.conn()?;
-    let n = conn.execute(
-        "delete from ap_agents where id = ?1 and kind = 'custom'",
-        [id],
-    )?;
-    if n == 0 {
-        anyhow::bail!("custom agent '{id}' not found");
+    match tokio::time::timeout(deadline, join_all(scan_futures)).await {
+        Ok(results) => {
+            // 收集所有失败项：`Result<(), (id, err)>` → 仅保留 Err 的 tuple。
+            // 直接用 `flatten()` 会因为 `Result` 实现了 `Try` 而被解构成 `()`，
+            // 丢弃 `Ok` 之外的元素 —— 这里我们需要 Err 里携带的 `(id, err)`。
+            for (agent_id, err) in results.into_iter().filter_map(|r| r.err()) {
+                tracing::warn!(
+                    agent_id,
+                    error = %err,
+                    "scan_and_persist_agent_versions: single agent failed; continuing"
+                );
+            }
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                timeout_ms = deadline.as_millis() as u64,
+                "scan_and_persist_agent_versions: overall deadline elapsed; \
+                 partial results (those that finished in time) already written to DB"
+            );
+        }
     }
     Ok(())
+}
+
+/// 单个 spec 的探测 + 拉取 + 写库全流程。
+async fn scan_one_agent(
+    db: &Database,
+    http_client: &reqwest::Client,
+    spec: &AgentSpec,
+    registry_url: &str,
+    github_token: Option<&str>,
+    per_request_timeout: Duration,
+) -> anyhow::Result<()> {
+    // 1) 本地探测 —— 同步阻塞操作走 spawn_blocking 避免阻塞 tokio worker。
+    let binary_name = spec.binary_name.to_string();
+    let version_arg = "--version".to_string();
+    let installed_version: Option<String> = tokio::task::spawn_blocking(move || {
+        probe_version(&binary_name, &version_arg)
+    })
+    .await
+    .unwrap_or(None);
+
+    // 2) 远端拉取。
+    let now = chrono::Utc::now().to_rfc3339();
+    let (latest_outcome, latest_checked_at, latest_error) = match spec.latest_version_source {
+        LatestVersionSource::Npm(pkg) => {
+            let outcome =
+                fetch_npm_latest(http_client, registry_url, pkg, per_request_timeout).await;
+            outcome_to_persisted(outcome, now)
+        }
+        LatestVersionSource::Github { owner, repo } => {
+            let outcome =
+                fetch_github_latest(http_client, owner, repo, github_token, per_request_timeout)
+                    .await;
+            outcome_to_persisted(outcome, now)
+        }
+    };
+
+    // 失败 → 保留 DB 现存 latest_version。query_row 在 row 不存在时返回 Err，
+    // 用 .ok() 把 Err 转成 None，让"行不存在"和"上次 latest_version 真是 NULL"
+    // 走同一路径（语义都是"用 None 覆盖"）。
+    let prev_latest: Option<String> = db
+        .conn()?
+        .query_row(
+            "select latest_version from ap_agents where id = ?1",
+            rusqlite::params![spec.id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let final_latest = match latest_outcome {
+        Some(v) => Some(v),
+        None => prev_latest, // 拉取失败 → 保留上次
+    };
+
+    // 3) 算 upgrade_available
+    let upgrade_available =
+        compute_upgrade_available(installed_version.as_deref(), final_latest.as_deref());
+
+    // 4) UPDATE 写库（5 列）
+    db.conn()?.execute(
+        "update ap_agents set \
+            installed_version = ?2, \
+            latest_version = ?3, \
+            latest_version_checked_at = ?4, \
+            latest_version_error = ?5, \
+            upgrade_available = ?6 \
+         where id = ?1",
+        rusqlite::params![
+            spec.id,
+            installed_version,
+            final_latest,
+            latest_checked_at,
+            latest_error,
+            if upgrade_available { 1i64 } else { 0i64 },
+        ],
+    )?;
+    Ok(())
+}
+
+/// 把 fetch 函数的 `Result<Option<String>>` 转成 UPDATE 用的三元组
+/// `(fetched_value, checked_at, error)`。**不**负责 fallback 到旧值（由调用方决定）。
+///
+/// - `Ok(Some(v))` → 成功拉取；error 为 None
+/// - `Ok(None)`    → 远端返回 404（包不存在 / release 不存在）；error 写明
+/// - `Err(e)`      → 网络/解析失败；error 写错误字符串
+///
+/// 三个分支的 `checked_at` 都写当前时间 —— "检查尝试发生过" 是事实，无论
+/// 结果成功与否。
+fn outcome_to_persisted(
+    outcome: anyhow::Result<Option<String>>,
+    now: String,
+) -> (Option<String>, String, Option<String>) {
+    match outcome {
+        Ok(Some(v)) => (Some(v), now, None),
+        Ok(None) => (
+            None,
+            now,
+            Some("registry returned 404 (no release/version)".to_string()),
+        ),
+        Err(e) => (None, now, Some(e.to_string())),
+    }
 }
 
 /// 返回 builtin agent 的官方默认 (content, format) 元组。
@@ -231,8 +465,7 @@ pub fn delete_custom_agent(db: &Database, id: &str) -> anyhow::Result<()> {
 /// `(String, ConfigFormat)` 而不是 `OfficialRender` 枚举 —— 后者还会携带
 /// Delete / Unsupported 分支，与 seed 语义不符。
 ///
-/// 未覆盖的 (agent_id, role) 返回 `None`。custom agent 没有官方默认，亦返回
-/// `None`（由调用方按「custom 不 seed」处理）。
+/// 未覆盖的 (agent_id, role) 返回 `None`。
 pub fn builtin_default_content(
     agent_id: &str,
     role: &str,
@@ -269,7 +502,7 @@ pub fn builtin_default_content(
 /// - 只 seed **不存在**的 `(agent_id, role)` 行 —— 用户的修改是 source of truth，
 ///   任何已有行 MUST NOT 被修改（由 `Scenario: Refresh skips configs that already exist`
 ///   强制）。
-/// - 遍历 [`AGENT_REGISTRY`] 的每个 builtin spec；custom agent 不参与。
+/// - 遍历 [`AGENT_REGISTRY`] 的每个 builtin spec。
 /// - 用 `bindings::builtin_roles_for_agent` 解析 (role, format)；通过
 ///   [`builtin_default_content`] 取官方默认字符串。
 /// - 失败路径走 `tracing::warn!` + 继续 —— seed 失败不允许阻塞 refresh 响应。
@@ -391,39 +624,91 @@ mod tests {
     }
 
     #[test]
+    fn extract_semver_strips_claude_code_suffix() {
+        // claude --version 实际输出："2.1.205 (Claude Code)"
+        assert_eq!(
+            extract_semver_from_line("2.1.205 (Claude Code)"),
+            Some("2.1.205".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_semver_strips_codex_cli_prefix() {
+        // codex --version 实际输出："codex-cli 0.144.6"
+        assert_eq!(
+            extract_semver_from_line("codex-cli 0.144.6"),
+            Some("0.144.6".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_semver_handles_word_then_version_layout() {
+        // 防御性覆盖：很多 CLI 的输出形态是 "<word> <version>"（如
+        // `git version 2.53.0`、`codex-cli 0.144.6`）。前面是单词 + 数字段
+        // 看似合法但 parse 失败时，必须能找到后面那个真正的 semver 段。
+        assert_eq!(
+            extract_semver_from_line("git version 2.53.0"),
+            Some("2.53.0".to_string())
+        );
+        // codex 真实输出（带连字符的 binary 名 + 版本号）
+        assert_eq!(
+            extract_semver_from_line("codex-cli 0.144.6"),
+            Some("0.144.6".to_string())
+        );
+        // 多余尾随 token 不影响
+        assert_eq!(
+            extract_semver_from_line("codex-cli 0.144.6 release"),
+            Some("0.144.6".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_semver_returns_none_when_no_numeric_token() {
+        // 整行没有以数字开头的 token → None（不能把单词塞进 DB）
+        assert_eq!(extract_semver_from_line("no version here"), None);
+        assert_eq!(extract_semver_from_line("just-some-word"), None);
+    }
+
+    #[test]
+    fn extract_semver_accepts_v_prefix() {
+        assert_eq!(
+            extract_semver_from_line("v1.2.3"),
+            Some("1.2.3".to_string())
+        );
+        assert_eq!(
+            extract_semver_from_line("V1.2.3"),
+            Some("1.2.3".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_semver_returns_none_when_no_version() {
+        assert_eq!(extract_semver_from_line("no version here"), None);
+        assert_eq!(extract_semver_from_line(""), None);
+        assert_eq!(extract_semver_from_line("   "), None);
+    }
+
+    #[test]
+    fn extract_semver_rejects_invalid_semver() {
+        // 含合法字符前缀但整体不是合法 semver（如 "1.2" 缺 patch）→ None
+        assert_eq!(extract_semver_from_line("1.2"), None);
+    }
+
+    #[test]
+    fn extract_semver_handles_pre_release_and_build_metadata() {
+        assert_eq!(
+            extract_semver_from_line("1.2.3-beta.1+build.5"),
+            Some("1.2.3-beta.1+build.5".to_string())
+        );
+    }
+
+    #[test]
     fn sync_registry_to_db_creates_four_rows() {
         let (_d, db) = test_db();
         sync_registry_to_db(&db).unwrap();
         let agents = list_agents(&db).unwrap();
         assert_eq!(agents.len(), 4);
-        assert!(agents.iter().all(|a| a.kind == AgentKind::Builtin));
-    }
-
-    #[test]
-    fn create_and_delete_custom_agent() {
-        let (_d, db) = test_db();
-        let a = create_custom_agent(
-            &db,
-            NewCustomAgent {
-                id: Some("my-agent".into()),
-                display_name: "My Agent".into(),
-                binary_name: "my-agent".into(),
-                version_arg: None,
-                website: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(a.kind, AgentKind::Custom);
-        delete_custom_agent(&db, "my-agent").unwrap();
-        assert!(list_agents(&db).unwrap().iter().all(|a| a.id != "my-agent"));
-    }
-
-    #[test]
-    fn delete_rejects_builtin() {
-        let (_d, db) = test_db();
-        sync_registry_to_db(&db).unwrap();
-        let err = delete_custom_agent(&db, "claude-code").unwrap_err();
-        assert!(err.to_string().contains("not found"));
+        assert!(agents.iter().all(|a| AGENT_REGISTRY.iter().any(|s| s.id == a.id)));
     }
 
     #[test]
@@ -497,5 +782,25 @@ mod tests {
             cfg.is_user_baseline,
             "用户编辑后 is_user_baseline 应为 true, seed 不应翻回 false"
         );
+    }
+
+    #[test]
+    fn compute_upgrade_available_cases() {
+        // 1. installed < latest → true
+        assert!(compute_upgrade_available(Some("1.2.3"), Some("1.2.4")));
+        // 2. installed == latest → false
+        assert!(!compute_upgrade_available(Some("1.2.3"), Some("1.2.3")));
+        // 3. installed > latest → false（用户降级过）
+        assert!(!compute_upgrade_available(Some("2.0.0"), Some("1.9.9")));
+        // 4. installed 为 None → false
+        assert!(!compute_upgrade_available(None, Some("1.2.4")));
+        // 5. latest 为 None → false
+        assert!(!compute_upgrade_available(Some("1.2.3"), None));
+        // 6. installed 解析失败 → false
+        assert!(!compute_upgrade_available(Some("not-a-version"), Some("1.2.4")));
+        // 7. latest 解析失败 → false
+        assert!(!compute_upgrade_available(Some("1.2.3"), Some("latest")));
+        // 8. 前后空格 trim → true
+        assert!(compute_upgrade_available(Some(" 1.2.3 "), Some("1.2.4")));
     }
 }

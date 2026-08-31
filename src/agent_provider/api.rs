@@ -6,13 +6,10 @@
 use crate::action::ActionRunStatus;
 use crate::agent_provider;
 use crate::api::AppState;
-// Bring the `Transport` trait into scope so `transport.get_json(...)` and
-// `transport.post_json(...)` resolve on `HttpTransport`.
-use crate::agent_provider::test_runner::Transport;
 use axum::{
     extract::{Path, State},
     response::sse::{Event, KeepAlive, Sse},
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
     Json, Router,
 };
 use futures_util::Stream;
@@ -24,11 +21,7 @@ pub fn router() -> Router<AppState> {
         // agents
         .route(
             "/api/agent-provider/agents",
-            get(list_agents).post(create_custom_agent),
-        )
-        .route(
-            "/api/agent-provider/agents/:id",
-            delete(delete_custom_agent),
+            get(list_agents),
         )
         .route(
             "/api/agent-provider/agents/refresh",
@@ -116,46 +109,62 @@ pub fn router() -> Router<AppState> {
 // ---------------- agents ----------------
 
 async fn list_agents(State(s): State<AppState>) -> Json<serde_json::Value> {
-    let mut agents = agent_provider::agents::list_agents(&s.inner.db).unwrap_or_default();
-    for a in &mut agents {
-        a.installed_version = agent_provider::agents::probe_version(&a.binary_name, &a.version_arg);
-    }
+    let agents = agent_provider::agents::list_agents(&s.inner.db).unwrap_or_default();
     Json(json!(agents))
 }
 
-async fn create_custom_agent(
-    State(s): State<AppState>,
-    Json(req): Json<agent_provider::agents::NewCustomAgent>,
-) -> Result<Json<agent_provider::agents::Agent>, axum::http::StatusCode> {
-    agent_provider::agents::create_custom_agent(&s.inner.db, req)
-        .map(Json)
-        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-}
-
-async fn delete_custom_agent(
-    State(s): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
-    agent_provider::agents::delete_custom_agent(&s.inner.db, &id)
-        .map(|_| Json(json!({"ok": true})))
-        .map_err(|_| axum::http::StatusCode::NOT_FOUND)
-}
+/// refresh 接口的整体响应 deadline。`scan_and_persist_agent_versions` 内部
+/// 已经用 ~6s 兜底（并发 4 agent × 单条 5s + 1s 缓冲），这里给整个 handler
+/// 再加 8s 兜底（含 seed_* 同步 + scan + list_agents 读库），任一阶段意外
+/// 阻塞（如 DB 写锁）时 curl 端不会无限等待 —— 到点直接 200 返回当前 DB
+/// 快照，前端 spinner 也能在合理时间内复位。
+const REFRESH_HANDLER_DEADLINE: Duration = Duration::from_secs(8);
 
 async fn refresh_agents(State(s): State<AppState>) -> Json<serde_json::Value> {
-    agent_provider::agents::sync_registry_to_db(&s.inner.db).ok();
-    // Seed builtin agent 的官方默认配置到 ap_agent_configs。
-    // 只 seed 不存在行（用户的修改是 source of truth）；失败用 warn 兜底，
-    // 不阻塞 refresh 响应。spec: agents-refresh-seed-configs/builtin-config-seed
-    let _ = agent_provider::agents::seed_builtin_configs(&s.inner.db).map_err(|e| {
-        tracing::warn!(error = %e, "seed_builtin_configs failed; refresh returning partial state");
-    });
-    // 同步 4 条官方 provider 到 ap_providers（幂等 upsert，保留用户编辑）；
-    // 启动期 Database::migrate 已跑一次，这里再跑一次兜底 + 与
-    // sync_registry_to_db / seed_builtin_configs 对称。
-    let _ = agent_provider::providers::seed_official_providers(&s.inner.db).map_err(|e| {
-        tracing::warn!(error = %e, "seed_official_providers failed; refresh returning partial state");
-    });
-    let agents = agent_provider::agents::scan_agents(&s.inner.db).unwrap_or_default();
+    let db = &s.inner.db;
+    let do_refresh = async {
+        agent_provider::agents::sync_registry_to_db(db).ok();
+        // Seed builtin agent 的官方默认配置到 ap_agent_configs。
+        // 只 seed 不存在行（用户的修改是 source of truth）；失败用 warn 兜底，
+        // 不阻塞 refresh 响应。spec: agents-refresh-seed-configs/builtin-config-seed
+        let _ = agent_provider::agents::seed_builtin_configs(db).map_err(|e| {
+            tracing::warn!(error = %e, "seed_builtin_configs failed; refresh returning partial state");
+        });
+        // 同步 4 条官方 provider 到 ap_providers（幂等 upsert，保留用户编辑）；
+        // 启动期 Database::migrate 已跑一次，这里再跑一次兜底 + 与
+        // sync_registry_to_db / seed_builtin_configs 对称。
+        let _ = agent_provider::providers::seed_official_providers(db).map_err(|e| {
+            tracing::warn!(error = %e, "seed_official_providers failed; refresh returning partial state");
+        });
+        // 立即扫一遍 4 个 builtin agent 的本地 + 远端版本写回 DB —— 与
+        // scheduler 每小时一次的工作相同，但这里是手动触发。失败仅 warn
+        // （内部对单 agent 失败有兜底），不影响响应。
+        let registry_url = s.inner.config.read().await.settings.npm_registry_url.clone();
+        let github_token = s.inner.config.read().await.settings.github_token.clone();
+        let _ = agent_provider::agents::scan_and_persist_agent_versions(
+            db,
+            &s.inner.http_client,
+            &registry_url,
+            github_token.as_deref(),
+            agent_provider::scheduler::PER_REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "refresh_agents: scan_and_persist failed; returning current DB state");
+        });
+        agent_provider::agents::list_agents(db).unwrap_or_default()
+    };
+
+    let agents = match tokio::time::timeout(REFRESH_HANDLER_DEADLINE, do_refresh).await {
+        Ok(list) => list,
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = REFRESH_HANDLER_DEADLINE.as_millis() as u64,
+                "refresh_agents: handler deadline elapsed; returning current DB snapshot"
+            );
+            agent_provider::agents::list_agents(db).unwrap_or_default()
+        }
+    };
     Json(json!(agents))
 }
 
@@ -411,25 +420,15 @@ async fn fetch_provider_models(
             tracing::error!(provider_id = %id, "provider has no supported_protocols");
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    let url = agent_provider::test_runner::list_models_url(&provider.base_url, &protocol);
-    let transport = agent_provider::test_runner::HttpTransport::default();
-    // `Transport::get_json` takes `Vec<(&str, &str)>`; keep the auth header
-    // string alive in this function scope so `headers` can borrow it for the
-    // duration of the request (no leaking).
-    let bearer = if provider.api_key.is_empty() {
-        None
-    } else {
-        Some(format!("Bearer {}", provider.api_key))
-    };
-    let headers: Vec<(&str, &str)> = bearer
-        .as_deref()
-        .map(|s| vec![("Authorization", s)])
-        .unwrap_or_default();
-    let payload = transport.get_json(&url, headers).await.map_err(|e| {
-        tracing::warn!(error = %e, "fetch models failed");
-        axum::http::StatusCode::BAD_GATEWAY
-    })?;
-    let models = agent_provider::test_runner::extract_model_ids(&payload);
+    // 鉴权头、URL 拼接、响应解析全部交给 rig：anthropic 自动用
+    // `x-api-key + anthropic-version` 并补 /v1，openai 用 Bearer + /models，
+    // gemini 用 `x-goog-api-key + /models`。Custom 走 OpenAI 兼容路径。
+    let models = agent_provider::rig_provider::fetch_models(&provider)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "fetch models failed");
+            axum::http::StatusCode::BAD_GATEWAY
+        })?;
     // 把"拉取者协议"写入每条 ap_provider_models.protocol, 后续
     // test_provider / 路由层用模型协议决定走哪条 URL. 元组里第二项是
     // 上游返回的 owned_by (例如 "openai" / "deepmind"), 落库后供前端
@@ -631,15 +630,10 @@ async fn test_provider(
     if !provider.supported_protocols.contains(&protocol) {
         return Err(axum::http::StatusCode::PRECONDITION_FAILED);
     }
-    let transport = agent_provider::test_runner::HttpTransport::default();
-    let report = agent_provider::test_runner::run_test(
-        &transport,
-        &provider.base_url,
-        &provider.api_key,
-        &protocol,
-        &m.model_id,
-    )
-    .await;
+    // list + chat 双检改由 rig 处理，鉴权头 / URL 拼接 / 响应解析都由
+    // rig 内部根据 protocol 分支走对应 provider 实现。
+    let report =
+        agent_provider::rig_provider::run_check(&provider, &protocol, &m.model_id).await;
     Ok(Json(report))
 }
 

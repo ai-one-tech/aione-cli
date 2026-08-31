@@ -1,5 +1,6 @@
 // web/src/features/agent-provider/AgentsPanel.tsx
 import { useEffect, useState } from 'react'
+import Loader2 from 'lucide-react/dist/esm/icons/loader-2'
 import {
   useAgents,
   useInstallAgent,
@@ -51,7 +52,12 @@ export function AgentsPanel() {
       <div className="flex items-center justify-between">
         <h2 className="text-lg font-semibold">{t('agentProvider.agents.title')}</h2>
         <Button onClick={() => refreshMut.mutate()} disabled={refreshMut.isPending}>
-          {t('agentProvider.agents.refresh')}
+          {refreshMut.isPending && (
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          )}
+          {refreshMut.isPending
+            ? t('agentProvider.agents.refreshing')
+            : t('agentProvider.agents.refresh')}
         </Button>
       </div>
       {agentsLoading && agents.length === 0 ? (
@@ -110,71 +116,82 @@ function AgentRow({
   onSettingsClick: () => void
 }) {
   const { t } = useI18n()
-  const { data: installations = [] } = useInstallations(a.kind === 'builtin' ? a.id : null)
+  const { data: installations = [] } = useInstallations(a.id)
   const activeInstallation = installations.find((i) => i.status === 'running') ?? null
+
+  // 按钮显示规则（按 Q9'/Q10'/Q11' 锁定）：
+  // - 未安装：显示"安装"按钮（latest_version 是否有值都显示，因为"装最新"是合理 UX）
+  // - 已安装且 upgrade_available：显示"升级"按钮
+  // - 已安装且 !upgrade_available：不显示升级按钮（已最新 / 信息不全 / 解析失败）
+  // 按钮左侧始终显示"最新版本 X.Y.Z"或占位符"···"，让用户感知扫描状态。
+  const showInstallButton = !a.installed_version
+  const showUpgradeButton = !!a.installed_version && a.upgrade_available
+  const latestVersionLabel = a.latest_version
+    ? t('agentProvider.agents.latestVersion', { version: a.latest_version })
+    : t('agentProvider.agents.latestVersionLoading')
 
   return (
     <li
-      className="cursor-pointer rounded-md border p-3"
-      onClick={onSettingsClick}
+      className="rounded-md border p-3"
     >
       <div className="flex items-start justify-between">
         <div>
           <div className="font-medium">{a.display_name}</div>
           <div className="text-xs text-muted-foreground">
-            {a.binary_name} · {a.kind}
+            {a.binary_name}
             {a.installed_version
               ? ` · ${t('agentProvider.agents.installed')}: ${a.installed_version}`
               : ` · ${t('agentProvider.agents.notInstalled')}`}
           </div>
         </div>
-        {a.kind === 'builtin' && (
-          <div className="flex gap-2">
-            {!a.installed_version && !activeInstallation && (
-              <Button
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onInstallClick()
-                }}
-                disabled={installPending}
-              >
-                {t('agentProvider.agents.install')}
-              </Button>
-            )}
-            {!a.installed_version && activeInstallation && (
-              <Button
-                variant="secondary"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onOpenRunningInstall(activeInstallation)
-                }}
-              >
-                {t('agentProvider.agents.installing')}
-              </Button>
-            )}
-            {a.installed_version && (
-              <Button
-                variant="ghost"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onUpgradeClick()
-                }}
-                disabled={upgradePending}
-              >
-                {t('agentProvider.agents.upgrade')}
-              </Button>
-            )}
+        <div className="flex items-center gap-2">
+          {/* 左侧：最新版本号（Q7 / Q10' 占位符）。有值则正常显示，否则"···"。 */}
+          <span className="text-xs text-muted-foreground">{latestVersionLabel}</span>
+          {/* 安装按钮：未装时显示 */}
+          {showInstallButton && !activeInstallation && (
+            <Button
+              onClick={(e) => {
+                e.stopPropagation()
+                onInstallClick()
+              }}
+              disabled={installPending}
+            >
+              {t('agentProvider.agents.install')}
+            </Button>
+          )}
+          {showInstallButton && activeInstallation && (
             <Button
               variant="outline"
               onClick={(e) => {
                 e.stopPropagation()
-                onSettingsClick()
+                onOpenRunningInstall(activeInstallation)
               }}
             >
-              {t('agentProvider.settings.button')}
+              {t('agentProvider.agents.installing')}
             </Button>
-          </div>
-        )}
+          )}
+          {/* 升级按钮：已装且有可用升级时显示（Q11'） */}
+          {showUpgradeButton && (
+            <Button
+              onClick={(e) => {
+                e.stopPropagation()
+                onUpgradeClick()
+              }}
+              disabled={upgradePending}
+            >
+              {t('agentProvider.agents.upgrade')}
+            </Button>
+          )}
+          <Button
+            variant="outline"
+            onClick={(e) => {
+              e.stopPropagation()
+              onSettingsClick()
+            }}
+          >
+            {t('agentProvider.settings.button')}
+          </Button>
+        </div>
       </div>
     </li>
   )

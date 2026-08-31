@@ -220,9 +220,14 @@ pub fn apply_for_users(
 
             // 落盘: custom / official.Write 走 write 路径;
             // official.Delete 走 fs::remove_file (不存在则静默跳过, 与单用户流对齐).
+            // JSON 文件不允许写出空白内容, 经 sanitize_content_for_disk 兜底为 "{}".
             let write_result: std::io::Result<()> = match rendered.action {
                 crate::agent_provider::bindings::PathAction::Write => {
-                    std::fs::write(&path, &rendered.content)
+                    let payload = crate::agent_provider::configs::sanitize_content_for_disk(
+                        &cfg.format,
+                        &rendered.content,
+                    );
+                    std::fs::write(&path, payload)
                 }
                 crate::agent_provider::bindings::PathAction::Delete => {
                     let p = std::path::Path::new(&path);

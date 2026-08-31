@@ -1,7 +1,9 @@
 // web/src/features/agent-provider/hooks/useAgents.ts
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { agentProviderApi } from '../api'
-import type { NewCustomAgent, UpsertConfig } from '../types'
+import type { UpsertConfig } from '../types'
+import { pushToast } from '../../../lib/toast'
+import { useI18n } from '../../../i18n'
 // refresh-baseline 的 hook: 不依赖 types 里的特殊类型, 直接返回 per-role 数组。
 
 export const agentKeys = {
@@ -18,25 +20,14 @@ export function useAgents() {
 
 export function useRefreshAgents() {
   const qc = useQueryClient()
+  const { t } = useI18n()
   return useMutation({
     mutationFn: () => agentProviderApi.refreshAgents(),
-    onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.all }),
-  })
-}
-
-export function useCreateCustomAgent() {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: (req: NewCustomAgent) => agentProviderApi.createCustomAgent(req),
-    onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.all }),
-  })
-}
-
-export function useDeleteCustomAgent() {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: (id: string) => agentProviderApi.deleteCustomAgent(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: agentKeys.all }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: agentKeys.all })
+      // 扫描成功提示 —— 复用全局 toast bus,App 的 <ToastStack> 会自动渲染。
+      pushToast('success', t('agentProvider.agents.refreshSuccess'))
+    },
   })
 }
 

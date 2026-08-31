@@ -25,6 +25,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
 use crate::action::{ActionRunManager, ActionRunRequest};
+use anyhow::Context;
 use crate::command::{run_defined_command, RunRequest};
 use crate::config::{
     self, ActionType, AppConfig, AppSettings, CommandDefinition, ParserDefinition, Paths,
@@ -58,6 +59,11 @@ pub struct AppStateInner {
     /// Centralized per-task heartbeat registry used by
     /// `GET /api/diagnostics/background`. See `diagnostics::Heartbeats`.
     pub heartbeats: Arc<diagnostics::Heartbeats>,
+    /// 共享的 reqwest::Client：所有远端拉取（agent_provider 的 npm / GitHub
+    /// latest_version、refresh_agents endpoint）都走这一个连接池。单次
+    /// 5s 默认 timeout 与 [`crate::agent_provider::scheduler::PER_REQUEST_TIMEOUT`]
+    /// 一致；调用方仍可在单请求上覆盖。
+    pub http_client: reqwest::Client,
     /// Bounded ring buffer of recent diagnostic samples fed by the
     /// background sampler. Read by `GET /api/diagnostics/history`.
     pub sampler: Arc<std::sync::RwLock<crate::runtime::sampler::RingBuffer>>,
@@ -262,6 +268,13 @@ impl AppState {
         let auth = AuthSettings::from_config(&config, auth_token)?;
         let db = Database::open(&paths.database)?;
         let heartbeats = diagnostics::Heartbeats::new();
+        // 共享 reqwest::Client，连接池复用；5s 单次超时由 PER_REQUEST_TIMEOUT 覆盖。
+        // `Client::builder().build()` 在网络栈初始化失败时返回 Err —— 我们 bail!
+        // 整个 AppState::new，避免带病启动（refresh / 定时扫描都会失败）。
+        let http_client = reqwest::Client::builder()
+            .timeout(crate::agent_provider::scheduler::PER_REQUEST_TIMEOUT)
+            .build()
+            .context("build reqwest::Client for app state")?;
         let sessions = SessionManager::new(db.clone());
         let probe = ProbeEventManager::new(db.clone());
         let pm2_interval = config.settings.pm2_poll_interval_secs.max(1);
@@ -333,6 +346,7 @@ impl AppState {
                 runs,
                 auth,
                 heartbeats,
+                http_client,
                 sampler,
                 credentials,
                 credentials_path,

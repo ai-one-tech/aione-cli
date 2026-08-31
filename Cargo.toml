@@ -20,8 +20,14 @@ notify = "8"
 r2d2 = "^0.8"
 r2d2_sqlite = "0.24"
 regex = "1"
+# LLM client SDK. Replaces the hand-rolled reqwest transport in
+# src/agent_provider/test_runner.rs. Providers (OpenAI / Anthropic /
+# Gemini / Mistral / DeepSeek / …) all live under `rig_core::providers::*`,
+# so we only depend on the single `rig-core` crate.
+rig-core = "0.42"
 reqwest = { version = "0.12", features = ["json"] }
 rusqlite = { version = "0.31", features = ["bundled", "chrono", "serde_json"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

@@ -413,7 +413,11 @@ pub fn apply_binding(
                 if let Some(parent) = std::path::Path::new(&path).parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&path, &rendered.content)?;
+                let payload = crate::agent_provider::configs::sanitize_content_for_disk(
+                    &cfg.format,
+                    &rendered.content,
+                );
+                std::fs::write(&path, payload)?;
             }
             // 已经不存在就当作已达成目标——重复「恢复官方」不该报错。
             PathAction::Delete => {

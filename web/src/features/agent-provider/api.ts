@@ -12,7 +12,6 @@ import type {
   ModelMapping,
   MultiApplyRequest,
   MultiApplyResult,
-  NewCustomAgent,
   NewMapping,
   NewProvider,
   Provider,
@@ -27,10 +26,6 @@ import type {
 export const agentProviderApi = {
   // agents
   listAgents: () => api<Agent[]>('/api/agent-provider/agents'),
-  createCustomAgent: (req: NewCustomAgent) =>
-    api<Agent>('/api/agent-provider/agents', { method: 'POST', body: JSON.stringify(req) }),
-  deleteCustomAgent: (id: string) =>
-    api<{ ok: true }>(`/api/agent-provider/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   refreshAgents: () =>
     api<Agent[]>('/api/agent-provider/agents/refresh', { method: 'POST' }),
 

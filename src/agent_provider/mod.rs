@@ -10,6 +10,7 @@ pub mod baseline_refresh;
 pub mod bindings;
 pub mod configs;
 pub mod installations;
+pub mod latest_version;
 pub mod mappings;
 pub mod merge;
 pub mod multi_user_apply;
@@ -18,6 +19,8 @@ pub mod os_users;
 pub mod preview;
 pub mod provider_models;
 pub mod providers;
+pub mod rig_provider;
+pub mod scheduler;
 pub mod test_runner;
 
 #[cfg(test)]

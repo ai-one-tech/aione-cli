@@ -62,31 +62,30 @@ export interface ProviderModel {
   owned_by: string | null
 }
 
-export type AgentKind = 'builtin' | 'custom'
-
 export interface Agent {
   id: string
   display_name: string
-  kind: AgentKind
   binary_name: string
   version_arg: string
   website: string | null
   installed_version: string | null
   /**
-   * npm registry 上的最新版本号。后端拉取失败时为 null，前端据此隐藏升级按钮。
-   * 后端约定为严格的 semver 字符串（来自 `registry.npmjs.org/<pkg>/latest`）。
+   * 远端最新版本号。后端按 builtin spec 的 `latest_version_source` 拉取：
+   * claude-code/codex/gemini-cli 来自 npm registry，hermes 来自 GitHub releases。
+   * 拉取失败时保留上一次成功值（后端语义：never clear on transient error），
+   * 同时写 `latest_version_error` 给后端排查用，前端不展示。
+   * 后端约定为严格的 semver 字符串。
    */
   latest_version: string | null
+  /**
+   * 后端算好的"是否需要升级"布尔派生值。前端只判断 true/false：
+   * - true → 显示升级按钮
+   * - false → 不显示升级按钮（已最新 / 信息不全 / 解析失败 都走这一路）
+   * 按钮文案保持"升级"不变；按钮左侧显示"最新版本 X.Y.Z"。
+   */
+  upgrade_available: boolean
   created_at: string
   updated_at: string
-}
-
-export interface NewCustomAgent {
-  id?: string
-  display_name: string
-  binary_name: string
-  version_arg?: string
-  website?: string
 }
 
 export type ConfigFormat = 'json' | 'toml'

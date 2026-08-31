@@ -146,6 +146,18 @@ pub struct AppSettings {
     /// 连接窗口，避免 CLI 刚起来就把一堆 action 一起跑掉。
     #[serde(default = "default_auto_start_delay_secs")]
     pub auto_start_delay_secs: u64,
+    /// npm registry URL，agent_provider 模块按 spec 的 `latest_version_source =
+    /// Npm(pkg)` 拉取最新版本时使用。默认公共 registry；企业内网可改为私有
+    /// npm 镜像（无需尾斜杠）。不影响 install / upgrade 命令本身 —— 安装仍走
+    /// `npm install -g` 默认行为；只影响版本探测的数据源。
+    #[serde(default = "default_npm_registry_url")]
+    pub npm_registry_url: String,
+    /// 可选 GitHub Personal Access Token，用于 agent_provider 模块拉取
+    /// hermes 等走 GitHub releases 的 agent 最新版本。带 token 可把匿名速率
+    /// 限制从 60 req/h 提到 5000 req/h。生产环境建议配一个低权限 fine-grained
+    /// PAT（只需 `public_repo` 读取权限），避免触发 GitHub 限流。
+    #[serde(default)]
+    pub github_token: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -164,6 +176,8 @@ impl Default for AppSettings {
             sample_interval_secs: default_sample_interval_secs(),
             history_capacity: default_history_capacity(),
             auto_start_delay_secs: default_auto_start_delay_secs(),
+            npm_registry_url: default_npm_registry_url(),
+            github_token: None,
         }
     }
 }
@@ -206,6 +220,11 @@ pub fn default_runs_reconcile_grace_secs() -> u64 {
 
 pub fn default_auto_start_delay_secs() -> u64 {
     3
+}
+
+pub fn default_npm_registry_url() -> String {
+    // 不带尾斜杠；调用方（fetch_npm_latest）内部会 trim 一次。
+    "https://registry.npmjs.org".to_string()
 }
 
 /// Default worker count for the multi-process server. Single-process by

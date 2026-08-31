@@ -102,7 +102,7 @@ export function ProvidersPanel() {
         <ul className="space-y-2">
           {providers.map((p) => (
             <li key={p.id} className="rounded-md border p-3">
-              <div className="flex items-start justify-between">
+              <div className="flex items-center justify-between">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <div className="text-base font-semibold">{p.name}</div>

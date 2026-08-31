@@ -197,7 +197,19 @@ create table if not exists ap_agents (
     version_arg text not null default '--version',
     website text,
     created_at text not null,
-    updated_at text not null
+    updated_at text not null,
+    -- 本地安装版本：定时器跑 `binary --version` 探测得到。可能为 NULL（未安装 / 探测失败）。
+    installed_version text,
+    -- 远端最新版本（来自 npm registry 或 GitHub releases，按 AGENT_REGISTRY 的 latest_version_source）。
+    -- 拉取失败时保留上一次成功值（见 Q19 决策）。
+    latest_version text,
+    -- 上次成功拉取 latest_version 的时间（RFC3339 字符串）。仅后端用，前端不展示。
+    latest_version_checked_at text,
+    -- latest_version 拉取失败时的错误信息；成功时为 NULL。
+    latest_version_error text,
+    -- 后端算好的"是否需要升级"布尔派生值：installed_version != null && latest_version != null &&
+    -- semver 解析成功 && installed < latest。NOT NULL DEFAULT 0 让前端只判断 true/false 即可。
+    upgrade_available integer not null default 0
 );
 
 create table if not exists ap_agent_configs (
@@ -536,6 +548,10 @@ impl Database {
         // `ap_agent_configs.is_user_baseline`：种子默认 0, 任何 upsert 路径翻 1.
         // 老库走 ALTER + default 0 平滑升级; 老 seed 行保留 0 表示"出厂未基线化".
         self.ensure_ap_agent_configs_is_user_baseline_column(&conn)?;
+        // ap_agents 版本探测五件套（installed_version / latest_version /
+        // latest_version_checked_at / latest_version_error / upgrade_available）。
+        // 老库走 ALTER + DEFAULT 0 平滑升级；老行 upgrade_available 由 default 0 回填。
+        self.ensure_ap_agents_version_columns(&conn)?;
         // 4 个官方 provider 一次性 seed 到 ap_providers；DB 是 providers 的
         // 单一来源，list_providers 不再注入虚拟行。幂等 upsert 只覆盖元数据
         // 列，保留用户对官方行的 base_url / api_key / notes 编辑。
@@ -787,6 +803,89 @@ impl Database {
                  flag will be missing — apply paths will still work but may treat \
                  unedited rows as 'baseline' instead of 'pristine')"
             );
+        }
+        Ok(())
+    }
+
+    /// `ap_agents` 版本探测五件套：`installed_version` (本地 binary 探测)
+    /// / `latest_version` (远端 latest) / `latest_version_checked_at`
+    /// (上次成功拉取时间) / `latest_version_error` (拉取失败信息)
+    /// / `upgrade_available` (后端算好的"是否需要升级" 派生布尔)。
+    /// 老库升级路径：分 5 次 `pragma table_info` 检查 + `ALTER TABLE ADD
+    /// COLUMN`，每条失败仅 warn 不阻断 —— 缺这几列时 update_available
+    /// 探针会无值，前端徽标按 false 处理，但不会让 Database::open 崩。
+    fn ensure_ap_agents_version_columns(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_agents)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let has: std::collections::HashSet<&str> =
+            columns.iter().map(|s| s.as_str()).collect();
+
+        // 本地安装版本：定时器跑 `binary --version` 探测得到。NULL = 未安装或探测失败。
+        if !has.contains("installed_version") {
+            if let Err(err) =
+                conn.execute("alter table ap_agents add column installed_version text", [])
+            {
+                tracing::warn!(
+                    error = %err,
+                    "ALTER TABLE ap_agents ADD COLUMN installed_version failed; \
+                     agent-version probe will skip the installed-version cache"
+                );
+            }
+        }
+        // 远端最新版本（来自 npm registry 或 GitHub releases）。失败保留上一次成功值。
+        if !has.contains("latest_version") {
+            if let Err(err) =
+                conn.execute("alter table ap_agents add column latest_version text", [])
+            {
+                tracing::warn!(
+                    error = %err,
+                    "ALTER TABLE ap_agents ADD COLUMN latest_version failed; \
+                     remote-version probe will skip the latest-version cache"
+                );
+            }
+        }
+        // 上次成功拉取 latest_version 的时间（RFC3339）。仅后端用，前端不展示。
+        if !has.contains("latest_version_checked_at") {
+            if let Err(err) = conn.execute(
+                "alter table ap_agents add column latest_version_checked_at text",
+                [],
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    "ALTER TABLE ap_agents ADD COLUMN latest_version_checked_at failed; \
+                     remote-version freshness tracking will be unavailable"
+                );
+            }
+        }
+        // latest_version 拉取失败时的错误信息；成功时为 NULL。
+        if !has.contains("latest_version_error") {
+            if let Err(err) = conn.execute(
+                "alter table ap_agents add column latest_version_error text",
+                [],
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    "ALTER TABLE ap_agents ADD COLUMN latest_version_error failed; \
+                     last remote-probe error will not be persisted"
+                );
+            }
+        }
+        // 后端算好的"是否需要升级" 派生布尔：NOT NULL DEFAULT 0。
+        if !has.contains("upgrade_available") {
+            if let Err(err) = conn.execute(
+                "alter table ap_agents add column upgrade_available \
+                 integer not null default 0",
+                [],
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    "ALTER TABLE ap_agents ADD COLUMN upgrade_available failed; \
+                     upgrade-badge state will fall back to client-side recompute"
+                );
+            }
         }
         Ok(())
     }
@@ -2726,6 +2825,107 @@ mod tests {
         assert_eq!(
             baseline, 0,
             "legacy 行 is_user_baseline 应为 0 (= 出厂 seed 默认)"
+        );
+    }
+
+    /// `ap_agents` 版本探测五件套: 老库(无这 5 列) 升级时 ALTER 平滑加上,
+    /// `upgrade_available` 老行由 default 0 回填 (= 后端尚未探测过, 不算升级)。
+    #[test]
+    fn ensure_ap_agents_version_columns_adds_to_legacy_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-agents-versions.sqlite");
+        use rusqlite::Connection;
+        // 裸 Connection 建一张无版本列的 `ap_agents`, 模拟升级前的老库.
+        // `ap_agent_configs` 也要建出来 —— migrate() 的 FK / 后续 insert
+        // 路径都会引用它, 缺表会让 Database::open 后续迁移跑挂.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "create table ap_agents (
+                id text primary key,
+                display_name text not null,
+                kind text not null,
+                binary_name text not null,
+                version_arg text not null default '--version',
+                website text,
+                created_at text not null,
+                updated_at text not null
+             );
+             create table ap_agent_configs (
+                id text primary key,
+                agent_id text not null references ap_agents(id) on delete cascade,
+                role text not null,
+                format text not null,
+                content text not null,
+                content_hash text not null,
+                version integer not null default 1,
+                updated_at text not null,
+                unique (agent_id, role)
+             );",
+        )
+        .unwrap();
+        // 插一行老 agent (满足 FK, 模拟数据库升级前的存量数据).
+        conn.execute(
+            "insert into ap_agents (id, display_name, kind, binary_name, version_arg, website, created_at, updated_at) \
+             values ('legacy-claude', 'Claude Code', 'builtin', 'claude', '--version', NULL, '2024-01-01', '2024-01-01')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 触发 migrate.
+        let db = Database::open(&db_path).unwrap();
+        let conn = db.conn().unwrap();
+        let cols: Vec<String> = conn
+            .prepare("pragma table_info(ap_agents)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for expected in [
+            "installed_version",
+            "latest_version",
+            "latest_version_checked_at",
+            "latest_version_error",
+            "upgrade_available",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "migrate 后 {expected} 列应被加上, 实际: {cols:?}"
+            );
+        }
+        // 老行 `upgrade_available` 应被 default 0 回填 (= 未探测, 不算升级).
+        let upgrade: i64 = conn
+            .query_row(
+                "select upgrade_available from ap_agents where id = 'legacy-claude'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            upgrade, 0,
+            "legacy 行 upgrade_available 应为 0 (= 后端尚未探测)"
+        );
+        // 老行其余 4 列应为 NULL (无 default, 不强加非空语义).
+        let mut stmt = conn
+            .prepare(
+                "select installed_version, latest_version, latest_version_checked_at, \
+                 latest_version_error from ap_agents where id = 'legacy-claude'",
+            )
+            .unwrap();
+        let row = stmt
+            .query_row([], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .unwrap();
+        assert!(
+            row.0.is_none() && row.1.is_none() && row.2.is_none() && row.3.is_none(),
+            "legacy 行其余 4 列应为 NULL, 实际: {row:?}"
         );
     }
 
