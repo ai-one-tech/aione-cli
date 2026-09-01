@@ -64,20 +64,28 @@ export function ProvidersPanel() {
     if (pendingDelete) setDeleteError(null)
   }, [pendingDelete])
 
-  async function handleSubmit(req: NewProvider): Promise<Provider | undefined> {
+  async function handleSubmit(
+    req: NewProvider,
+    updateId?: string,
+  ): Promise<Provider | undefined> {
     if (editing) {
       // 编辑模式：保存即关闭 dialog, 与历史行为一致
       await updateMut.mutateAsync({ id: editing.id, req })
       setFormOpen(false)
       setEditing(null)
       return undefined
-    } else {
-      // 新增 / 复制模式：dialog 保持打开, 把落库后的 Provider 返回给 dialog,
-      // 由 dialog 内部派生 effectiveProviderId, 启用模型列表/测试区段.
-      // dialog 不要修改 editing / duplicating —— 否则会触发 useEffect 清空用户字段.
-      const created = await createMut.mutateAsync(req)
-      return created
     }
+    if (updateId) {
+      // 新增 / 复制模式下, dialog 已保存过一次, 后续保存走更新,
+      // 否则每次点保存都会再 POST 一次创建接口 —— 新增重复行.
+      const updated = await updateMut.mutateAsync({ id: updateId, req })
+      return updated
+    }
+    // 首次创建: dialog 保持打开, 把落库后的 Provider 返回给 dialog,
+    // 由 dialog 内部派生 effectiveProviderId, 启用模型列表/测试区段.
+    // dialog 不要修改 editing / duplicating —— 否则会触发 useEffect 清空用户字段.
+    const created = await createMut.mutateAsync(req)
+    return created
   }
 
   return (

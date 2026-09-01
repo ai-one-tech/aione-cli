@@ -126,16 +126,18 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
   )
   const isOfficialSelected = (selectedProvider?.kind ?? 'custom') === 'official'
 
-  // open 切换 + agentId 切换 → 重置所有表单状态。
+  // 打开 dialog 时重置所有表单 —— 只依赖 [open, agentId, refetchConfigs].
   //
-  // 必须等 binding 异步回来再初始化 providerId/modelId —— 否则 mount 瞬间
-  // binding 是 undefined, state 被错误地设成空字符串; 等 react-query 数据
-  // 回来时 effect 依赖 (只 [open, agentId]) 没变又不重跑, 用户点 Apply 后
-  // 下次打开弹窗仍然看不到上次选的 provider/model。
+  // 这里故意不依赖 `binding`: useMultiUserApply.apply 成功后会让 react-query
+  // 失效 `binding(agentId)`, 引用变 → 若 binding 进依赖, 该 effect 会在
+  // apply 后再次跑, 把刚刚 preview 出来的 previewFiles 和用户刚勾好的
+  // selectedUsers 一并吞掉, 用户必须重选用户 + 等预览重新渲染.
+  // provider/model 的回写交给下方 effect ② 处理, 那个 effect 不动
+  // selectedUsers/previewFiles —— 用户状态在多次 apply 之间完整保留.
   //
-  // binding 进依赖后, apply 成功 useMultiUserApply 会 invalidate 它, 引用
-  // 变 → effect 重跑 → 把 provider/model 重新初始化为后端最新值。关闭弹窗
-  // 走 onClose → open=false → 这里早 return, 不会污染草稿。
+  // providerId/modelId 也在这里不设值, 由 effect ② 在 binding 异步到后再设.
+  // 这样打开瞬间 binding 还是 undefined 时不会被错误地写成空字符串,
+  // 等 react-query 真把 binding 拉回来时 effect ② 接管.
   useEffect(() => {
     if (!open) return
     // 打开时主动 refetch: 后端基线可能在 dialog 关闭期间被修改
@@ -146,15 +148,30 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     if (agentId) {
       refetchConfigs().catch(() => {})
     }
-    if (!binding) return
-    setProviderId(binding.provider_id)
-    setModelId(binding.default_model_id)
+    setProviderId('')
+    setModelId('')
     setRoles([])
     setSelectedUsers([])
     setPreviewFiles([])
     previewMut.reset()
     applyMut.reset()
-  }, [open, agentId, binding, refetchConfigs])
+  }, [open, agentId, refetchConfigs])
+
+  // binding 后端数据变化时, 仅把 provider/model 同步到表单.
+  // 触发时机:
+  //   - dialog 首次打开, useBinding 异步拉回 binding
+  //   - apply 成功, useMultiUserApply 让 binding(agentId) 失效,
+  //     新 binding 引用到位, 这里同步把 provider/model 拉回后端最新值
+  //
+  // 只动 providerId/modelId; selectedUsers / previewFiles / roles 都是
+  // 用户当下的会话状态, 不在这里触碰 —— 多次 apply 之间用户的选择保留.
+  // previewFiles 会由下面的 (providerId, modelId, configsHash) effect
+  // 自然重新生成, 不需要这里手动清空.
+  useEffect(() => {
+    if (!open || !binding) return
+    setProviderId(binding.provider_id)
+    setModelId(binding.default_model_id)
+  }, [open, binding])
 
   // configs 加载后默认勾选所有 role
   useEffect(() => {

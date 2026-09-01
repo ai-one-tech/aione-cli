@@ -31,8 +31,14 @@ interface Props {
   /**
    * 编辑模式可返回 undefined；新增 / 复制模式应返回后端落库后的 Provider,
    * dialog 内部据此切到「已保存」视图, 启用模型列表/测试区段.
+   *
+   * updateId 用于区分「首次创建」与「二次保存走更新」：
+   *   - 编辑模式: 传 `initial.id`（父组件会走 updateMut + 关闭 dialog）
+   *   - 新增 / 复制模式: 首次保存不传（走 createMut）；保存过一次后，
+   *     dialog 内部已记下 createdProvider, 后续保存把 `createdProvider.id`
+   *     传进来走 updateMut, 避免重复创建新行.
    */
-  onSubmit: (req: NewProvider) => Promise<Provider | undefined>
+  onSubmit: (req: NewProvider, updateId?: string) => Promise<Provider | undefined>
 }
 
 const ALL_PROTOCOLS: Protocol[] = ['openai', 'anthropic', 'gemini']
@@ -212,16 +218,24 @@ export function ProviderFormDialog({ open, mode, initial, onClose, onSubmit }: P
     try {
       // 兜底：name 仍为空时用 URL 推断的结果
       const finalName = name.trim() || inferNameFromBaseUrl(baseUrl)
-      const result = await onSubmit({
-        name: finalName,
-        // 后端 `supported_protocols` 仍是数组 — 前端单选, 保存时包成单元素数组,
-        // 避免触碰后端 schema.
-        supported_protocols: [protocol],
-        base_url: baseUrl,
-        api_key: apiKey || undefined,
-        website: website || undefined,
-        notes: notes || undefined,
-      })
+      // 编辑模式：传 initial.id 让父组件走 updateMut + 关闭 dialog.
+      // 新增 / 复制模式：首次保存 createdProvider 为 null, 不传 id (走 create);
+      // 后续保存把已落库的 id 透传出去, 父组件走 update, 避免每次保存都新增一行.
+      const updateId =
+        mode === 'edit' ? initial?.id : createdProvider?.id
+      const result = await onSubmit(
+        {
+          name: finalName,
+          // 后端 `supported_protocols` 仍是数组 — 前端单选, 保存时包成单元素数组,
+          // 避免触碰后端 schema.
+          supported_protocols: [protocol],
+          base_url: baseUrl,
+          api_key: apiKey || undefined,
+          website: website || undefined,
+          notes: notes || undefined,
+        },
+        updateId,
+      )
       // 新增模式: 父组件返回落库后的 Provider, dialog 切到「已保存」视图.
       // 编辑模式父组件返回 undefined, 此处忽略.
       if (result) setCreatedProvider(result)
@@ -856,7 +870,9 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
         {/* Footer */}
         <div className="flex justify-end gap-2 border-t px-5 py-3">
           <Button variant="ghost" onClick={onClose} disabled={submitting}>
-            {t('agentProvider.common.cancel')}
+          {mode !== 'edit' && !createdProvider
+              ? t('agentProvider.common.cancel')
+              : t('agentProvider.common.close')}
           </Button>
           <Button
             onClick={handleSubmit}

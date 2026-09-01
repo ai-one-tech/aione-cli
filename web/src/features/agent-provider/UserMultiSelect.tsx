@@ -90,7 +90,7 @@ export function UserMultiSelect({ credentials, selected, onChange, disabled }: P
                 {showSubline ? (
                   <span
                     className="shrink-0 truncate text-xs text-muted-foreground"
-                    title={c.last_verified_at ?? undefined}
+                    title={c.last_verified_at != null ? String(c.last_verified_at) : undefined}
                   >
                     {c.last_verified_at}
                   </span>
