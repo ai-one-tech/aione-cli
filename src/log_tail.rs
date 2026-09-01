@@ -47,6 +47,19 @@ where
     F: Fn(String) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send,
 {
+    spawn_tail_from_offset(path, on_line, stop_rx, 0)
+}
+
+pub fn spawn_tail_from_offset<F, Fut>(
+    path: PathBuf,
+    on_line: F,
+    stop_rx: oneshot::Receiver<()>,
+    initial_offset: u64,
+) -> JoinHandle<()>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send,
+{
     tokio::spawn(async move {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<()>();
 
@@ -78,7 +91,7 @@ where
             Some(watcher)
         });
 
-        let mut offset: u64 = 0;
+        let mut offset: u64 = initial_offset;
         let mut pending: Vec<u8> = Vec::new();
         let mut poll = tokio::time::interval(POLL_FALLBACK_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

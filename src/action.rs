@@ -1351,7 +1351,23 @@ fn spawn_tail_reader(
     path: PathBuf,
 ) -> (tokio::task::JoinHandle<()>, oneshot::Sender<()>) {
     let (stop_tx, stop_rx) = oneshot::channel();
-    let handle = crate::log_tail::spawn_tail(
+    let handle = crate::log_tail::spawn_tail(path, move |line: String| {
+        let run = Arc::clone(&run);
+        let manager = manager.clone();
+        async move { handle_log_line(&run, &manager, stream, line).await }
+    }, stop_rx);
+    (handle, stop_tx)
+}
+
+fn spawn_tail_reader_from_offset(
+    run: Arc<ManagedActionRun>,
+    manager: ActionRunManager,
+    stream: &'static str,
+    path: PathBuf,
+    initial_offset: u64,
+) -> (tokio::task::JoinHandle<()>, oneshot::Sender<()>) {
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let handle = crate::log_tail::spawn_tail_from_offset(
         path,
         move |line: String| {
             let run = Arc::clone(&run);
@@ -1361,6 +1377,7 @@ fn spawn_tail_reader(
             }
         },
         stop_rx,
+        initial_offset,
     );
     (handle, stop_tx)
 }
@@ -1479,39 +1496,17 @@ fn spawn_reattach_watcher(
     db: crate::db::Database,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut tail_tasks: Vec<(tokio::task::JoinHandle<()>, oneshot::Sender<()>)> = Vec::new();
+        // Resume at EOF so historical output is not replayed into SQLite and
+        // the realtime broadcast bus after restart. Only bytes appended after
+        // reattach are processed; the existing history remains available from
+        // run_log_chunks.
         let stdout_log = stdout_log_path(&log_file);
         let stderr_log = stderr_log_path(&log_file);
-        let has_new_format = tokio::fs::metadata(&stdout_log).await.is_ok()
-            || tokio::fs::metadata(&stderr_log).await.is_ok();
-
-        let mut tail_tasks: Vec<(tokio::task::JoinHandle<()>, oneshot::Sender<()>)> = Vec::new();
-        if has_new_format {
-            tail_tasks.push(spawn_tail_reader(
-                Arc::clone(&run),
-                manager.clone(),
-                "stdout",
-                stdout_log,
-            ));
-            tail_tasks.push(spawn_tail_reader(
-                Arc::clone(&run),
-                manager.clone(),
-                "stderr",
-                stderr_log,
-            ));
-        } else {
-            // 兼容升级前遗留的旧版单文件格式（`stream\t<line>` 前缀混排
-            // 在一个文件里）。这批 run 的子进程本就是用老版本
-            // `Stdio::piped()` 启动的，不会再往新格式文件写任何内容——
-            // 一次性只读回放历史即可，不需要也无法继续 tail。
-            if let Err(err) = replay_log_file(&run, log_file.clone()).await {
-                let run_id = run.meta.read().await.id.clone();
-                tracing::warn!(
-                    run_id = %run_id,
-                    error = %err,
-                    "legacy log_file replay failed; snapshot will be empty"
-                );
-            }
-        }
+        let stdout_offset = tokio::fs::metadata(&stdout_log).await.map(|m| m.len()).unwrap_or(0);
+        let stderr_offset = tokio::fs::metadata(&stderr_log).await.map(|m| m.len()).unwrap_or(0);
+        tail_tasks.push(spawn_tail_reader_from_offset(Arc::clone(&run), manager.clone(), "stdout", stdout_log, stdout_offset));
+        tail_tasks.push(spawn_tail_reader_from_offset(Arc::clone(&run), manager.clone(), "stderr", stderr_log, stderr_offset));
 
         let poll_interval = std::time::Duration::from_millis(250);
         loop {
@@ -1543,6 +1538,7 @@ fn spawn_reattach_watcher(
 /// 还原成 stdout/stderr 缓冲与 logs 事件队列。仅用于兼容升级前遗留的
 /// 旧版单文件日志格式；新 run 的日志已拆成 `stdout_log_path` /
 /// `stderr_log_path` 两个文件，走 `spawn_tail_reader` 持续 tail。
+#[allow(dead_code)]
 async fn replay_log_file(
     run: &Arc<ManagedActionRun>,
     log_file: std::path::PathBuf,
