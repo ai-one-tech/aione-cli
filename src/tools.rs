@@ -1,17 +1,20 @@
 //! "Coding Tools → 本地工具" 后端实现。
 //!
-//! 当前内置的第一个工具是「本地端口」：列出本机所有监听的 TCP 端口，
-//! 并允许用户在前端强制结束占用端口的进程。该功能需要兼容 Linux /
-//! macOS / Windows 三个平台，所有 shell 命令都以平台分支区分，避免
-//! 误用 `lsof`/`ss`/`netstat` 等不同实现的输出格式。
+//! 当前内置的第一个工具是「本地进程」：列出本机所有正在运行的进程
+//! （前端可以按 PID / 进程名 / 端口 / 可执行路径过滤），对监听中的
+//! 进程附带端口信息，并允许用户在前端强制结束选中的进程。该功能需
+//! 要兼容 Linux / macOS / Windows 三个平台，所有 shell 命令都以平
+//! 台分支区分，避免误用 `lsof`/`ss`/`netstat` 等不同实现的输出格式。
 //!
 //! 设计原则：
 //! - 端口枚举走平台原生命令（`ss` / `lsof` / `netstat`），输出格式跨发行版最稳定；
-//! - 进程名/PID 通过 `sysinfo` 补全，避免 shell 命令不同格式带来的差异；
+//! - 进程全量列表与端口信息都通过 `sysinfo` 直接获取，再把端口按 PID
+//!   合并到对应进程，避免不同 shell 命令格式带来的差异；
 //! - 杀进程用 `sysinfo::Process::kill_with`，失败时返回明确的错误信息；
 //!   普通模式仅 Linux/macOS 上发 `SIGTERM`，强制模式三平台都用 `SIGKILL`。
 //!   Windows 上没有 SIGTERM 概念，统一走 `kill`（映射为 `TerminateProcess`）。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
@@ -36,9 +39,9 @@ pub struct ToolDescriptor {
 pub fn list_tools() -> Vec<ToolDescriptor> {
     vec![
         ToolDescriptor {
-            id: "local-ports".to_string(),
-            name: "本地端口".to_string(),
-            description: "正在监听的 TCP/UDP 端口与对应进程".to_string(),
+            id: "local-processes".to_string(),
+            name: "本地进程".to_string(),
+            description: "本机所有进程及监听端口，可一键结束占用进程".to_string(),
         },
         ToolDescriptor {
             id: "sql-query".to_string(),
@@ -48,21 +51,30 @@ pub fn list_tools() -> Vec<ToolDescriptor> {
     ]
 }
 
-/// 监听端口信息。
+/// 单个端口条目：进程监听的某个本地端口。
 #[derive(Debug, Clone, Serialize)]
-pub struct ListeningPort {
+pub struct LocalProcessPort {
     /// 协议：tcp / udp。
     pub protocol: String,
     /// 本地监听地址，例如 `0.0.0.0` / `127.0.0.1` / `::`。
     pub address: String,
     /// 本地端口号（字符串，方便前端展示绑定多端口的 IPv6 等特殊情况）。
     pub port: String,
-    /// 占用该端口的进程 PID，前端用于调杀进程接口。
+}
+
+/// 本机进程信息。
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalProcess {
+    /// 进程 PID，前端用于调杀进程接口。
     pub pid: u32,
     /// 进程名（best effort，sysinfo 读不到时为 None）。
     pub process_name: Option<String>,
     /// 进程可执行文件路径（best effort）。
     pub exe_path: Option<String>,
+    /// 进程启动命令行（best effort）。
+    pub cmd: Vec<String>,
+    /// 该进程正在监听的本地端口；空表示不监听任何端口。
+    pub ports: Vec<LocalProcessPort>,
 }
 
 /// 杀进程请求。
@@ -88,16 +100,27 @@ pub struct StopProcessResult {
     pub note: String,
 }
 
-/// 列出本机所有正在监听的端口。
+/// 列出本机所有正在运行的进程，并把监听端口按 PID 拼接到对应进程上。
 ///
 /// 流程：
-/// 1. 调平台命令（`ss`/`lsof`/`netstat`）拿 `(proto, addr, port, pid)` 列表；
-/// 2. 用 `sysinfo` 按 pid 补全进程名 / exe；
-/// 3. 按端口排序返回。
-pub async fn list_listening_ports() -> Result<Vec<ListeningPort>> {
-    let raw = collect_listening_ports().await?;
-    if raw.is_empty() {
-        return Ok(Vec::new());
+/// 1. 调平台命令（`ss`/`lsof`/`netstat`）拿到 `(proto, addr, port, pid)` 列表；
+/// 2. 用 `sysinfo` 遍历所有进程，输出基础字段（pid / name / exe / cmd）；
+/// 3. 把第 1 步得到的端口按 pid 关联到对应进程（同一进程可能监听多个端口）；
+/// 4. 按 PID 升序返回；没有端口的进程仍然包含在内。
+pub async fn list_local_processes() -> Result<Vec<LocalProcess>> {
+    // 不论监听端口是否能取到，都要返回全量进程，所以两个步骤独立走。
+    let raw_ports = collect_listening_ports().await.unwrap_or_default();
+
+    let mut ports_by_pid: HashMap<u32, Vec<LocalProcessPort>> = HashMap::new();
+    for entry in raw_ports {
+        ports_by_pid
+            .entry(entry.pid)
+            .or_default()
+            .push(LocalProcessPort {
+                protocol: entry.protocol,
+                address: entry.address,
+                port: entry.port,
+            });
     }
 
     let mut sys = System::new();
@@ -107,35 +130,38 @@ pub async fn list_listening_ports() -> Result<Vec<ListeningPort>> {
         ProcessRefreshKind::everything(),
     );
 
-    let mut ports: Vec<ListeningPort> = raw
-        .into_iter()
-        .map(|entry| {
-            let pid_u32 = entry.pid;
-            let process_name = sys
-                .process(Pid::from_u32(pid_u32))
-                .map(|p| p.name().to_string_lossy().to_string());
-            let exe_path = sys
-                .process(Pid::from_u32(pid_u32))
-                .and_then(|p| p.exe().map(|p| p.to_string_lossy().to_string()));
-            ListeningPort {
-                protocol: entry.protocol,
-                address: entry.address,
-                port: entry.port,
+    let mut processes: Vec<LocalProcess> = sys
+        .processes()
+        .iter()
+        .map(|(pid, proc)| {
+            let pid_u32 = pid.as_u32();
+            let process_name = Some(proc.name().to_string_lossy().to_string());
+            let exe_path = proc.exe().map(|p| p.to_string_lossy().to_string());
+            let cmd = proc
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy().to_string())
+                .collect();
+            let mut ports = ports_by_pid.remove(&pid_u32).unwrap_or_default();
+            // 同一进程的多个端口按端口号升序展示，方便前端稳定排版。
+            ports.sort_by(|a, b| {
+                a.port
+                    .parse::<u32>()
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.port.parse::<u32>().unwrap_or(u32::MAX))
+            });
+            LocalProcess {
                 pid: pid_u32,
                 process_name,
                 exe_path,
+                cmd,
+                ports,
             }
         })
         .collect();
 
-    ports.sort_by(|a, b| {
-        a.port
-            .parse::<u32>()
-            .unwrap_or(u32::MAX)
-            .cmp(&b.port.parse::<u32>().unwrap_or(u32::MAX))
-    });
-
-    Ok(ports)
+    processes.sort_by_key(|p| p.pid);
+    Ok(processes)
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +194,7 @@ async fn collect_listening_ports() -> Result<Vec<RawListeningEntry>> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 async fn collect_listening_ports() -> Result<Vec<RawListeningEntry>> {
     Err(anyhow!(
-        "local-ports tool is not supported on this platform"
+        "local-processes tool is not supported on this platform"
     ))
 }
 

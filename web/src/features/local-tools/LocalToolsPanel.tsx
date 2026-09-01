@@ -10,12 +10,13 @@ import { Dialog } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
 import { useI18n } from '../../i18n'
 import {
-  type ListeningPort,
+  type LocalProcess,
+  type LocalProcessPort,
   type LocalToolDescriptor,
   type StopProcessResult,
-  listListeningPorts,
+  listLocalProcesses,
   listLocalTools,
-  stopListeningProcess,
+  stopLocalProcess,
 } from '../../lib/api'
 import { SqlQueryTool } from './SqlQueryTool'
 
@@ -47,8 +48,9 @@ function saveLastActiveToolId(id: string | null): void {
  * "Coding Tools → 本地工具" 面板。
  *
  * 左侧列出当前内置的本地工具；右侧展示选中工具的详情。
- * 目前内置的第一个工具是「本地端口」，可列出本机监听的端口并一键
- * 结束占用进程。后续新增工具时往 `localTools` 中追加即可。
+ * 目前内置的第一个工具是「本地进程」，可列出本机所有进程及监听
+ * 端口，并按 PID / 进程名 / 端口 / 可执行路径过滤，一键结束占用
+ * 进程。后续新增工具时往 `localTools` 中追加即可。
  */
 export function LocalToolsPanel() {
   const { t } = useI18n()
@@ -133,8 +135,8 @@ export function LocalToolsPanel() {
               {t('localTools.selectPrompt')}
             </p>
           </div>
-        ) : active.id === 'local-ports' ? (
-          <LocalPortsTool />
+        ) : active.id === 'local-processes' ? (
+          <LocalProcessesTool />
         ) : active.id === 'sql-query' ? (
           <SqlQueryTool />
         ) : (
@@ -149,14 +151,23 @@ export function LocalToolsPanel() {
   )
 }
 
-/** 本地端口工具：列出监听端口 + 过滤 + 杀进程。 */
-function LocalPortsTool() {
+/** 把监听端口数组格式化成人类可读的字符串，例如 "tcp 0.0.0.0:37891, tcp :::80"。 */
+function formatPorts(ports: LocalProcessPort[]): string {
+  if (ports.length === 0) return ''
+  return ports
+    .map((p) => `${p.protocol} ${p.address}:${p.port}`)
+    .join(', ')
+}
+
+/** 本地进程工具：列出全部进程 + 过滤（PID/进程名/端口/路径）+ 杀进程。 */
+function LocalProcessesTool() {
   const { t } = useI18n()
-  const [ports, setPorts] = useState<ListeningPort[]>([])
+  const [processes, setProcesses] = useState<LocalProcess[]>([])
   const [loading, setLoading] = useState(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const [filter, setFilter] = useState('')
-  const [pendingStop, setPendingStop] = useState<ListeningPort | null>(null)
+  const [onlyListening, setOnlyListening] = useState(false)
+  const [pendingStop, setPendingStop] = useState<LocalProcess | null>(null)
   const [forceKill, setForceKill] = useState(false)
   const [stopping, setStopping] = useState(false)
   const [stopMessage, setStopMessage] = useState<{
@@ -168,8 +179,8 @@ function LocalPortsTool() {
     setLoading(true)
     setLoadFailed(false)
     try {
-      const items = await listListeningPorts()
-      setPorts(items)
+      const items = await listLocalProcesses()
+      setProcesses(items)
     } catch (err) {
       setLoadFailed(true)
       setStopMessage({
@@ -177,7 +188,7 @@ function LocalPortsTool() {
         text:
           err instanceof Error
             ? err.message
-            : t('localPorts.loadFailed'),
+            : t('localProcesses.loadFailed'),
       })
     } finally {
       setLoading(false)
@@ -190,26 +201,36 @@ function LocalPortsTool() {
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase()
-    if (!q) return ports
-    return ports.filter((port) => {
-      if (port.port.toLowerCase().includes(q)) return true
-      if (port.address.toLowerCase().includes(q)) return true
-      if (port.pid.toString().includes(q)) return true
-      if (port.process_name && port.process_name.toLowerCase().includes(q)) {
+    return processes.filter((proc) => {
+      if (onlyListening && proc.ports.length === 0) {
+        return false
+      }
+      if (!q) return true
+      if (proc.pid.toString().includes(q)) return true
+      if (proc.process_name && proc.process_name.toLowerCase().includes(q)) {
         return true
       }
-      if (port.exe_path && port.exe_path.toLowerCase().includes(q)) {
+      if (proc.exe_path && proc.exe_path.toLowerCase().includes(q)) {
         return true
+      }
+      if (proc.cmd.some((arg) => arg.toLowerCase().includes(q))) {
+        return true
+      }
+      // 端口字段同步支持搜索：address / port / protocol。
+      for (const port of proc.ports) {
+        if (port.port.toLowerCase().includes(q)) return true
+        if (port.address.toLowerCase().includes(q)) return true
+        if (port.protocol.toLowerCase().includes(q)) return true
       }
       return false
     })
-  }, [ports, filter])
+  }, [processes, filter, onlyListening])
 
   async function handleConfirmStop() {
     if (!pendingStop) return
     setStopping(true)
     try {
-      const result: StopProcessResult = await stopListeningProcess(
+      const result: StopProcessResult = await stopLocalProcess(
         pendingStop.pid,
         forceKill,
       )
@@ -218,7 +239,7 @@ function LocalPortsTool() {
       if (result.stopped) {
         setStopMessage({
           kind: 'success',
-          text: t('localPorts.stopSuccess', {
+          text: t('localProcesses.stopSuccess', {
             pid: pendingStop.pid,
             note: result.note,
           }),
@@ -226,7 +247,7 @@ function LocalPortsTool() {
       } else {
         setStopMessage({
           kind: 'error',
-          text: t('localPorts.stopResultNotStopped', {
+          text: t('localProcesses.stopResultNotStopped', {
             pid: pendingStop.pid,
             note: result.note,
           }),
@@ -237,7 +258,7 @@ function LocalPortsTool() {
       const message =
         err instanceof Error
           ? err.message
-          : t('localPorts.stopUnknownError')
+          : t('localProcesses.stopUnknownError')
       setStopMessage({ kind: 'error', text: message })
     } finally {
       setStopping(false)
@@ -248,8 +269,8 @@ function LocalPortsTool() {
     <div className="space-y-3">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="space-y-1">
-          <h3 className="text-base font-semibold">{t('localPorts.title')}</h3>
-          <p className="text-xs text-muted-foreground">{t('localPorts.description')}</p>
+          <h3 className="text-base font-semibold">{t('localProcesses.title')}</h3>
+          <p className="text-xs text-muted-foreground">{t('localProcesses.description')}</p>
         </div>
         <Button
           type="button"
@@ -257,26 +278,35 @@ function LocalPortsTool() {
           className="h-9 gap-1.5 px-3 text-sm"
           onClick={() => void refresh()}
           disabled={loading}
-          aria-label={t('localPorts.refresh')}
-          title={t('localPorts.refresh')}
+          aria-label={t('localProcesses.refresh')}
+          title={t('localProcesses.refresh')}
         >
           {loading ? (
             <Loader2 className="h-4 w-4 animate-spin" />
           ) : (
             <RefreshCw className="h-4 w-4" />
           )}
-          {t('localPorts.refresh')}
+          {t('localProcesses.refresh')}
         </Button>
       </header>
 
-      <div className="relative">
-        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-        <Input
-          value={filter}
-          onChange={(event) => setFilter(event.target.value)}
-          placeholder={t('localPorts.searchPlaceholder')}
-          className="h-10 pl-9 pr-3"
-        />
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[16rem]">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            placeholder={t('localProcesses.searchPlaceholder')}
+            className="h-10 pl-9 pr-3"
+          />
+        </div>
+        <label className="flex h-10 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm">
+          <Checkbox
+            checked={onlyListening}
+            onChange={(event) => setOnlyListening(event.target.checked)}
+          />
+          <span>{t('localProcesses.onlyListening')}</span>
+        </label>
       </div>
 
       {stopMessage && (
@@ -306,65 +336,64 @@ function LocalPortsTool() {
         <table className="w-full text-sm">
           <thead className="bg-muted/50 text-xs uppercase tracking-wide text-muted-foreground">
             <tr>
-              <th className="px-3 py-2 text-left font-medium">{t('localPorts.col.protocol')}</th>
-              <th className="px-3 py-2 text-left font-medium">{t('localPorts.col.address')}</th>
-              <th className="px-3 py-2 text-left font-medium">{t('localPorts.col.port')}</th>
-              <th className="px-3 py-2 text-left font-medium">{t('localPorts.col.pid')}</th>
-              <th className="px-3 py-2 text-left font-medium">{t('localPorts.col.process')}</th>
-              <th className="px-3 py-2 text-right font-medium">{t('localPorts.col.actions')}</th>
+              <th className="px-3 py-2 text-left font-medium">{t('localProcesses.col.pid')}</th>
+              <th className="px-3 py-2 text-left font-medium">{t('localProcesses.col.process')}</th>
+              <th className="px-3 py-2 text-left font-medium">{t('localProcesses.col.ports')}</th>
+              <th className="px-3 py-2 text-right font-medium">{t('localProcesses.col.actions')}</th>
             </tr>
           </thead>
           <tbody>
             {filtered.length === 0 && (
               <tr>
-                <td colSpan={6} className="px-3 py-6 text-center text-sm text-muted-foreground">
+                <td colSpan={4} className="px-3 py-6 text-center text-sm text-muted-foreground">
                   {loadFailed
-                    ? t('localPorts.loadFailed')
+                    ? t('localProcesses.loadFailed')
                     : loading
-                      ? t('localPorts.loading')
-                      : t('localPorts.empty')}
+                      ? t('localProcesses.loading')
+                      : t('localProcesses.empty')}
                 </td>
               </tr>
             )}
-            {filtered.map((port) => {
-              const key = `${port.protocol}-${port.address}-${port.port}-${port.pid}`
+            {filtered.map((proc) => {
               const appLabel =
-                port.process_name ?? t('localPorts.unknownProcess')
+                proc.process_name ?? t('localProcesses.unknownProcess')
+              const portSummary =
+                proc.ports.length > 0
+                  ? formatPorts(proc.ports)
+                  : t('localProcesses.noPorts')
               return (
-                <tr key={key} className="border-t">
-                  <td className="px-3 py-2 font-mono text-xs uppercase">
-                    {port.protocol}
-                  </td>
-                  <td className="px-3 py-2 font-mono text-xs">{port.address}</td>
-                  <td className="px-3 py-2 font-mono text-xs">{port.port}</td>
-                  <td className="px-3 py-2 font-mono text-xs">{port.pid}</td>
+                <tr key={proc.pid} className="border-t">
+                  <td className="px-3 py-2 font-mono text-xs">{proc.pid}</td>
                   <td className="px-3 py-2">
                     <div className="flex flex-col">
                       <span className="font-medium">{appLabel}</span>
-                      {port.exe_path && (
+                      {proc.exe_path && (
                         <span
                           className="max-w-[24rem] truncate text-xs text-muted-foreground"
-                          title={port.exe_path}
+                          title={proc.exe_path}
                         >
-                          {port.exe_path}
+                          {proc.exe_path}
                         </span>
                       )}
                     </div>
                   </td>
-                  <td className="px-3 py-2 text-right">
+                  <td className="px-3 py-2 font-mono text-xs">
+                    {portSummary}
+                  </td>
+                  <td className="px-3 w-[100px] py-2 text-right">
                     <Button
                       type="button"
                       variant="outline"
                       className="h-8 gap-1 px-2.5 text-xs"
                       onClick={() => {
                         setForceKill(false)
-                        setPendingStop(port)
+                        setPendingStop(proc)
                       }}
-                      aria-label={t('localPorts.stopAction', { pid: port.pid })}
-                      title={t('localPorts.stopAction', { pid: port.pid })}
+                      aria-label={t('localProcesses.stopAction', { pid: proc.pid })}
+                      title={t('localProcesses.stopAction', { pid: proc.pid })}
                     >
                       <Square className="h-3.5 w-3.5" />
-                      {t('localPorts.stop')}
+                      {t('localProcesses.stop')}
                     </Button>
                   </td>
                 </tr>
@@ -375,7 +404,7 @@ function LocalPortsTool() {
       </div>
 
       <p className="text-xs text-muted-foreground">
-        {t('localPorts.footerHint')}
+        {t('localProcesses.footerHint')}
       </p>
 
       <Dialog
@@ -385,7 +414,7 @@ function LocalPortsTool() {
           setPendingStop(null)
           setForceKill(false)
         }}
-        title={t('localPorts.confirmTitle')}
+        title={t('localProcesses.confirmTitle')}
         footer={
           <>
             <Button
@@ -410,7 +439,7 @@ function LocalPortsTool() {
               {stopping ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
               ) : null}
-              {t('localPorts.confirmStop')}
+              {t('localProcesses.confirmStop')}
             </Button>
           </>
         }
@@ -418,11 +447,20 @@ function LocalPortsTool() {
         {pendingStop && (
           <div className="space-y-3 text-sm">
             <p>
-              {t('localPorts.confirmBody', {
-                pid: pendingStop.pid,
-                name: pendingStop.process_name ?? t('localPorts.unknownProcess'),
-                port: `${pendingStop.address}:${pendingStop.port}`,
-              })}
+              {pendingStop.ports.length > 0
+                ? t('localProcesses.confirmBodyWithPorts', {
+                    pid: pendingStop.pid,
+                    name:
+                      pendingStop.process_name ??
+                      t('localProcesses.unknownProcess'),
+                    ports: formatPorts(pendingStop.ports),
+                  })
+                : t('localProcesses.confirmBody', {
+                    pid: pendingStop.pid,
+                    name:
+                      pendingStop.process_name ??
+                      t('localProcesses.unknownProcess'),
+                  })}
             </p>
             <label className="flex cursor-pointer items-center gap-2 rounded-md border bg-card px-3 py-2">
               <Checkbox
@@ -431,10 +469,10 @@ function LocalPortsTool() {
               />
               <div className="space-y-0.5">
                 <span className="text-sm font-medium">
-                  {t('localPorts.forceLabel')}
+                  {t('localProcesses.forceLabel')}
                 </span>
                 <p className="text-xs text-muted-foreground">
-                  {t('localPorts.forceHint')}
+                  {t('localProcesses.forceHint')}
                 </p>
               </div>
             </label>

@@ -93,9 +93,6 @@ export function ProvidersPanel() {
           {t('agentProvider.providers.add')}
         </Button>
       </div>
-      <p className="text-xs text-muted-foreground">
-        {t('agentProvider.providers.officialHint')}
-      </p>
       {providers.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t('agentProvider.common.empty')}</p>
       ) : (

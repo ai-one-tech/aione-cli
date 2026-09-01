@@ -457,12 +457,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/settings/platform", get(get_platform))
         .route("/api/tools", get(list_tools))
         .route(
-            "/api/tools/local-ports/listening",
-            get(list_listening_ports_handler),
+            "/api/tools/local-processes",
+            get(list_local_processes_handler),
         )
         .route(
-            "/api/tools/local-ports/processes/:pid/stop",
-            post(stop_listening_process_handler),
+            "/api/tools/local-processes/processes/:pid/stop",
+            post(stop_local_process_handler),
         )
         .route("/api/tools/sql-query", post(run_sql_query_handler))
         .merge(crate::agent_provider::api::router())
@@ -2047,19 +2047,19 @@ async fn list_tools(State(_state): State<AppState>) -> Json<Vec<crate::tools::To
     Json(crate::tools::list_tools())
 }
 
-async fn list_listening_ports_handler(
+async fn list_local_processes_handler(
     State(_state): State<AppState>,
-) -> Result<Json<Vec<crate::tools::ListeningPort>>, ApiError> {
-    match crate::tools::list_listening_ports().await {
+) -> Result<Json<Vec<crate::tools::LocalProcess>>, ApiError> {
+    match crate::tools::list_local_processes().await {
         Ok(entries) => Ok(Json(entries)),
         Err(err) => {
-            tracing::warn!(error = %err, "failed to list listening ports");
+            tracing::warn!(error = %err, "failed to list local processes");
             Err(err.into())
         }
     }
 }
 
-async fn stop_listening_process_handler(
+async fn stop_local_process_handler(
     State(_state): State<AppState>,
     Path(pid): Path<u32>,
     Json(req): Json<crate::tools::StopProcessRequest>,

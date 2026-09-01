@@ -11,6 +11,38 @@ import { pushToast } from '../../lib/toast'
 
 const ALL_AGENTS = '__all__'
 
+/**
+ * 把后端返回的 ISO 8601 时间（带纳秒 + 时区，例如
+ * `2026-08-31T08:46:02.502506482+00:00`）格式化成 `YYYY-MM-DD HH:mm:ss`。
+ * 用本地时区展示，便于用户一眼对应到本地时间。
+ * 解析失败时回退原串，避免 UI 崩。
+ */
+function formatBackupTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const pad = (n: number) => n.toString().padStart(2, '0')
+  return (
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  )
+}
+
+/**
+ * Agent id → Badge 色调。
+ * 与 LLM 提供商 `protocolTone` 复用同一套 protocol-* 调色板，使 agent / provider
+ * 两类实体的品牌色在 UI 上保持一致：Claude Code = Anthropic 橙、Codex = OpenAI 绿、
+ * Gemini CLI = Gemini 蓝；不在白名单的（hermes / 自定义等）走中性灰。
+ * id 不区分大小写以防后端大小写漂移；未匹配走 default 兜底，永不崩。
+ */
+function agentTone(agentId: string): 'protocol-anthropic' | 'protocol-openai' | 'protocol-gemini' | 'protocol-custom' | 'default' {
+  const id = agentId.toLowerCase()
+  if (id === 'claude-code' || id.startsWith('claude')) return 'protocol-anthropic'
+  if (id === 'codex' || id.startsWith('codex')) return 'protocol-openai'
+  if (id === 'gemini-cli' || id.startsWith('gemini')) return 'protocol-gemini'
+  if (id === 'hermes') return 'protocol-custom'
+  return 'default'
+}
+
 export function BackupsPanel() {
   const { t } = useI18n()
   const { data: agents = [] } = useAgents()
@@ -86,10 +118,12 @@ export function BackupsPanel() {
               >
                 <div className="flex min-w-0 flex-col gap-1 text-sm">
                   <div className="flex flex-wrap items-center gap-2">
-                    {/* Tag 样式展示该备份属于哪个 agent。"全部" 视图下尤其重要. */}
-                    <Badge tone="default">{agentName}</Badge>
+                    {/* Tag 样式展示该备份属于哪个 agent。"全部" 视图下尤其重要.
+                        tone 按 agent id 映射到对应品牌色 (Anthropic/OpenAI/Gemini), 与
+                        LLM 提供商协议 Badge 视觉对齐. */}
+                    <Badge tone={agentTone(b.agent_id)}>{agentName}</Badge>
                     <span className="font-mono text-xs text-muted-foreground">
-                      {b.role} · {b.format} · {b.created_at}
+                      {b.role} · {b.format} · {formatBackupTime(b.created_at)}
                     </span>
                   </div>
                   <div className="text-xs text-muted-foreground">
@@ -172,9 +206,9 @@ function BackupPreviewDialog({
       {backup && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <Badge tone="default">{agentName}</Badge>
+            <Badge tone={agentTone(backup.agent_id)}>{agentName}</Badge>
             <span className="font-mono">
-              {backup.role} · {backup.format} · {backup.created_at}
+              {backup.role} · {backup.format} · {formatBackupTime(backup.created_at)}
             </span>
             <span>
               {backup.reason === 'switch'

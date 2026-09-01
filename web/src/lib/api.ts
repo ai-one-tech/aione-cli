@@ -107,13 +107,19 @@ export type LocalToolDescriptor = {
   description: string
 }
 
-export type ListeningPort = {
+export type LocalProcessPort = {
   protocol: 'tcp' | 'udp' | string
   address: string
   port: string
+}
+
+export type LocalProcess = {
   pid: number
   process_name: string | null
   exe_path: string | null
+  cmd: string[]
+  /** 进程正在监听的本地端口；空数组表示不监听任何端口。 */
+  ports: LocalProcessPort[]
 }
 
 export type StopProcessResult = {
@@ -127,13 +133,13 @@ export function listLocalTools(signal?: AbortSignal) {
   return api<LocalToolDescriptor[]>('/api/tools', { signal })
 }
 
-export function listListeningPorts(signal?: AbortSignal) {
-  return api<ListeningPort[]>('/api/tools/local-ports/listening', { signal })
+export function listLocalProcesses(signal?: AbortSignal) {
+  return api<LocalProcess[]>('/api/tools/local-processes', { signal })
 }
 
-export function stopListeningProcess(pid: number, force: boolean) {
+export function stopLocalProcess(pid: number, force: boolean) {
   return api<StopProcessResult>(
-    `/api/tools/local-ports/processes/${encodeURIComponent(String(pid))}/stop`,
+    `/api/tools/local-processes/processes/${encodeURIComponent(String(pid))}/stop`,
     {
       method: 'POST',
       body: JSON.stringify({ force }),

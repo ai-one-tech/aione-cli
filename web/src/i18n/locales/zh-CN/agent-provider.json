@@ -50,7 +50,6 @@
       "notConfigured": "未配置",
       "newProviderModelsHint": "保存后可获取模型列表并测试连通性",
       "disabledUntilSaved": "请先保存提供商",
-      "officialHint": "官方提供商（如 Claude Code Official、Codex Official 等）在「设置 Agent」弹窗的服务商下拉里可见，此处不展示。",
       "deleteDisabledTitle": "官方预设不可删除，如需自定义请先复制",
       "kind": {
         "official": "官方"
