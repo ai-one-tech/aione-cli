@@ -119,16 +119,30 @@ export const agentProviderApi = {
   // backups
   listBackups: (
     agentId: string | null,
-    opts: { role?: string; limit?: number; offset?: number } = {},
+    opts: { role?: string; targetUser?: string | null; limit?: number; offset?: number } = {},
   ) => {
     // agentId=null/undefined 表示「全部 agent」视图；后端在该分支走
     // list_all_backups, 前端列表里用每行 backup.agent_id 渲染 tag.
     const params = new URLSearchParams()
     if (agentId) params.set('agent_id', agentId)
     if (opts.role) params.set('role', opts.role)
+    // targetUser=null/undefined = 全部用户 (含 legacy NULL 行); '' 视为
+    // 未设置 (防御) —— 让"全部"真正传 None 给后端, 不要把空串当用户过滤.
+    if (typeof opts.targetUser === 'string' && opts.targetUser.length > 0) {
+      params.set('target_user', opts.targetUser)
+    }
     if (typeof opts.limit === 'number') params.set('limit', String(opts.limit))
     if (typeof opts.offset === 'number') params.set('offset', String(opts.offset))
     return api<BackupPage>(`/api/agent-provider/backups?${params.toString()}`)
+  },
+  /**
+   * 拉取历史出现过的 target_user 列表, 给 BackupsPanel 的"用户"dropdown
+   * 当 options 用. agentId=null 表示"全部 agent"范围.
+   */
+  listBackupUsers: (agentId: string | null) => {
+    const params = new URLSearchParams()
+    if (agentId) params.set('agent_id', agentId)
+    return api<string[]>(`/api/agent-provider/backup-users?${params.toString()}`)
   },
   restoreBackup: (id: string) =>
     api<{ ok: true; config: AgentConfig }>(

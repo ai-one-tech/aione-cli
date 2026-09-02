@@ -24,6 +24,8 @@ export function useMultiUserApply(agentId: string) {
       void qc.invalidateQueries({ queryKey: agentKeys.binding(agentId) })
       void qc.invalidateQueries({ queryKey: agentKeys.configs(agentId) })
       void qc.invalidateQueries({ queryKey: ['agent-provider', 'backups'] })
+      // 新 apply 可能产生新的 (agent, user) 备份, 用户 dropdown 同步失效.
+      void qc.invalidateQueries({ queryKey: ['agent-provider', 'backup-users'] })
     },
   })
 }

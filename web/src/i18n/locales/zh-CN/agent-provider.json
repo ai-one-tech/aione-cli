@@ -124,7 +124,10 @@
       "viewFileTitle": "查看备份文件",
       "previewEmpty": "（空）",
       "restoreSuccess": "恢复成功",
-      "restoreFailed": "恢复失败：{error}"
+      "restoreFailed": "恢复失败：{error}",
+      "targetUser": "用户：{user}",
+      "allUsers": "全部用户",
+      "userLabel": "用户"
     },
     "common": {
       "save": "保存",

@@ -1,7 +1,7 @@
 // web/src/features/agent-provider/BackupsPanel.tsx
 import { useEffect, useMemo, useState } from 'react'
 import { useAgents } from './hooks/useAgents'
-import { useBackups, useRestoreBackup } from './hooks/useBackups'
+import { useBackups, useBackupUsers, useRestoreBackup } from './hooks/useBackups'
 import type { Backup } from './types'
 import { BACKUP_PAGE_DEFAULT_LIMIT } from './types'
 import { Badge } from '../../components/ui/badge'
@@ -12,6 +12,7 @@ import { useI18n } from '../../i18n'
 import { pushToast } from '../../lib/toast'
 
 const ALL_AGENTS = '__all__'
+const ALL_USERS = '__all_users__'
 
 /**
  * 把后端返回的 ISO 8601 时间（带纳秒 + 时区，例如
@@ -50,14 +51,22 @@ export function BackupsPanel() {
   const { data: agents = [] } = useAgents()
   // 默认 "全部"：列出所有 agent 的备份。每行用 backup.agent_id 渲染 tag.
   const [agentId, setAgentId] = useState<string>(ALL_AGENTS)
+  // 用户筛选 —— 默认 ALL_USERS (后端解释为"不过滤"). 历史 apply 出的
+  // (agent, user) 备份按 user 维度归类时挑这里.
+  const [targetUser, setTargetUser] = useState<string>(ALL_USERS)
   // 分页状态 —— 与后端 limit/offset 协商 (默认 50, 见 BACKUP_PAGE_DEFAULT_LIMIT)。
   const [pageIndex, setPageIndex] = useState(0)
   const limit = BACKUP_PAGE_DEFAULT_LIMIT
   const offset = pageIndex * limit
   const effectiveAgentId = agentId === ALL_AGENTS ? null : agentId
+  // 当前 agent 范围内历史上出现过的 user 列表, 给 dropdown options 用.
+  // 切到 ALL_USERS 后再拉一份"全表 distinct target_user".
+  const { data: targetUsers = [] } = useBackupUsers(effectiveAgentId)
+  const effectiveTargetUser = targetUser === ALL_USERS ? null : targetUser
   const { data: page, isFetching, isPlaceholderData } = useBackups(effectiveAgentId, {
     limit,
     offset,
+    targetUser: effectiveTargetUser,
   })
   const backups = page?.items ?? []
   const total = page?.total ?? 0
@@ -73,7 +82,14 @@ export function BackupsPanel() {
     return m
   }, [agents])
 
-  // 切换 agent filter 后, 当前 pageIndex 可能已经超出新 total 的范围
+  // 切换 agent 后把 user filter 重置回 ALL_USERS —— 之前挑的具体 user
+  // 在新 agent 下大概率不存在, dropdown 没这个 option 会卡在无值状态.
+  useEffect(() => {
+    setTargetUser(ALL_USERS)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentId])
+
+  // 切换 agent / targetUser 后, 当前 pageIndex 可能已经超出新 total 的范围
   // (比如切回"全部"前停在第 5 页, 切到单 agent 后该 agent 只有 30 条).
   // 拉回最后一页避免显示空白 + 永远 enabled 的 prev 按钮.
   useEffect(() => {
@@ -83,9 +99,9 @@ export function BackupsPanel() {
     }
     const maxPage = Math.max(0, Math.ceil(total / limit) - 1)
     if (pageIndex > maxPage) setPageIndex(maxPage)
-    // 只在 agentId / total 变化时 reconcile, pageIndex 由用户主动改.
+    // 只在 agentId / targetUser / total 变化时 reconcile, pageIndex 由用户主动改.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agentId, total, limit])
+  }, [agentId, targetUser, total, limit])
 
   const closePreview = () => setPreviewing(null)
 
@@ -130,6 +146,32 @@ export function BackupsPanel() {
               </option>
             ))}
           </select>
+          {/* 用户筛选 —— dropdown options 来自 useBackupUsers(agent), 按当前
+              agent 范围拉. ALL_USERS = 不过滤 (后端返回 NULL 表示不过滤).
+              没有可选 user 时整个 select 隐藏, 避免出现一个只有"全部"的空 dropdown. */}
+          {targetUsers.length > 0 && (
+            <>
+              <label
+                className="text-sm text-muted-foreground"
+                htmlFor="backups-user-select"
+              >
+                {t('agentProvider.backups.userLabel')}
+              </label>
+              <select
+                id="backups-user-select"
+                value={targetUser}
+                onChange={(e) => setTargetUser(e.target.value || ALL_USERS)}
+                className="rounded-md border bg-background px-2 py-1 text-sm"
+              >
+                <option value={ALL_USERS}>{t('agentProvider.backups.allUsers')}</option>
+                {targetUsers.map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+            </>
+          )}
         </div>
       </div>
 
@@ -155,9 +197,19 @@ export function BackupsPanel() {
                     </span>
                   </div>
                   <div className="text-xs text-muted-foreground">
-                    {b.reason === 'switch'
-                      ? t('agentProvider.backups.reasonSwitch')
-                      : t('agentProvider.backups.reasonScheduled')}
+                    {/* reason + target_user (多用户 apply 时, 每个用户名一份独立
+                        备份) inline 在一行; target_user=null (legacy 单用户) 不显示 */}
+                    <span>
+                      {b.reason === 'switch'
+                        ? t('agentProvider.backups.reasonSwitch')
+                        : t('agentProvider.backups.reasonScheduled')}
+                    </span>
+                    {b.target_user && (
+                      <>
+                        <span className="mx-1.5">·</span>
+                        <span className="font-mono">{t('agentProvider.backups.targetUser', { user: b.target_user })}</span>
+                      </>
+                    )}
                   </div>
                 </div>
                 <Button
@@ -259,6 +311,11 @@ function BackupPreviewDialog({
                 ? t('agentProvider.backups.reasonSwitch')
                 : t('agentProvider.backups.reasonScheduled')}
             </span>
+            {backup.target_user && (
+              <span className="font-mono">
+                · {t('agentProvider.backups.targetUser', { user: backup.target_user })}
+              </span>
+            )}
           </div>
           {backup.content ? (
             <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-border bg-slate-950 p-3 font-mono text-xs text-slate-300">

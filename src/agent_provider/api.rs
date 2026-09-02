@@ -102,6 +102,10 @@ pub fn router() -> Router<AppState> {
         // backups
         .route("/api/agent-provider/backups", get(list_backups))
         .route(
+            "/api/agent-provider/backup-users",
+            get(list_backup_target_users),
+        )
+        .route(
             "/api/agent-provider/backups/:id/restore",
             post(restore_backup),
         )
@@ -646,6 +650,7 @@ async fn list_backups(
 ) -> Json<serde_json::Value> {
     let agent_id = q.get("agent_id").cloned().unwrap_or_default();
     let role = q.get("role").cloned();
+    let target_user = q.get("target_user").cloned();
     // 分页参数: 缺省走 default, 解析失败也兜底成 default —— 不希望 4xx 让
     // 前端 UI 整页空白. clamp 在 backups::list_* 里再做一层.
     let limit = q
@@ -659,12 +664,19 @@ async fn list_backups(
     // agent_id 为空时走"全部 agent"分支 —— 前端 BackupsPanel 默认 / 切到
     // "全部" 时不带 agent_id, 这时列出所有 agent 的备份, 按 created_at desc。
     let page = if agent_id.is_empty() {
-        agent_provider::backups::list_all_backups(&s.inner.db, role.as_deref(), limit, offset)
+        agent_provider::backups::list_all_backups(
+            &s.inner.db,
+            role.as_deref(),
+            target_user.as_deref(),
+            limit,
+            offset,
+        )
     } else {
         agent_provider::backups::list_backups(
             &s.inner.db,
             &agent_id,
             role.as_deref(),
+            target_user.as_deref(),
             limit,
             offset,
         )
@@ -678,6 +690,23 @@ async fn list_backups(
         }
     });
     Json(json!(page))
+}
+
+/// 返回指定 (可选) agent 下历史上出现过的 target_user 列表, 给前端 dropdown 用.
+/// `agent_id` 缺省时返回全表 distinct target_user.
+// Wired in Task 12: BackupsPanel user filter dropdown options.
+async fn list_backup_target_users(
+    State(s): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let agent_id = q.get("agent_id").cloned().unwrap_or_default();
+    let users = if agent_id.is_empty() {
+        agent_provider::backups::list_distinct_target_users(&s.inner.db, None)
+    } else {
+        agent_provider::backups::list_distinct_target_users(&s.inner.db, Some(&agent_id))
+    }
+    .unwrap_or_default();
+    Json(json!(users))
 }
 
 async fn restore_backup(

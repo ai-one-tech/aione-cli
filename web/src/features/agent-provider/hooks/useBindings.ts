@@ -21,6 +21,8 @@ export function useSetBinding(agentId: string) {
       void qc.invalidateQueries({ queryKey: agentKeys.binding(agentId) })
       void qc.invalidateQueries({ queryKey: agentKeys.configs(agentId) })
       void qc.invalidateQueries({ queryKey: ['agent-provider', 'backups'] })
+      // 单用户 apply 也可能产生新的 (agent, target_user) 备份行 —— 同步失效.
+      void qc.invalidateQueries({ queryKey: ['agent-provider', 'backup-users'] })
     },
   })
 }

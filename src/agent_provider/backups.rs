@@ -158,10 +158,17 @@ pub struct BackupPage {
 pub const BACKUP_PAGE_DEFAULT_LIMIT: i64 = 50;
 pub const BACKUP_PAGE_MAX_LIMIT: i64 = 200;
 
-/// 把 (agent_id?, role?) 翻译成一段 `where ... and ...` 子句 + 对应参数。
+/// 把 (agent_id?, role?, target_user?) 翻译成一段 `where ... and ...` 子句 + 对应参数。
 /// count 查询和 select 查询共享这段子句，避免"过滤条件漏算"导致 total 与
 /// items 不一致。
-fn build_where_clause(agent_id: Option<&str>, role: Option<&str>) -> (String, Vec<String>) {
+///
+/// `target_user = None` 表示"不过滤" —— "全部用户"视图, 包含 legacy 单用户
+/// 行 (target_user IS NULL) 和多用户行。`Some(u)` 只返回该用户的行。
+fn build_where_clause(
+    agent_id: Option<&str>,
+    role: Option<&str>,
+    target_user: Option<&str>,
+) -> (String, Vec<String>) {
     let mut conds: Vec<&str> = Vec::new();
     let mut params: Vec<String> = Vec::new();
     if let Some(a) = agent_id {
@@ -171,6 +178,10 @@ fn build_where_clause(agent_id: Option<&str>, role: Option<&str>) -> (String, Ve
     if let Some(r) = role {
         conds.push("role = ?");
         params.push(r.to_string());
+    }
+    if let Some(u) = target_user {
+        conds.push("target_user = ?");
+        params.push(u.to_string());
     }
     let clause = if conds.is_empty() {
         String::new()
@@ -186,10 +197,11 @@ fn list_page(
     db: &Database,
     agent_id: Option<&str>,
     role: Option<&str>,
+    target_user: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> anyhow::Result<BackupPage> {
-    let (where_clause, params) = build_where_clause(agent_id, role);
+    let (where_clause, params) = build_where_clause(agent_id, role, target_user);
     let conn = db.conn()?;
 
     let count_sql = format!("select count(*) from ap_config_backups{where_clause}");
@@ -219,7 +231,7 @@ fn list_page(
     Ok(BackupPage { items, total })
 }
 
-/// 列出指定 agent 的备份；可选 role 过滤；按 created_at desc。
+/// 列出指定 agent 的备份；可选 role / target_user 过滤；按 created_at desc。
 ///
 /// 返回分页结构 `BackupPage { items, total }` —— `limit <= 0` 走默认；
 /// `offset < 0` 截到 0。
@@ -229,29 +241,65 @@ pub fn list_backups(
     db: &Database,
     agent_id: &str,
     role: Option<&str>,
+    target_user: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> anyhow::Result<BackupPage> {
     let limit = clamp_limit(limit);
     let offset = offset.max(0);
-    list_page(db, Some(agent_id), role, limit, offset)
+    list_page(db, Some(agent_id), role, target_user, limit, offset)
 }
 
-/// 列出所有 agent 的备份；可选 role 过滤；按 created_at desc。
+/// 列出所有 agent 的备份；可选 role / target_user 过滤；按 created_at desc。
 ///
-/// 与 `list_backups(db, agent_id, _, _, _)` 的区别是无 agent_id 过滤 —— 用于
+/// 与 `list_backups(db, agent_id, _, _, _, _)` 的区别是无 agent_id 过滤 —— 用于
 /// "全部 agent" 视图。后端当 query 里 `agent_id` 为空字符串时走这个分支。
 // Wired in Task 11+ follow-up: HTTP API (BackupsPanel "all agents" view).
 #[allow(dead_code)]
 pub fn list_all_backups(
     db: &Database,
     role: Option<&str>,
+    target_user: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> anyhow::Result<BackupPage> {
     let limit = clamp_limit(limit);
     let offset = offset.max(0);
-    list_page(db, None, role, limit, offset)
+    list_page(db, None, role, target_user, limit, offset)
+}
+
+/// 列出指定 (可选) agent 下历史上出现过的非空 target_user, 去重排序。
+///
+/// 仅返回非 NULL 的用户名 —— legacy 单用户行 (target_user IS NULL) 在 UI
+/// 上不会出现在 dropdown 里, 因为"全部用户"(不传 target_user) 视图已经
+/// 包含这些行, 用户挑具体用户名时本来就不应该看到 legacy 行.
+/// `agent_id=None` 时全表扫, 用于"全部 agent"视图。
+// Wired in Task 12: HTTP API (BackupsPanel user filter dropdown options).
+#[allow(dead_code)]
+pub fn list_distinct_target_users(
+    db: &Database,
+    agent_id: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let conn = db.conn()?;
+    let sql = match agent_id {
+        Some(_) => {
+            "select distinct target_user from ap_config_backups \
+             where agent_id = ?1 and target_user is not null order by target_user"
+        }
+        None => "select distinct target_user from ap_config_backups \
+                 where target_user is not null order by target_user",
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows: Vec<rusqlite::Result<String>> = if let Some(a) = agent_id {
+        stmt.query_map([a], |r| r.get::<_, String>(0))?.collect()
+    } else {
+        stmt.query_map([], |r| r.get::<_, String>(0))?.collect()
+    };
+    let mut users: Vec<String> = Vec::new();
+    for r in rows {
+        users.push(r?);
+    }
+    Ok(users)
 }
 
 /// 兜底 limit：<=0 走默认，超上限截到 MAX。HTTP handler 也会做一次参数
