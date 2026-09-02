@@ -11,6 +11,7 @@ export function Dialog({
   footer,
   onClose,
   className,
+  bodyClassName,
 }: {
   open: boolean
   title: string
@@ -25,6 +26,15 @@ export function Dialog({
   footer?: ReactNode
   onClose: () => void
   className?: string
+  /**
+   * Optional classes for the body container. Merged over the defaults via
+   * `cn`/tailwind-merge, so a caller can hand scrolling to an inner element
+   * instead of the whole body — e.g. pass
+   * `flex min-h-0 flex-col overflow-hidden` and mark exactly one child
+   * `min-h-0 flex-1 overflow-auto` to keep headers/notices pinned while only
+   * that child scrolls.
+   */
+  bodyClassName?: string
 }) {
   const { t } = useI18n()
 
@@ -51,7 +61,7 @@ export function Dialog({
             <X className="h-4 w-4" />
           </Button>
         </div>
-        <div className={cn('flex-1 overflow-auto p-4')}>{children}</div>
+        <div className={cn('flex-1 overflow-auto p-4', bodyClassName)}>{children}</div>
         {footer ? (
           <div className="flex flex-none items-center justify-end gap-2 border-t bg-card px-4 py-3">
             {footer}

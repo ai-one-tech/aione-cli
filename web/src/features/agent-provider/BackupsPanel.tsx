@@ -46,6 +46,18 @@ function agentTone(agentId: string): 'protocol-anthropic' | 'protocol-openai' | 
   return 'default'
 }
 
+/**
+ * 把 `backup.target_path` 拆成「目录 + 文件名」，给恢复确认弹窗分行展示。
+ * 同时认 `/` 和 `\` 两种分隔符（后端目前只在类 Unix 上跑，Windows 分隔符纯属
+ * 防御）；路径里没有分隔符时目录回退成 `.`，位于根下时目录显示 `/`。
+ */
+function splitTargetPath(path: string): { dir: string; file: string } {
+  const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  if (idx < 0) return { dir: '.', file: path }
+  const dir = path.slice(0, idx)
+  return { dir: dir.length > 0 ? dir : '/', file: path.slice(idx + 1) }
+}
+
 export function BackupsPanel() {
   const { t } = useI18n()
   const { data: agents = [] } = useAgents()
@@ -287,37 +299,129 @@ function BackupPreviewDialog({
   const { t } = useI18n()
   // 弹窗打开时锁住：Dialog 组件仅靠 open prop 控制渲染，null 时整段不挂载。
   const open = backup !== null
+  // 点「恢复此版本」后先进二次确认态：在底部操作按钮正上方展示目标用户 /
+  // 目录 / 文件名，让用户在真正落盘前核对一遍。true 时 footer 换成
+  // [提示块 + 取消 / 确定恢复]。
+  const [confirming, setConfirming] = useState(false)
+
+  // 换一条备份（含关闭时 backup=null）就退回预览态，避免上次留下的确认态
+  // 被下一次打开继承 —— 组件本身常驻挂载，local state 不会自动重置。
+  useEffect(() => {
+    setConfirming(false)
+  }, [backup?.id])
+
+  // 恢复目标：新快照带 target_path，拆成目录 + 文件名分行展示；旧备份没有
+  // 该字段，走 DB 基线兼容路径，用另一段文案说明。
+  const target = backup?.target_path ? splitTargetPath(backup.target_path) : null
+  // 快照当时文件不存在 → 后端 restore 会删除目标文件，必须显式警告。
+  const willDelete = backup?.file_state === 'absent'
 
   return (
     <Dialog
       open={open}
-      title={t('agentProvider.backups.viewFileTitle')}
+      title={
+        confirming
+          ? t('agentProvider.backups.restoreConfirmTitle')
+          : t('agentProvider.backups.viewFileTitle')
+      }
       onClose={onClose}
-      // 弹窗主体最高 ~90vh 时仍可上下滚动，底部 footer 由 Dialog 自身固定。
       className="max-w-3xl"
+      // 弹窗整体不滚动：body 自己是 flex 列 + overflow-hidden，顶部元信息行
+      // 固定，只有下面那块文件内容 (min-h-0 flex-1 overflow-auto) 滚。
+      bodyClassName="flex min-h-0 flex-col gap-3 overflow-hidden"
       footer={
-        <>
-          <Button
-            type="button"
-            variant="outline"
-            onClick={onClose}
-            disabled={restoring}
-          >
-            {t('agentProvider.common.cancel')}
-          </Button>
-          <Button
-            type="button"
-            onClick={() => backup && onRestore(backup)}
-            disabled={restoring}
-          >
-            {t('agentProvider.backups.restore')}
-          </Button>
-        </>
+        confirming ? (
+          // 确认提示浮在操作按钮正上方 —— 和按钮同处 footer 这块固定区域，
+          // 视线不用在弹窗顶部和底部之间来回跳。footer 变高时 body 相应缩短，
+          // 文件内容照旧滚动，不会被提示压住或遮住。
+          <div className="flex w-full flex-col gap-3">
+            {backup && (
+              <div className="space-y-2 rounded-md border border-amber-400/40 bg-amber-500/10 p-3">
+                <p className="text-sm font-medium text-foreground">
+                  {t('agentProvider.backups.restoreConfirmIntro')}
+                </p>
+                <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+                  <dt className="text-muted-foreground">
+                    {t('agentProvider.backups.restoreConfirmUser')}
+                  </dt>
+                  <dd className="break-all font-mono text-foreground">
+                    {backup.target_user ?? t('agentProvider.backups.restoreConfirmUserUnknown')}
+                  </dd>
+                  {target && (
+                    <>
+                      <dt className="text-muted-foreground">
+                        {t('agentProvider.backups.restoreConfirmDir')}
+                      </dt>
+                      <dd className="break-all font-mono text-foreground">{target.dir}</dd>
+                      <dt className="text-muted-foreground">
+                        {t('agentProvider.backups.restoreConfirmFile')}
+                      </dt>
+                      <dd className="break-all font-mono text-foreground">{target.file}</dd>
+                    </>
+                  )}
+                </dl>
+                {!target && (
+                  <p className="text-xs text-muted-foreground">
+                    {t('agentProvider.backups.restoreConfirmNoPath', {
+                      agent: agentName,
+                      role: backup.role,
+                    })}
+                  </p>
+                )}
+                {willDelete && (
+                  <p className="text-xs font-medium text-destructive">
+                    {t('agentProvider.backups.restoreConfirmAbsent')}
+                  </p>
+                )}
+                <p className="text-sm font-medium text-foreground">
+                  {t('agentProvider.backups.restoreConfirmQuestion')}
+                </p>
+              </div>
+            )}
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setConfirming(false)}
+                disabled={restoring}
+              >
+                {t('agentProvider.common.cancel')}
+              </Button>
+              <Button
+                type="button"
+                onClick={() => backup && onRestore(backup)}
+                disabled={restoring}
+              >
+                {restoring
+                  ? t('agentProvider.backups.restoring')
+                  : t('agentProvider.backups.restoreConfirmSubmit')}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={onClose}
+              disabled={restoring}
+            >
+              {t('agentProvider.common.cancel')}
+            </Button>
+            <Button
+              type="button"
+              onClick={() => setConfirming(true)}
+              disabled={restoring || !backup}
+            >
+              {t('agentProvider.backups.restore')}
+            </Button>
+          </>
+        )
       }
     >
       {backup && (
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <>
+          <div className="flex flex-none flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <Badge tone={agentTone(backup.agent_id)}>{agentName}</Badge>
             <span className="font-mono">
               {backup.role} · {backup.format} · {formatBackupTime(backup.created_at)}
@@ -337,16 +441,17 @@ function BackupPreviewDialog({
               </span>
             )}
           </div>
+
           {backup.content ? (
-            <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-border bg-slate-950 p-3 font-mono text-xs text-slate-300">
+            <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-slate-950 p-3 font-mono text-xs text-slate-300">
               {backup.content}
             </pre>
           ) : (
-            <p className="text-sm text-muted-foreground">
+            <p className="flex-none text-sm text-muted-foreground">
               {t('agentProvider.backups.previewEmpty')}
             </p>
           )}
-        </div>
+        </>
       )}
     </Dialog>
   )

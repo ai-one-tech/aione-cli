@@ -2,7 +2,7 @@
 
 ## Why
 
-TermGrid 模块是 Aione CLI 控制中心中用于跨多个本地项目统一管理 `.term-grid`/`metaq` 脚本的视图。当前页面顶部的区域把“页面级信息” 和“当前激活项目的信息”混在了一起，导致交互不清晰：
+TermGrid 模块是 Aione CLI 控制中心中用于跨多个本地项目统一管理 `.term-grid`/ 脚本的视图。当前页面顶部的区域把“页面级信息” 和“当前激活项目的信息”混在了一起，导致交互不清晰：
 
 - 标题区写着 `TermGrid: cloudfame-wedoc-app` 并把项目绝对路径 `/Volumes/MDISK/SourceCode/cloudfame/cloudfame-wedoc-app` 直接放在页面标题下面，看起来像是页面本身的元信息，但实际上是“当前激活的项目”。
 - 解绑按钮作为 `headerAction` 远离了它真正作用的对象（项目和路径），位于标题行右侧，视觉上像页面级操作。
