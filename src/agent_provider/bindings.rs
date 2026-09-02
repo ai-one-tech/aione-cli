@@ -332,6 +332,7 @@ pub fn apply_binding(
     req: ApplyBindingRequest,
 ) -> anyhow::Result<ApplyBindingResult> {
     let provider = get_provider(db, &req.provider_id)?;
+    let operation_id = crate::agent_provider::backups::begin_operation(db, "switch", Some(agent_id))?;
     // 当前不再消费 mappings (UI 上映射编辑器已隐藏) —— 不再读表, 直接让
     // default_model_id 原样落到磁盘。`list_mappings` / `mappings_to_lookup`
     // 的 import 与函数仍保留以维持 module surface; 后续若要恢复 source→target
@@ -392,6 +393,10 @@ pub fn apply_binding(
                 content: backup_source_content(agent_id, &cfg.role, &cfg.content),
                 reason: backup_reason.into(),
                 target_user: None,
+                target_path: target_path_for(agent_id, &cfg.role),
+                file_state: if target_path_for(agent_id, &cfg.role).as_deref().map(std::path::Path::new).map(|p| p.exists()).unwrap_or(false) { "present".into() } else { "absent".into() },
+                source: "disk".into(),
+                operation_id: Some(operation_id.clone()),
             },
         )?;
 
@@ -453,6 +458,7 @@ pub fn apply_binding(
         rusqlite::params![agent_id, req.provider_id, req.default_model_id, now],
     )?;
 
+    crate::agent_provider::backups::finish_operation(db, &operation_id, "success", None)?;
     Ok(ApplyBindingResult {
         binding: Binding {
             agent_id: agent_id.into(),

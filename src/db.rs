@@ -279,6 +279,16 @@ create table if not exists ap_agent_model_mappings (
     unique (agent_id, source_model)
 );
 
+create table if not exists ap_backup_operations (
+    id text primary key,
+    operation_type text not null,
+    agent_id text,
+    status text not null,
+    created_at text not null,
+    finished_at text,
+    error text
+);
+
 create table if not exists ap_config_backups (
     id text primary key,
     agent_id text not null references ap_agents(id) on delete cascade,
@@ -287,6 +297,7 @@ create table if not exists ap_config_backups (
     content text not null,
     content_hash text not null,
     reason text not null,
+    operation_id text references ap_backup_operations(id) on delete set null,
     created_at text not null
 );
 create index if not exists idx_ap_config_backups_lookup
@@ -542,6 +553,10 @@ impl Database {
         // `pragma table_info` 兜底(老表已经带 target_user 时 ALTER 会报错,
         // 之前的 `ensure_runs_column` 也是相同套路).
         self.ensure_ap_backups_target_user_column(&conn)?;
+        self.ensure_ap_backup_column(&conn, "operation_id", "text")?;
+        self.ensure_ap_backup_column(&conn, "target_path", "text")?;
+        self.ensure_ap_backup_column(&conn, "file_state", "text not null default 'present'")?;
+        self.ensure_ap_backup_column(&conn, "source", "text not null default 'database'")?;
         // 多协议支持：ap_providers.supported_protocols + ap_provider_models.protocol
         self.ensure_ap_providers_supported_protocols_column(&conn)?;
         self.ensure_ap_providers_kind_column(&conn)?;
@@ -724,6 +739,14 @@ impl Database {
                  multi-user apply (PR 3) will skip the per-user column"
             );
         }
+        Ok(())
+    }
+
+    fn ensure_ap_backup_column(&self, conn: &Connection, name: &str, definition: &str) -> anyhow::Result<()> {
+        let exists: bool = conn.query_row(
+            "select count(*) > 0 from pragma_table_info(\'ap_config_backups\') where name = ?1",
+            [name], |r| r.get(0))?;
+        if !exists { conn.execute(&format!("alter table ap_config_backups add column {name} {definition}"), [])?; }
         Ok(())
     }
 

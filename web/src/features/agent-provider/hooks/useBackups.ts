@@ -2,7 +2,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { agentProviderApi } from '../api'
 import { agentKeys } from './useAgents'
-import type { Backup, BackupPage } from '../types'
+import type { Backup, BackupPage, ManualBackupResult } from '../types'
 
 export const backupKeys = {
   list: (
@@ -115,6 +115,17 @@ export function useRestoreBackup() {
       // 注意: limit/offset 在 queryKey 里, 翻页状态的缓存都会被失效.
       void qc.invalidateQueries({ queryKey: ['agent-provider', 'backups'] })
       // 用户列表也可能新增 (新 apply 产生新 user) —— 同步失效.
+      void qc.invalidateQueries({ queryKey: ['agent-provider', 'backup-users'] })
+    },
+  })
+}
+/** 为所有已添加的 OS 用户创建真实磁盘快照。 */
+export function useManualBackup() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (): Promise<ManualBackupResult> => agentProviderApi.createManualBackup(),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['agent-provider', 'backups'] })
       void qc.invalidateQueries({ queryKey: ['agent-provider', 'backup-users'] })
     },
   })

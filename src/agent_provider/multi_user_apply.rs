@@ -87,6 +87,7 @@ pub fn apply_for_users(
     req: MultiApplyRequest,
 ) -> anyhow::Result<MultiApplyResult> {
     let provider = get_provider(db, &req.provider_id)?;
+    let operation_id = crate::agent_provider::backups::begin_operation(db, "switch", Some(agent_id))?;
     let mappings = list_mappings(db, agent_id)?;
     let lookup = mappings_to_lookup(&mappings);
 
@@ -186,9 +187,13 @@ pub fn apply_for_users(
                     agent_id: cfg.agent_id.clone(),
                     role: cfg.role.clone(),
                     format: cfg.format.clone(),
-                    content: cfg.content.clone(),
+                    content: std::fs::read_to_string(&path).unwrap_or_default(),
                     reason: backup_reason.into(),
                     target_user: Some(username.clone()),
+                    target_path: Some(path.clone()),
+                    file_state: if std::path::Path::new(&path).exists() { "present".into() } else { "absent".into() },
+                    source: "disk".into(),
+                    operation_id: Some(operation_id.clone()),
                 },
             );
             if let Err(e) = backup_res {
@@ -295,6 +300,8 @@ pub fn apply_for_users(
         rusqlite::params![agent_id, req.provider_id, req.default_model_id, now],
     )?;
 
+    let op_status = if per_target.iter().any(|r| matches!(r.status, ApplyTargetStatus::Err)) { "partial" } else { "success" };
+    crate::agent_provider::backups::finish_operation(db, &operation_id, op_status, None)?;
     Ok(MultiApplyResult {
         binding: Binding {
             agent_id: agent_id.into(),

@@ -160,7 +160,7 @@ export interface Backup {
   format: string
   content: string
   content_hash: string
-  reason: 'switch' | 'scheduled'
+  reason: string
   /**
    * OS username this backup row belongs to. `null` for legacy single-user
    * apply rows (pre-PR3) and for the daily scheduled backup. PR 3 multi-user
@@ -168,6 +168,9 @@ export interface Backup {
    * still get separate restore points.
    */
   target_user: string | null
+  target_path?: string | null
+  file_state?: 'present' | 'absent' | string
+  source?: 'disk' | 'database' | 'generated' | string
   created_at: string
 }
 
@@ -176,6 +179,24 @@ export interface Backup {
  * `items` 是当前页（按 created_at desc），`total` 是同条件下总行数 —— UI
  * 用 `Math.ceil(total / limit)` 算总页数。
  */
+export interface ManualBackupResult {
+  operation_id: string
+  saved: number
+  skipped: number
+  errors: string[]
+}
+
+export interface BackupOperation {
+  id: string
+  operation_type: string
+  agent_id: string | null
+  status: string
+  backup_count: number
+  created_at: string
+  finished_at: string | null
+  error: string | null
+}
+
 export interface BackupPage {
   items: Backup[]
   total: number

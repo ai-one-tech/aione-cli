@@ -7,6 +7,9 @@ import type {
   ApplyBindingRequest,
   ApplyBindingResult,
   BackupPage,
+  BackupOperation,
+  Backup,
+  ManualBackupResult,
   Binding,
   Installation,
   ModelMapping,
@@ -117,6 +120,16 @@ export const agentProviderApi = {
     }),
 
   // backups
+  createManualBackup: () =>
+    api<ManualBackupResult>('/api/agent-provider/backups', { method: 'POST' }),
+  listOperationBackups: (operationId: string) =>
+    api<Backup[]>(`/api/agent-provider/backup-operations/${encodeURIComponent(operationId)}/backups`),
+  listBackupOperations: (opts: { limit?: number; offset?: number } = {}) => {
+    const params = new URLSearchParams()
+    if (typeof opts.limit === 'number') params.set('limit', String(opts.limit))
+    if (typeof opts.offset === 'number') params.set('offset', String(opts.offset))
+    return api<BackupOperation[]>(`/api/agent-provider/backup-operations?${params.toString()}`)
+  },
   listBackups: (
     agentId: string | null,
     opts: { role?: string; targetUser?: string | null; limit?: number; offset?: number } = {},

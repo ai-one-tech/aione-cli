@@ -118,6 +118,8 @@
       "restore": "恢复此版本",
       "reasonSwitch": "切换触发",
       "reasonScheduled": "定时备份",
+      "reasonManual": "手动备份",
+      "reasonRestore": "恢复前保护备份",
       "allAgents": "全部",
       "agentTag": "Agent",
       "viewFile": "查看备份文件",

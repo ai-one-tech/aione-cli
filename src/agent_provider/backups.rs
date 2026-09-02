@@ -11,7 +11,8 @@
 //!   的 agent"，把当前渲染结果快照进 reason='scheduled'）。
 //! - 启动期清理走 `AgentProviderDb::cleanup_old_backups`（Task 1 已实现）。
 
-use crate::agent_provider::bindings::current_binding_renders;
+use crate::agent_provider::bindings::{current_binding_renders, target_path_for_user};
+use crate::agent_provider::configs::list_configs;
 use crate::agent_provider::configs::{hash_content, ConfigFormat};
 use crate::db::Database;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ pub struct Backup {
     pub content: String,
     pub content_hash: String,
     pub reason: String,
+    pub operation_id: Option<String>,
     /// OS username this backup was recorded for. `None` for legacy
     /// single-user apply rows (pre-PR3) — the table column is itself
     /// nullable so the marker round-trips losslessly.
@@ -35,6 +37,9 @@ pub struct Backup {
     /// target_home"对, 即便 content_hash 相同也应保留独立行, 所以这一列
     /// 必须参与 dedup 的索引（见 `record_backup`）。
     pub target_user: Option<String>,
+    pub target_path: Option<String>,
+    pub file_state: String,
+    pub source: String,
     pub created_at: String,
 }
 
@@ -45,15 +50,21 @@ pub struct NewBackup {
     pub format: ConfigFormat,
     pub content: String,
     pub reason: String,
+    pub operation_id: Option<String>,
     /// OS username this backup belongs to. `None` for the legacy
     /// single-user apply path (preserved by all PR3 callers that aren't
     /// part of the multi-user flow).
     pub target_user: Option<String>,
+    pub target_path: Option<String>,
+    /// present / absent，表示快照时目标文件是否存在。
+    pub file_state: String,
+    /// disk / database / generated。
+    pub source: String,
 }
 
 // --- helpers ---
 
-/// 从 `ap_config_backups` 行解码 `Backup`（9 列定长）。
+/// 从 `ap_config_backups` 行解码 `Backup`。
 fn backup_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Backup> {
     Ok(Backup {
         id: r.get(0)?,
@@ -63,8 +74,12 @@ fn backup_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Backup> {
         content: r.get(4)?,
         content_hash: r.get(5)?,
         reason: r.get(6)?,
-        target_user: r.get(7)?,
-        created_at: r.get(8)?,
+        operation_id: r.get(7)?,
+        target_user: r.get(8)?,
+        target_path: r.get(9)?,
+        file_state: r.get(10)?,
+        source: r.get(11)?,
+        created_at: r.get(12)?,
     })
 }
 
@@ -87,6 +102,124 @@ pub fn cleanup_old_backups(db: &Database) -> anyhow::Result<usize> {
     )?;
     Ok(n)
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ManualBackupResult {
+    pub operation_id: String,
+    pub saved: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// 为已配置的 OS 用户保存全部 Agent 配置文件的真实磁盘快照。
+pub fn snapshot_all_users(db: &Database, usernames: &[String]) -> anyhow::Result<ManualBackupResult> {
+    let operation_id = begin_operation(db, "manual", None)?;
+    let mut saved = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+    let agents = crate::agent_provider::agents::list_agents(db)?;
+
+    for agent in agents {
+        let configs = match list_configs(db, &agent.id) {
+            Ok(configs) => configs,
+            Err(error) => {
+                errors.push(format!("{}: 读取配置失败: {error}", agent.id));
+                continue;
+            }
+        };
+        for config in configs {
+            for username in usernames {
+                let Some(path) = target_path_for_user(&agent.id, &config.role, username) else {
+                    skipped += 1;
+                    continue;
+                };
+                let target = std::path::Path::new(&path);
+                let (content, file_state) = if target.exists() {
+                    match std::fs::read_to_string(target) {
+                        Ok(content) => (content, "present".to_string()),
+                        Err(error) => {
+                            errors.push(format!("{}: 无法读取 {}: {error}", username, path));
+                            continue;
+                        }
+                    }
+                } else {
+                    (String::new(), "absent".to_string())
+                };
+                match record_backup(db, NewBackup {
+                    agent_id: agent.id.clone(),
+                    role: config.role.clone(),
+                    format: config.format.clone(),
+                    content,
+                    reason: "manual".into(),
+                    operation_id: Some(operation_id.clone()),
+                    target_user: Some(username.clone()),
+                    target_path: Some(path),
+                    file_state,
+                    source: "disk".into(),
+                }) {
+                    Ok(Some(_)) => saved += 1,
+                    Ok(None) => skipped += 1,
+                    Err(error) => errors.push(format!("{} / {}: {error}", username, config.role)),
+                }
+            }
+        }
+    }
+    let status = if errors.is_empty() { "success" } else { "partial" };
+    finish_operation(db, &operation_id, status, if errors.is_empty() { None } else { Some("部分文件未能备份") })?;
+    Ok(ManualBackupResult { operation_id, saved, skipped, errors })
+}
+
+// --- operation tracking ---
+
+pub fn begin_operation(db: &Database, operation_type: &str, agent_id: Option<&str>) -> anyhow::Result<String> {
+    let id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    db.conn()?.execute(
+        "insert into ap_backup_operations (id, operation_type, agent_id, status, created_at) values (?1, ?2, ?3, 'running', ?4)",
+        rusqlite::params![id, operation_type, agent_id, now],
+    )?;
+    Ok(id)
+}
+
+pub fn finish_operation(db: &Database, id: &str, status: &str, error: Option<&str>) -> anyhow::Result<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    db.conn()?.execute(
+        "update ap_backup_operations set status = ?1, error = ?2, finished_at = ?3 where id = ?4",
+        rusqlite::params![status, error, now, id],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupOperation {
+    pub id: String,
+    pub operation_type: String,
+    pub agent_id: Option<String>,
+    pub status: String,
+    pub backup_count: i64,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub error: Option<String>,
+}
+
+pub fn list_operations(db: &Database, limit: i64, offset: i64) -> anyhow::Result<Vec<BackupOperation>> {
+    let limit = clamp_limit(limit);
+    let offset = offset.max(0);
+    let conn = db.conn()?;
+    let mut stmt = conn.prepare("select o.id, o.operation_type, o.agent_id, o.status, count(b.id), o.created_at, o.finished_at, o.error from ap_backup_operations o left join ap_config_backups b on b.operation_id = o.id group by o.id order by o.created_at desc limit ?1 offset ?2")?;
+    let rows = stmt.query_map(rusqlite::params![limit, offset], |r| Ok(BackupOperation {
+        id: r.get(0)?, operation_type: r.get(1)?, agent_id: r.get(2)?, status: r.get(3)?,
+        backup_count: r.get(4)?, created_at: r.get(5)?, finished_at: r.get(6)?, error: r.get(7)?,
+    }))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+pub fn list_operation_backups(db: &Database, operation_id: &str) -> anyhow::Result<Vec<Backup>> {
+    let conn = db.conn()?;
+    let mut stmt = conn.prepare("select id, agent_id, role, format, content, content_hash, reason, operation_id, target_user, target_path, file_state, source, created_at from ap_config_backups where operation_id = ?1 order by created_at asc")?;
+    let rows = stmt.query_map([operation_id], backup_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 
 // --- CRUD ---
 
@@ -112,24 +245,28 @@ pub fn record_backup(db: &Database, req: NewBackup) -> anyhow::Result<Option<Str
     // (Parameter-NAry-Col) 模式 SQLite 不直接支持, 改用 COALESCE 双臂判断:
     //   - target_user 字符串相等: 命中
     //   - 双方都 NULL: 命中 (legacy 单用户流)
-    let same_day_exists: bool = conn
-        .query_row(
+    // 手动备份是用户明确发起的快照，即使内容未变化也要保留一条新的
+    // 恢复点；自动/切换备份仍按同日内容去重，避免后台任务膨胀。
+    let same_day_exists = if req.reason == "manual" {
+        false
+    } else {
+        conn.query_row(
             "select count(*) from ap_config_backups \
              where agent_id = ?1 and role = ?2 and content_hash = ?3 \
                and date(created_at) = date('now') \
                and ((?4 is null and target_user is null) or (target_user = ?4))",
             rusqlite::params![req.agent_id, req.role, hash, req.target_user],
             |r| r.get::<_, i64>(0).map(|n| n > 0),
-        )
-        .unwrap_or(false);
+        ).unwrap_or(false)
+    };
     if same_day_exists {
         return Ok(None);
     }
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
     conn.execute(
-        "insert into ap_config_backups (id, agent_id, role, format, content, content_hash, reason, target_user, created_at) \
-         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "insert into ap_config_backups (id, agent_id, role, format, content, content_hash, reason, operation_id, target_user, target_path, file_state, source, created_at) \
+         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         rusqlite::params![
             id,
             req.agent_id,
@@ -138,7 +275,11 @@ pub fn record_backup(db: &Database, req: NewBackup) -> anyhow::Result<Option<Str
             req.content,
             hash,
             req.reason,
+            req.operation_id,
             req.target_user,
+            req.target_path,
+            req.file_state,
+            req.source,
             now,
         ],
     )?;
@@ -214,7 +355,7 @@ fn list_page(
     // SQL 模板里把 limit/offset 直接拼成 `?...` 占位, 跟前面 params 共用同一
     // 个 params_from_iter 调用 —— SQLite 在 prepare 时会校验参数个数.
     let items_sql = format!(
-        "select id, agent_id, role, format, content, content_hash, reason, target_user, created_at \
+        "select id, agent_id, role, format, content, content_hash, reason, operation_id, target_user, target_path, file_state, source, created_at \
          from ap_config_backups{where_clause} order by created_at desc limit ? offset ?"
     );
     let mut all_params = params;
@@ -320,7 +461,7 @@ fn clamp_limit(limit: i64) -> i64 {
 pub fn get_backup(db: &Database, id: &str) -> anyhow::Result<Backup> {
     let conn = db.conn()?;
     conn.query_row(
-        "select id, agent_id, role, format, content, content_hash, reason, target_user, created_at \
+        "select id, agent_id, role, format, content, content_hash, reason, operation_id, target_user, target_path, file_state, source, created_at \
          from ap_config_backups where id = ?1",
         [id],
         backup_from_row,
@@ -357,8 +498,17 @@ pub fn spawn_scheduled_backup_loop(db: Database) -> tokio::task::JoinHandle<()> 
 /// (reason='scheduled')。`record_backup` 内部已做同日幂等，所以同日内多次
 /// 切换 + 一次定时循环最多产生 2 条记录。
 async fn run_scheduled_backup(db: &Database) -> anyhow::Result<()> {
+    let operation_id = begin_operation(db, "scheduled", None)?;
     let renders = current_binding_renders(db)?;
-    for (agent_id, role, format, content) in renders {
+    for (agent_id, role, format, _rendered_content) in renders {
+        let target_path = crate::agent_provider::bindings::target_path_for(&agent_id, &role);
+        let (content, file_state) = match target_path.as_deref() {
+            Some(path) if std::path::Path::new(path).exists() => (
+                std::fs::read_to_string(path).unwrap_or_default(),
+                "present".to_string(),
+            ),
+            _ => (String::new(), "absent".to_string()),
+        };
         record_backup(
             db,
             NewBackup {
@@ -368,8 +518,13 @@ async fn run_scheduled_backup(db: &Database) -> anyhow::Result<()> {
                 content,
                 reason: "scheduled".into(),
                 target_user: None,
+                target_path,
+                file_state,
+                source: "disk".into(),
+                operation_id: Some(operation_id.clone()),
             },
         )?;
     }
+    finish_operation(db, &operation_id, "success", None)?;
     Ok(())
 }

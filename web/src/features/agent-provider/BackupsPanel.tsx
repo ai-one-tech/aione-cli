@@ -1,7 +1,7 @@
 // web/src/features/agent-provider/BackupsPanel.tsx
 import { useEffect, useMemo, useState } from 'react'
 import { useAgents } from './hooks/useAgents'
-import { useBackups, useBackupUsers, useRestoreBackup } from './hooks/useBackups'
+import { useBackups, useBackupUsers, useManualBackup, useRestoreBackup } from './hooks/useBackups'
 import type { Backup } from './types'
 import { BACKUP_PAGE_DEFAULT_LIMIT } from './types'
 import { Badge } from '../../components/ui/badge'
@@ -71,6 +71,7 @@ export function BackupsPanel() {
   const backups = page?.items ?? []
   const total = page?.total ?? 0
   const restoreMut = useRestoreBackup()
+  const manualBackupMut = useManualBackup()
 
   // 当前打开的预览弹窗对应的 backup。null 表示关闭。
   const [previewing, setPreviewing] = useState<Backup | null>(null)
@@ -128,7 +129,20 @@ export function BackupsPanel() {
   return (
     <section className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-lg font-semibold">{t('agentProvider.backups.title')}</h2>
+        <div className="flex items-center gap-2">
+          <h2 className="text-lg font-semibold">{t('agentProvider.backups.title')}</h2>
+          <Button
+            type="button"
+            variant="secondary"
+            onClick={() => manualBackupMut.mutate(undefined, {
+              onSuccess: (result) => pushToast('success', `手动备份完成：新增 ${result.saved} 个快照，跳过 ${result.skipped} 个`),
+              onError: (error) => pushToast('error', `手动备份失败：${error instanceof Error ? error.message : String(error)}`),
+            })}
+            disabled={manualBackupMut.isPending}
+          >
+            {manualBackupMut.isPending ? '正在备份…' : '手动备份全部用户'}
+          </Button>
+        </div>
         <div className="flex items-center gap-2">
           <label className="text-sm text-muted-foreground" htmlFor="backups-agent-select">
             Agent
@@ -147,31 +161,29 @@ export function BackupsPanel() {
             ))}
           </select>
           {/* 用户筛选 —— dropdown options 来自 useBackupUsers(agent), 按当前
-              agent 范围拉. ALL_USERS = 不过滤 (后端返回 NULL 表示不过滤).
-              没有可选 user 时整个 select 隐藏, 避免出现一个只有"全部"的空 dropdown. */}
-          {targetUsers.length > 0 && (
-            <>
-              <label
-                className="text-sm text-muted-foreground"
-                htmlFor="backups-user-select"
-              >
-                {t('agentProvider.backups.userLabel')}
-              </label>
-              <select
-                id="backups-user-select"
-                value={targetUser}
-                onChange={(e) => setTargetUser(e.target.value || ALL_USERS)}
-                className="rounded-md border bg-background px-2 py-1 text-sm"
-              >
-                <option value={ALL_USERS}>{t('agentProvider.backups.allUsers')}</option>
-                {targetUsers.map((u) => (
-                  <option key={u} value={u}>
-                    {u}
-                  </option>
-                ))}
-              </select>
-            </>
-          )}
+              agent 范围拉. ALL_USERS = 不过滤 (后端解释为 NULL). 永远展示
+              这个 dropdown, 即便 options 为空 (后端没编译 / 404 / 没有任何
+              备份都属于这一类) —— 只有"全部"一个选项用户也能立刻看到
+              "这里有个用户筛选但暂时没数据", 比悄悄消失要好. */}
+          <label
+            className="text-sm text-muted-foreground"
+            htmlFor="backups-user-select"
+          >
+            {t('agentProvider.backups.userLabel')}
+          </label>
+          <select
+            id="backups-user-select"
+            value={targetUser}
+            onChange={(e) => setTargetUser(e.target.value || ALL_USERS)}
+            className="rounded-md border bg-background px-2 py-1 text-sm"
+          >
+            <option value={ALL_USERS}>{t('agentProvider.backups.allUsers')}</option>
+            {targetUsers.map((u) => (
+              <option key={u} value={u}>
+                {u}
+              </option>
+            ))}
+          </select>
         </div>
       </div>
 
@@ -200,9 +212,13 @@ export function BackupsPanel() {
                     {/* reason + target_user (多用户 apply 时, 每个用户名一份独立
                         备份) inline 在一行; target_user=null (legacy 单用户) 不显示 */}
                     <span>
-                      {b.reason === 'switch'
-                        ? t('agentProvider.backups.reasonSwitch')
-                        : t('agentProvider.backups.reasonScheduled')}
+                      {b.reason === 'manual'
+                        ? t('agentProvider.backups.reasonManual')
+                        : b.reason === 'restore'
+                          ? t('agentProvider.backups.reasonRestore')
+                          : b.reason === 'scheduled'
+                            ? t('agentProvider.backups.reasonScheduled')
+                            : t('agentProvider.backups.reasonSwitch')}
                     </span>
                     {b.target_user && (
                       <>
@@ -307,9 +323,13 @@ function BackupPreviewDialog({
               {backup.role} · {backup.format} · {formatBackupTime(backup.created_at)}
             </span>
             <span>
-              {backup.reason === 'switch'
-                ? t('agentProvider.backups.reasonSwitch')
-                : t('agentProvider.backups.reasonScheduled')}
+              {backup.reason === 'manual'
+                ? t('agentProvider.backups.reasonManual')
+                : backup.reason === 'restore'
+                  ? t('agentProvider.backups.reasonRestore')
+                  : backup.reason === 'scheduled'
+                    ? t('agentProvider.backups.reasonScheduled')
+                    : t('agentProvider.backups.reasonSwitch')}
             </span>
             {backup.target_user && (
               <span className="font-mono">

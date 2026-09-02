@@ -1709,14 +1709,14 @@ export function App() {
             <TabsTrigger active={currentModule === 'termGrid'} onClick={selectTermGridModule}>
               {t('app.termGrid')}
             </TabsTrigger>
-            <TabsTrigger active={currentModule === 'probe'} onClick={() => selectPanel('probe')}>
-              {t('app.probe')}
-            </TabsTrigger>
             <TabsTrigger
               active={currentModule === 'agentProvider'}
               onClick={() => selectPanel('agent-provider')}
             >
               {t('agentProvider.menuLabel')}
+            </TabsTrigger>
+            <TabsTrigger active={currentModule === 'probe'} onClick={() => selectPanel('probe')}>
+              {t('app.probe')}
             </TabsTrigger>
           </TabsList>
           <div className="flex items-center gap-2">

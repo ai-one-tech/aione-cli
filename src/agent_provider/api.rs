@@ -100,7 +100,9 @@ pub fn router() -> Router<AppState> {
             post(test_provider),
         )
         // backups
-        .route("/api/agent-provider/backups", get(list_backups))
+        .route("/api/agent-provider/backups", get(list_backups).post(create_manual_backup))
+        .route("/api/agent-provider/backup-operations", get(list_backup_operations))
+        .route("/api/agent-provider/backup-operations/:id/backups", get(list_operation_backups))
         .route(
             "/api/agent-provider/backup-users",
             get(list_backup_target_users),
@@ -644,10 +646,42 @@ async fn test_provider(
 
 // ---------------- backups ----------------
 
-async fn list_backups(
+async fn list_operation_backups(State(s): State<AppState>, Path(id): Path<String>) -> Json<serde_json::Value> {
+    Json(json!(agent_provider::backups::list_operation_backups(&s.inner.db, &id).unwrap_or_default()))
+}
+
+async fn create_manual_backup(
+    State(s): State<AppState>,
+) -> Result<Json<agent_provider::backups::ManualBackupResult>, axum::http::StatusCode> {
+    let usernames: Vec<String> = s.inner.credentials.read().await
+        .as_ref()
+        .map(|file| file.credentials.iter().map(|c| c.username.clone()).collect())
+        .unwrap_or_default();
+    if usernames.is_empty() {
+        return Err(axum::http::StatusCode::PRECONDITION_FAILED);
+    }
+    agent_provider::backups::snapshot_all_users(&s.inner.db, &usernames)
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(error = %error, "manual backup failed");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+async fn list_backup_operations(
     State(s): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Json<serde_json::Value> {
+    let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50);
+    let offset = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+    Json(json!(agent_provider::backups::list_operations(&s.inner.db, limit, offset).unwrap_or_default()))
+}
+
+
+async fn list_backups(
+    State(s): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
     let agent_id = q.get("agent_id").cloned().unwrap_or_default();
     let role = q.get("role").cloned();
     let target_user = q.get("target_user").cloned();
@@ -682,14 +716,11 @@ async fn list_backups(
         )
     }
     // 失败兜底成空 page —— handler 返回空 JSON 不让 UI 闪烁红屏, 日志已足够排查
-    .unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "list_backups failed; returning empty page");
-        agent_provider::backups::BackupPage {
-            items: Vec::new(),
-            total: 0,
-        }
-    });
-    Json(json!(page))
+    .map_err(|e| {
+        tracing::warn!(error = %e, "list_backups failed");
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(Json(json!(page)))
 }
 
 /// 返回指定 (可选) agent 下历史上出现过的 target_user 列表, 给前端 dropdown 用.
@@ -715,6 +746,40 @@ async fn restore_backup(
 ) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
     let b = agent_provider::backups::get_backup(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
+
+    // 新快照带有明确目标用户和路径时，直接恢复该文件状态；旧备份没有
+    // target_path，继续走历史的 DB + 单用户 builtin 路径兼容逻辑。
+    if let Some(path) = b.target_path.clone() {
+        let p = std::path::Path::new(&path);
+        if b.file_state == "absent" {
+            if p.exists() {
+                std::fs::remove_file(p).map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+            }
+        } else {
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+            }
+            let format = agent_provider::configs::ConfigFormat::parse(&b.format).map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+            let payload = agent_provider::configs::sanitize_content_for_disk(&format, &b.content);
+            std::fs::write(p, payload).map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+        // 多用户快照不应覆盖全局配置基线；单用户快照仍同步 DB，保持旧行为。
+        if b.target_user.is_none() {
+            let _ = agent_provider::configs::upsert_config(
+                &s.inner.db,
+                &b.agent_id,
+                agent_provider::configs::UpsertConfig {
+                    role: b.role.clone(),
+                    format: b.format.clone(),
+                    content: b.content.clone(),
+                    expected_version: None,
+                },
+                false,
+            ).map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+        return Ok(Json(json!({"ok": true, "restored_path": path, "target_user": b.target_user})));
+    }
+
     let cfg = agent_provider::configs::upsert_config(
         &s.inner.db,
         &b.agent_id,
@@ -724,9 +789,6 @@ async fn restore_backup(
             content: b.content.clone(),
             expected_version: None,
         },
-        // restore_backup 语义是"让 DB 与磁盘都恢复到备份内容"；
-        // upsert_config 内部接管 builtin 路径落盘（custom agent 自动跳过）。
-        // 失败时 upsert_config 会回滚 DB，与既有"DB 与磁盘一致"语义对齐。
         true,
     )
     .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
