@@ -6,7 +6,7 @@ import type {
   AgentConfig,
   ApplyBindingRequest,
   ApplyBindingResult,
-  Backup,
+  BackupPage,
   Binding,
   Installation,
   ModelMapping,
@@ -117,13 +117,18 @@ export const agentProviderApi = {
     }),
 
   // backups
-  listBackups: (agentId: string | null, role?: string) => {
+  listBackups: (
+    agentId: string | null,
+    opts: { role?: string; limit?: number; offset?: number } = {},
+  ) => {
     // agentId=null/undefined 表示「全部 agent」视图；后端在该分支走
     // list_all_backups, 前端列表里用每行 backup.agent_id 渲染 tag.
     const params = new URLSearchParams()
     if (agentId) params.set('agent_id', agentId)
-    if (role) params.set('role', role)
-    return api<Backup[]>(`/api/agent-provider/backups?${params.toString()}`)
+    if (opts.role) params.set('role', opts.role)
+    if (typeof opts.limit === 'number') params.set('limit', String(opts.limit))
+    if (typeof opts.offset === 'number') params.set('offset', String(opts.offset))
+    return api<BackupPage>(`/api/agent-provider/backups?${params.toString()}`)
   },
   restoreBackup: (id: string) =>
     api<{ ok: true; config: AgentConfig }>(

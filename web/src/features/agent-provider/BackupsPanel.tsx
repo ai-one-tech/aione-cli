@@ -1,11 +1,13 @@
 // web/src/features/agent-provider/BackupsPanel.tsx
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useAgents } from './hooks/useAgents'
 import { useBackups, useRestoreBackup } from './hooks/useBackups'
 import type { Backup } from './types'
+import { BACKUP_PAGE_DEFAULT_LIMIT } from './types'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Dialog } from '../../components/ui/dialog'
+import { Pagination } from '../../components/ui/pagination'
 import { useI18n } from '../../i18n'
 import { pushToast } from '../../lib/toast'
 
@@ -48,8 +50,17 @@ export function BackupsPanel() {
   const { data: agents = [] } = useAgents()
   // 默认 "全部"：列出所有 agent 的备份。每行用 backup.agent_id 渲染 tag.
   const [agentId, setAgentId] = useState<string>(ALL_AGENTS)
+  // 分页状态 —— 与后端 limit/offset 协商 (默认 50, 见 BACKUP_PAGE_DEFAULT_LIMIT)。
+  const [pageIndex, setPageIndex] = useState(0)
+  const limit = BACKUP_PAGE_DEFAULT_LIMIT
+  const offset = pageIndex * limit
   const effectiveAgentId = agentId === ALL_AGENTS ? null : agentId
-  const { data: backups = [] } = useBackups(effectiveAgentId)
+  const { data: page, isFetching, isPlaceholderData } = useBackups(effectiveAgentId, {
+    limit,
+    offset,
+  })
+  const backups = page?.items ?? []
+  const total = page?.total ?? 0
   const restoreMut = useRestoreBackup()
 
   // 当前打开的预览弹窗对应的 backup。null 表示关闭。
@@ -61,6 +72,20 @@ export function BackupsPanel() {
     for (const a of agents) m.set(a.id, a.display_name)
     return m
   }, [agents])
+
+  // 切换 agent filter 后, 当前 pageIndex 可能已经超出新 total 的范围
+  // (比如切回"全部"前停在第 5 页, 切到单 agent 后该 agent 只有 30 条).
+  // 拉回最后一页避免显示空白 + 永远 enabled 的 prev 按钮.
+  useEffect(() => {
+    if (total <= 0) {
+      if (pageIndex !== 0) setPageIndex(0)
+      return
+    }
+    const maxPage = Math.max(0, Math.ceil(total / limit) - 1)
+    if (pageIndex > maxPage) setPageIndex(maxPage)
+    // 只在 agentId / total 变化时 reconcile, pageIndex 由用户主动改.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentId, total, limit])
 
   const closePreview = () => setPreviewing(null)
 
@@ -86,25 +111,28 @@ export function BackupsPanel() {
 
   return (
     <section className="space-y-3">
-      <h2 className="text-lg font-semibold">{t('agentProvider.backups.title')}</h2>
-      <div className="flex items-center gap-2">
-        <label className="text-sm text-muted-foreground" htmlFor="backups-agent-select">
-          Agent
-        </label>
-        <select
-          id="backups-agent-select"
-          value={agentId}
-          onChange={(e) => setAgentId(e.target.value || ALL_AGENTS)}
-          className="rounded-md border bg-background px-2 py-1 text-sm"
-        >
-          <option value={ALL_AGENTS}>{t('agentProvider.backups.allAgents')}</option>
-          {agents.map((a) => (
-            <option key={a.id} value={a.id}>
-              {a.display_name}
-            </option>
-          ))}
-        </select>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-lg font-semibold">{t('agentProvider.backups.title')}</h2>
+        <div className="flex items-center gap-2">
+          <label className="text-sm text-muted-foreground" htmlFor="backups-agent-select">
+            Agent
+          </label>
+          <select
+            id="backups-agent-select"
+            value={agentId}
+            onChange={(e) => setAgentId(e.target.value || ALL_AGENTS)}
+            className="rounded-md border bg-background px-2 py-1 text-sm"
+          >
+            <option value={ALL_AGENTS}>{t('agentProvider.backups.allAgents')}</option>
+            {agents.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.display_name}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
+
       {backups.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t('agentProvider.common.empty')}</p>
       ) : (
@@ -145,6 +173,22 @@ export function BackupsPanel() {
           })}
         </ul>
       )}
+
+      {/*
+        分页器 sticky 在 section 滚动视口的底部 —— App.tsx 的 <main h-screen>
+        已经把页面高度锁在浏览器视口, <section overflow-auto> 是滚动容器, header
+        (sticky top-0) 钉顶 + 分页器 (sticky bottom-0) 钉底 = 视觉上中间滚.
+        `bg-background` 防止后面 list 内容从下面"漏出来".
+      */}
+      <div className="sticky bottom-0 -mx-4 mt-2 border-t bg-background/95 px-4 py-3 backdrop-blur supports-[backdrop-filter]:bg-background/80">
+        <Pagination
+          page={pageIndex}
+          limit={limit}
+          total={total}
+          onPageChange={setPageIndex}
+          loading={isFetching && isPlaceholderData}
+        />
+      </div>
 
       <BackupPreviewDialog
         backup={previewing}

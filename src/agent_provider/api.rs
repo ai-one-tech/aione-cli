@@ -646,15 +646,38 @@ async fn list_backups(
 ) -> Json<serde_json::Value> {
     let agent_id = q.get("agent_id").cloned().unwrap_or_default();
     let role = q.get("role").cloned();
+    // 分页参数: 缺省走 default, 解析失败也兜底成 default —— 不希望 4xx 让
+    // 前端 UI 整页空白. clamp 在 backups::list_* 里再做一层.
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(agent_provider::backups::BACKUP_PAGE_DEFAULT_LIMIT);
+    let offset = q
+        .get("offset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
     // agent_id 为空时走"全部 agent"分支 —— 前端 BackupsPanel 默认 / 切到
     // "全部" 时不带 agent_id, 这时列出所有 agent 的备份, 按 created_at desc。
-    let list = if agent_id.is_empty() {
-        agent_provider::backups::list_all_backups(&s.inner.db, role.as_deref())
+    let page = if agent_id.is_empty() {
+        agent_provider::backups::list_all_backups(&s.inner.db, role.as_deref(), limit, offset)
     } else {
-        agent_provider::backups::list_backups(&s.inner.db, &agent_id, role.as_deref())
+        agent_provider::backups::list_backups(
+            &s.inner.db,
+            &agent_id,
+            role.as_deref(),
+            limit,
+            offset,
+        )
     }
-    .unwrap_or_default();
-    Json(json!(list))
+    // 失败兜底成空 page —— handler 返回空 JSON 不让 UI 闪烁红屏, 日志已足够排查
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "list_backups failed; returning empty page");
+        agent_provider::backups::BackupPage {
+            items: Vec::new(),
+            total: 0,
+        }
+    });
+    Json(json!(page))
 }
 
 async fn restore_backup(

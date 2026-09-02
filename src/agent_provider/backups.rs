@@ -145,77 +145,125 @@ pub fn record_backup(db: &Database, req: NewBackup) -> anyhow::Result<Option<Str
     Ok(Some(id))
 }
 
+/// 分页查询结果。`items` 是当前页的行（按 created_at desc），`total` 是
+/// 同条件下的总行数 —— UI 用 `total / limit` 算页码。
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupPage {
+    pub items: Vec<Backup>,
+    pub total: i64,
+}
+
+/// 默认 / 上限，跟 HTTP handler 和前端协商一致 —— 防止前端误传 `limit=99999`
+/// 把整张表一次拉回内存。
+pub const BACKUP_PAGE_DEFAULT_LIMIT: i64 = 50;
+pub const BACKUP_PAGE_MAX_LIMIT: i64 = 200;
+
+/// 把 (agent_id?, role?) 翻译成一段 `where ... and ...` 子句 + 对应参数。
+/// count 查询和 select 查询共享这段子句，避免"过滤条件漏算"导致 total 与
+/// items 不一致。
+fn build_where_clause(agent_id: Option<&str>, role: Option<&str>) -> (String, Vec<String>) {
+    let mut conds: Vec<&str> = Vec::new();
+    let mut params: Vec<String> = Vec::new();
+    if let Some(a) = agent_id {
+        conds.push("agent_id = ?");
+        params.push(a.to_string());
+    }
+    if let Some(r) = role {
+        conds.push("role = ?");
+        params.push(r.to_string());
+    }
+    let clause = if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" where {}", conds.join(" and "))
+    };
+    (clause, params)
+}
+
+/// 共用的分页查询：先跑 `count(*)` 拿 total，再用同一份 where + LIMIT/OFFSET
+/// 拿当前页。两次查询在同一连接上、同一事务内串行执行。
+fn list_page(
+    db: &Database,
+    agent_id: Option<&str>,
+    role: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<BackupPage> {
+    let (where_clause, params) = build_where_clause(agent_id, role);
+    let conn = db.conn()?;
+
+    let count_sql = format!("select count(*) from ap_config_backups{where_clause}");
+    let total: i64 = conn.query_row(
+        &count_sql,
+        rusqlite::params_from_iter(params.iter()),
+        |r| r.get(0),
+    )?;
+
+    // SQL 模板里把 limit/offset 直接拼成 `?...` 占位, 跟前面 params 共用同一
+    // 个 params_from_iter 调用 —— SQLite 在 prepare 时会校验参数个数.
+    let items_sql = format!(
+        "select id, agent_id, role, format, content, content_hash, reason, target_user, created_at \
+         from ap_config_backups{where_clause} order by created_at desc limit ? offset ?"
+    );
+    let mut all_params = params;
+    all_params.push(limit.to_string());
+    all_params.push(offset.to_string());
+    let mut stmt = conn.prepare(&items_sql)?;
+    let rows: Vec<rusqlite::Result<Backup>> = stmt
+        .query_map(rusqlite::params_from_iter(all_params.iter()), backup_from_row)?
+        .collect();
+    let mut items = Vec::new();
+    for r in rows {
+        items.push(r?);
+    }
+    Ok(BackupPage { items, total })
+}
+
 /// 列出指定 agent 的备份；可选 role 过滤；按 created_at desc。
 ///
-/// 动态 SQL：role = Some(_) 时带 `role = ?2`，否则不带。
+/// 返回分页结构 `BackupPage { items, total }` —— `limit <= 0` 走默认；
+/// `offset < 0` 截到 0。
 // Wired in Task 11: HTTP API (BackupsPanel history list).
 #[allow(dead_code)]
 pub fn list_backups(
     db: &Database,
     agent_id: &str,
     role: Option<&str>,
-) -> anyhow::Result<Vec<Backup>> {
-    let conn = db.conn()?;
-    let (sql, has_role): (&str, bool) = match role {
-        Some(_) => (
-            "select id, agent_id, role, format, content, content_hash, reason, target_user, created_at \
-             from ap_config_backups where agent_id = ?1 and role = ?2 order by created_at desc",
-            true,
-        ),
-        None => (
-            "select id, agent_id, role, format, content, content_hash, reason, target_user, created_at \
-             from ap_config_backups where agent_id = ?1 order by created_at desc",
-            false,
-        ),
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let rows: Vec<rusqlite::Result<Backup>> = if has_role {
-        stmt.query_map([agent_id, role.unwrap()], backup_from_row)?
-            .collect()
-    } else {
-        stmt.query_map([agent_id], backup_from_row)?.collect()
-    };
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<BackupPage> {
+    let limit = clamp_limit(limit);
+    let offset = offset.max(0);
+    list_page(db, Some(agent_id), role, limit, offset)
 }
 
 /// 列出所有 agent 的备份；可选 role 过滤；按 created_at desc。
 ///
-/// 与 `list_backups(db, agent_id, _)` 的区别是无 agent_id 过滤 —— 用于
+/// 与 `list_backups(db, agent_id, _, _, _)` 的区别是无 agent_id 过滤 —— 用于
 /// "全部 agent" 视图。后端当 query 里 `agent_id` 为空字符串时走这个分支。
 // Wired in Task 11+ follow-up: HTTP API (BackupsPanel "all agents" view).
 #[allow(dead_code)]
 pub fn list_all_backups(
     db: &Database,
     role: Option<&str>,
-) -> anyhow::Result<Vec<Backup>> {
-    let conn = db.conn()?;
-    let (sql, has_role): (&str, bool) = match role {
-        Some(_) => (
-            "select id, agent_id, role, format, content, content_hash, reason, target_user, created_at \
-             from ap_config_backups where role = ?1 order by created_at desc",
-            true,
-        ),
-        None => (
-            "select id, agent_id, role, format, content, content_hash, reason, target_user, created_at \
-             from ap_config_backups order by created_at desc",
-            false,
-        ),
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let rows: Vec<rusqlite::Result<Backup>> = if has_role {
-        stmt.query_map([role.unwrap()], backup_from_row)?.collect()
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<BackupPage> {
+    let limit = clamp_limit(limit);
+    let offset = offset.max(0);
+    list_page(db, None, role, limit, offset)
+}
+
+/// 兜底 limit：<=0 走默认，超上限截到 MAX。HTTP handler 也会做一次参数
+/// 解析 + clamp，这里再兜一层避免 Rust 调用方直接传错值。
+fn clamp_limit(limit: i64) -> i64 {
+    if limit <= 0 {
+        BACKUP_PAGE_DEFAULT_LIMIT
+    } else if limit > BACKUP_PAGE_MAX_LIMIT {
+        BACKUP_PAGE_MAX_LIMIT
     } else {
-        stmt.query_map([], backup_from_row)?.collect()
-    };
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+        limit
     }
-    Ok(out)
 }
 
 /// 按 id 查单条备份；找不到返回 anyhow::Error（rusqlite::Error::QueryReturnedNoRows）。

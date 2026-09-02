@@ -171,6 +171,20 @@ export interface Backup {
   created_at: string
 }
 
+/**
+ * 分页查询结果 —— 与后端 `agent_provider::backups::BackupPage` 一一对应。
+ * `items` 是当前页（按 created_at desc），`total` 是同条件下总行数 —— UI
+ * 用 `Math.ceil(total / limit)` 算总页数。
+ */
+export interface BackupPage {
+  items: Backup[]
+  total: number
+}
+
+/** 后端默认 / 上限 —— 与 Rust `BACKUP_PAGE_DEFAULT_LIMIT / MAX_LIMIT` 一致。 */
+export const BACKUP_PAGE_DEFAULT_LIMIT = 50
+export const BACKUP_PAGE_MAX_LIMIT = 200
+
 export interface Installation {
   id: string
   agent_id: string
