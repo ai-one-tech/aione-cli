@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ComponentType } from 'react'
 import type { MutableRefObject } from 'react'
 import ArrowDownToLine from 'lucide-react/dist/esm/icons/arrow-down-to-line'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
@@ -12,16 +12,62 @@ import Terminal from 'lucide-react/dist/esm/icons/terminal'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2'
 import Eye from 'lucide-react/dist/esm/icons/eye'
 import Copy from 'lucide-react/dist/esm/icons/copy'
+import Loader2 from 'lucide-react/dist/esm/icons/loader-2'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
+import { Kbd } from '../../components/ui/kbd'
 import { statusTone } from '../../lib/actions'
 import { formatDuration } from '../../lib/duration'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import { useLogPagination } from '../../lib/useLogPagination'
 import type { LogEvent } from '../../lib/useLogPagination'
+import { cn } from '../../lib/utils'
 import type { ActionDefinition, ActionRun, ActionRunEvent } from '../../types'
 import { statusLabel, useI18n } from '../../i18n'
+
+/**
+ * 选中态浮层里的单个操作格子：键帽（数字） + 图标 + 文字标签。
+ * 用 lucide icon 类型以保留 SVG 的 size 推断能力。
+ *
+ * `disabled` 与对应卡片按钮的 `disabled` 同步：true 时灰显 + cursor-not-allowed，
+ * 提示用户当前 cell 状态下该操作不可触发；键盘层面是否拦截由 useCellShortcuts 的
+ * `isOperationAvailable` 统一控制（见 Panels 调用处）。
+ */
+function ShortcutOpCell({
+  digit,
+  icon: Icon,
+  label,
+  disabled,
+}: {
+  digit: string
+  icon: ComponentType<{ className?: string }>
+  label: string
+  disabled?: boolean
+}) {
+  return (
+    <div
+      aria-disabled={disabled || undefined}
+      className={cn(
+        'flex flex-col items-center gap-1.5 transition-opacity',
+        disabled && 'cursor-not-allowed opacity-40',
+      )}
+    >
+      <Kbd
+        className={cn(
+          'h-8 min-w-[2rem] px-2 font-mono text-base font-semibold',
+          disabled && 'text-muted-foreground/70',
+        )}
+      >
+        {digit}
+      </Kbd>
+      <Icon className={cn('h-5 w-5 text-primary', disabled && 'text-muted-foreground/70')} />
+      <span className={cn('text-xs font-medium', disabled && 'text-muted-foreground/70')}>
+        {label}
+      </span>
+    </div>
+  )
+}
 
 export function ActionCard({
   action,
@@ -44,6 +90,14 @@ export function ActionCard({
   onOpenHistory,
   readOnly = false,
   autoStart = false,
+  /** 该 cell 的快捷键编号 1-9。undefined 表示位置 > 9，不参与快捷键定位（仍可用鼠标操作）。 */
+  shortcutIndex,
+  /** 是否当前被「修饰键+N」选中（等待下一步操作）。 */
+  shortcutSelected = false,
+  /** 选中后是否度过了 500ms 冷却期。false 时浮窗显示「加载中...」占位。 */
+  shortcutReady = true,
+  /** 全局「等待操作」状态下，非选中的其他 cell 是否应该灰显以突出焦点。 */
+  shortcutDimmed = false,
 }: {
   action: ActionDefinition
   run?: ActionRun
@@ -66,6 +120,11 @@ export function ActionCard({
   readOnly?: boolean
   /** 是否已开启自启动。开启时在卡片标题左侧显示「自动启动」徽章。 */
   autoStart?: boolean
+  shortcutIndex?: number
+  shortcutSelected?: boolean
+  /** 选中后是否度过了 500ms 冷却期。false 时浮窗显示「加载中...」占位。 */
+  shortcutReady?: boolean
+  shortcutDimmed?: boolean
 }) {
   const { t } = useI18n()
   const status = run?.status ?? 'not_run'
@@ -158,10 +217,34 @@ export function ActionCard({
       : null
 
   return (
-    <Card className="relative flex h-[400px] min-w-0 flex-col gap-3" onClick={() => onSelect(action, run)}>
+    <Card
+      data-shortcut-selected={shortcutSelected || undefined}
+      className={cn(
+        'relative flex h-[400px] min-w-0 flex-col gap-3 transition-all duration-150',
+        shortcutSelected && 'ring-2 ring-primary shadow-md',
+        shortcutDimmed && 'opacity-50',
+      )}
+      onClick={() => onSelect(action, run)}
+    >
+      {/* 选中后的全卡遮罩 —— 让中央浮窗视觉上更聚焦。注意 z-index 比浮窗低 */}
+      {shortcutSelected && (
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-0 z-10 rounded-lg bg-background/60 backdrop-blur-[1px]"
+        />
+      )}
+      {/* 快捷键提示 —— 始终显示在卡片左上角标题行；被选中后再展开 1/2/3/4 操作键帽 */}
       <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            {shortcutIndex !== undefined && (
+              <Kbd
+                aria-label={t('action.shortcutHint.cellLabel', { index: shortcutIndex })}
+                className="shrink-0 border-border bg-muted/50 px-2 font-mono text-xs font-normal text-muted-foreground shadow-none"
+              >
+                {shortcutIndex}
+              </Kbd>
+            )}
             {autoStart && (
               <Badge
                 className="shrink-0"
@@ -174,6 +257,44 @@ export function ActionCard({
             )}
             <h2 className="truncate text-base font-semibold">{action.name}</h2>
           </div>
+          {shortcutSelected && (
+            <div
+              role="dialog"
+              aria-label={t('action.shortcutHint.title')}
+              className="absolute left-[10%] top-[30%] z-20 flex w-[80%] flex-col gap-3 rounded-lg border-2 border-primary bg-card/95 p-4 shadow-xl backdrop-blur"
+              aria-live="polite"
+            >
+              {shortcutReady ? (
+                <>
+                  <p className="text-sm font-semibold text-primary">
+                    {t('action.shortcutHint.title')}
+                  </p>
+                  <div className="grid grid-cols-4 gap-2">
+                    <ShortcutOpCell digit="1" icon={Play} label={t('action.run')} disabled={isLive} />
+                    <ShortcutOpCell digit="2" icon={RefreshCw} label={t('action.restart')} />
+                    <ShortcutOpCell
+                      digit="3"
+                      icon={Square}
+                      label={t('action.stop')}
+                      disabled={!isLive || !run}
+                    />
+                    <ShortcutOpCell
+                      digit="4"
+                      icon={Eraser}
+                      label={t('action.clearLogs')}
+                      disabled={!run || !logs.length || clearLogsPending}
+                    />
+                  </div>
+                  <p className="text-xs text-muted-foreground">{t('action.shortcutHint.escape')}</p>
+                </>
+              ) : (
+                <div className="flex items-center justify-center gap-2 py-6 text-sm text-muted-foreground">
+                  <Loader2 className="h-4 w-4 animate-spin text-primary" aria-hidden />
+                  <span>{t('action.shortcutHint.loading')}</span>
+                </div>
+              )}
+            </div>
+          )}
           <p className="mt-1 truncate text-xs text-muted-foreground">{action.id}</p>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -239,7 +360,7 @@ export function ActionCard({
           <p className="truncate" title={action.cwd || '-'}>cwd: {action.cwd || '-'}</p>
           <Button
             variant="ghost"
-            className="h-6 w-6 shrink-0 px-0"
+            className="cursor-pointer h-6 w-6 shrink-0 px-0"
             disabled={readOnly || !action.cwd}
             onClick={(event) => {
               event.stopPropagation()
@@ -255,7 +376,7 @@ export function ActionCard({
           <p className="truncate" title={Object.entries(action.env ?? {}).map(([key, value]) => `${key}=${value}`).join(', ') || '-'}>env: {Object.keys(action.env ?? {}).length ? Object.keys(action.env).join(', ') : '-'}</p>
           <Button
             variant="ghost"
-            className="h-6 w-6 shrink-0 px-0"
+            className="cursor-pointer h-6 w-6 shrink-0 px-0"
             disabled={readOnly || !Object.keys(action.env ?? {}).length}
             onClick={(event) => {
               event.stopPropagation()
@@ -271,7 +392,7 @@ export function ActionCard({
           <p className="truncate" title={[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}>env file: {[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}</p>
           <Button
             variant="ghost"
-            className="h-6 w-6 shrink-0 px-0"
+            className="cursor-pointer h-6 w-6 shrink-0 px-0"
             disabled={readOnly || !(action.env_file || (action.env_files ?? []).length)}
             onClick={(event) => {
               event.stopPropagation()

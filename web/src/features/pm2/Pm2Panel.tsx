@@ -1,12 +1,15 @@
-import type { MutableRefObject, ReactNode } from 'react'
+import { useRef, type MutableRefObject, type ReactNode } from 'react'
 import AlertTriangle from 'lucide-react/dist/esm/icons/alert-triangle'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
 import FilterX from 'lucide-react/dist/esm/icons/filter-x'
 import Plus from 'lucide-react/dist/esm/icons/plus'
 import Save from 'lucide-react/dist/esm/icons/save'
+import Sparkles from 'lucide-react/dist/esm/icons/sparkles'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { Checkbox } from '../../components/ui/checkbox'
+import { Kbd } from '../../components/ui/kbd'
+import { useCellShortcuts } from '../../lib/useCellShortcuts'
 import type { Pm2LogEvent, Pm2Process } from '../../types'
 import { Pm2ProcessCard } from './Pm2ProcessCard'
 import { statusLabel, useI18n } from '../../i18n'
@@ -72,6 +75,54 @@ export function Pm2Panel({
   const clearNamespacesActive = selectedNamespaces.length > 0
   const clearStatusesActive = selectedStatuses.length > 0
   const pm2Unavailable = pm2LoadFailed
+
+  // 快捷键：双击 1-9 选中进程，再按 1=start / 2=restart / 3=stop / 4=clearLogs
+  // reload 不进入快捷键映射（不常用，仍可鼠标点击）
+  // 快捷键只覆盖前 9 个可见进程；超出仍可点击操作，但不参与编号。
+  const shortcutCellCount = Math.min(visibleProcesses.length, 9)
+  // 用 ref 取最新 visibleProcesses 避免 useCellShortcuts 频繁重注册监听
+  const visibleProcessesRef = useRef(visibleProcesses)
+  visibleProcessesRef.current = visibleProcesses
+  const { selectedIndex, isReady: shortcutReady } = useCellShortcuts({
+    enabled: true,
+    cellCount: shortcutCellCount,
+    onRun: (index) => {
+      const process = visibleProcessesRef.current[index]
+      if (process) onAction(process.id, 'start')
+    },
+    onRestart: (index) => {
+      const process = visibleProcessesRef.current[index]
+      if (process) onAction(process.id, 'restart')
+    },
+    onStop: (index) => {
+      const process = visibleProcessesRef.current[index]
+      if (process) onAction(process.id, 'stop')
+    },
+    onClearLogs: (index) => {
+      const process = visibleProcessesRef.current[index]
+      if (process) onClearProcessLogs(process.id)
+    },
+    // 与 Pm2ProcessCard 上对应按钮的 `disabled` 同步：键盘按下 1/2/3/4 时若 op 不可用
+    // 直接吞掉按键，不 reset、不调用 onXxx，与卡片按钮 / 弹窗灰显三方保持一致。
+    isOperationAvailable: (op, index) => {
+      const process = visibleProcessesRef.current[index]
+      if (!process) return false
+      const isOnline = process.status === 'online'
+      const hasLogs = (logsByProcess[process.id]?.length ?? 0) > 0
+      switch (op) {
+        case 'run':
+          return !isOnline && !pm2ActionPending
+        case 'restart':
+          return !pm2ActionPending
+        case 'stop':
+          return isOnline && !pm2ActionPending
+        case 'clearLogs':
+          return hasLogs && !flushProcessLogsPending
+      }
+      return false
+    },
+  })
+  const shortcutActive = selectedIndex !== null
 
   return (
     <section className="space-y-4 pb-5">
@@ -157,8 +208,31 @@ export function Pm2Panel({
         </div>
       </section>
 
+      {/* 快捷键提示 —— 仅在有可定位进程时显示 */}
+      {shortcutCellCount > 0 && (
+        <div
+          role="note"
+          className="flex flex-col gap-2 rounded-md border border-dashed border-primary/40 bg-primary/5 px-3 py-2 text-xs text-muted-foreground"
+        >
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+            <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden />
+            <span className="font-medium text-foreground">{t('pm2.shortcutHint.tip')}</span>
+            <span>{t('pm2.shortcutHint.doubleTap')}</span>
+            <Kbd>1</Kbd><span>{t('pm2.start')}</span>
+            <span aria-hidden className="text-border">·</span>
+            <Kbd>2</Kbd><span>{t('pm2.restart')}</span>
+            <span aria-hidden className="text-border">·</span>
+            <Kbd>3</Kbd><span>{t('pm2.stop')}</span>
+            <span aria-hidden className="text-border">·</span>
+            <Kbd>4</Kbd><span>{t('pm2.clearLogs')}</span>
+            <span aria-hidden className="text-border">·</span>
+            <Kbd>Esc</Kbd><span>{t('pm2.shortcutHint.cancel')}</span>
+          </div>
+        </div>
+      )}
+
       <section className="grid content-start gap-4 lg:grid-cols-2">
-        {visibleProcesses.map((process) => (
+        {visibleProcesses.map((process, index) => (
           <Pm2ProcessCard
             key={process.id}
             process={process}
@@ -173,6 +247,10 @@ export function Pm2Panel({
             onScrollLogToBottom={onScrollLogToBottom}
             onClearLogs={onClearProcessLogs}
             onExpandLogs={onExpandLogs}
+            shortcutIndex={index < 9 ? index + 1 : undefined}
+            shortcutSelected={selectedIndex === index}
+            shortcutReady={selectedIndex === index ? shortcutReady : true}
+            shortcutDimmed={shortcutActive && selectedIndex !== index}
           />
         ))}
         {!visibleProcesses.length && (

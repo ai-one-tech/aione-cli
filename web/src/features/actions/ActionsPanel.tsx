@@ -1,10 +1,13 @@
-import type { MutableRefObject, ReactNode } from 'react'
+import { useRef, type MutableRefObject, type ReactNode } from 'react'
 import FilterX from 'lucide-react/dist/esm/icons/filter-x'
 import Plus from 'lucide-react/dist/esm/icons/plus'
+import Sparkles from 'lucide-react/dist/esm/icons/sparkles'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { Checkbox } from '../../components/ui/checkbox'
+import { Kbd } from '../../components/ui/kbd'
 import { groupName, statusFilters } from '../../lib/actions'
+import { useCellShortcuts } from '../../lib/useCellShortcuts'
 import type { ActionDefinition, ActionRun, ActionStatusFilter } from '../../types'
 import { ActionCard } from './ActionCard'
 import { statusLabel, useI18n } from '../../i18n'
@@ -92,6 +95,68 @@ export function ActionsPanel({
   const { t } = useI18n()
   const clearGroupsActive = selectedGroups.length > 0
   const clearStatusesActive = selectedStatuses.length > 0
+  // 快捷键始终启用 —— readOnly 只影响按钮展示（新建/编辑/删除），不影响快捷键入口。
+  // 之前因为担心 TermGrid 等只读场景误触 mutation 把 enabled 设成 !readOnly，结果整个 TermGrid
+  // 面板都收不到快捷键；改成始终启用后，readOnly 面板的快捷键会和按钮语义对齐：
+  // 按数字键执行的是回调（如 onRunAction / onRestartAction 等），这些回调在 readOnly 面板
+  // 里仍然指向 mutation 接口，由 App.tsx 决定是否真的执行（readOnly 面板通常不会挂 mutation）。
+  const shortcutsEnabled = true
+  // 快捷键只覆盖前 9 个可见 cell；超出仍然可点击操作，但不参与编号。
+  const shortcutCellCount = Math.min(visibleActions.length, 9)
+  // 用 ref 取最新 visibleActions / latestRun，避免 useCellShortcuts 频繁重注册监听
+  const visibleActionsRef = useRef(visibleActions)
+  visibleActionsRef.current = visibleActions
+  const latestRunRef = useRef(latestRun)
+  latestRunRef.current = latestRun
+  const { selectedIndex, isReady: shortcutReady } = useCellShortcuts({
+    enabled: shortcutsEnabled,
+    cellCount: shortcutCellCount,
+    onRun: (index) => {
+      const action = visibleActionsRef.current[index]
+      if (action) onRunAction(action.id)
+    },
+    onRestart: (index) => {
+      const action = visibleActionsRef.current[index]
+      if (!action) return
+      const run = latestRunRef.current(action.id)
+      onRestartAction(action, run)
+    },
+    onStop: (index) => {
+      const action = visibleActionsRef.current[index]
+      if (!action) return
+      const run = latestRunRef.current(action.id)
+      if (run) onStopRun(run.id)
+    },
+    onClearLogs: (index) => {
+      const action = visibleActionsRef.current[index]
+      if (!action) return
+      const run = latestRunRef.current(action.id)
+      if (run) onClearLogs(action.id, run.id)
+    },
+    // 与 ActionCard 上对应按钮的 `disabled` 同步：键盘按下 1/2/3/4 时若 op 不可用
+    // 直接吞掉按键，不 reset、不调用 onXxx，与卡片按钮 / 弹窗灰显三方保持一致。
+    // 状态判断使用 ref 持有最新值，避免 useCellShortcuts 频繁重注册监听。
+    isOperationAvailable: (op, index) => {
+      const action = visibleActionsRef.current[index]
+      if (!action) return false
+      const run = latestRunRef.current(action.id)
+      const status = run?.status
+      const isLive = status === 'running' || status === 'stopping'
+      const hasLogs = !!run && (run.logs?.length ?? 0) > 0
+      switch (op) {
+        case 'run':
+          return !isLive
+        case 'restart':
+          return true
+        case 'stop':
+          return isLive && !!run
+        case 'clearLogs':
+          return hasLogs && !clearLogsPending
+      }
+      return false
+    },
+  })
+  const shortcutActive = selectedIndex !== null
 
   return (
     <section className="space-y-4 pb-5">
@@ -180,8 +245,31 @@ export function ActionsPanel({
 
       {searchPosition === 'after' && searchInput}
 
+      {/* 快捷键提示 —— 仅在有可定位 cell 时显示：双击数字键选中，操作键映射 */}
+      {shortcutCellCount > 0 && (
+        <div
+          role="note"
+          className="flex flex-col gap-2 rounded-md border border-dashed border-primary/40 bg-primary/5 px-3 py-2 text-xs text-muted-foreground"
+        >
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+            <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden />
+            <span className="font-medium text-foreground">{t('action.shortcutHint.tip')}</span>
+            <span>{t('action.shortcutHint.doubleTap')}</span>
+            <Kbd>1</Kbd><span>{t('action.run')}</span>
+            <span aria-hidden className="text-border">·</span>
+            <Kbd>2</Kbd><span>{t('action.restart')}</span>
+            <span aria-hidden className="text-border">·</span>
+            <Kbd>3</Kbd><span>{t('action.stop')}</span>
+            <span aria-hidden className="text-border">·</span>
+            <Kbd>4</Kbd><span>{t('action.clearLogs')}</span>
+            <span aria-hidden className="text-border">·</span>
+            <Kbd>Esc</Kbd><span>{t('action.shortcutHint.cancel')}</span>
+          </div>
+        </div>
+      )}
+
       <section className="grid content-start gap-4 lg:grid-cols-2">
-        {visibleActions.map((action) => (
+        {visibleActions.map((action, index) => (
           <ActionCard
             key={action.id}
             action={action}
@@ -212,6 +300,11 @@ export function ActionsPanel({
                   )
                 : false
             }
+            // 快捷键编号仅前 9 个 cell 有效；位置 ≥ 9 的 cell 仍可用鼠标操作
+            shortcutIndex={index < 9 ? index + 1 : undefined}
+            shortcutSelected={selectedIndex === index}
+            shortcutReady={selectedIndex === index ? shortcutReady : true}
+            shortcutDimmed={shortcutActive && selectedIndex !== index}
           />
         ))}
         {!visibleActions.length && (
