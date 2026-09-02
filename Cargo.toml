@@ -1,6 +1,6 @@
 [package]
 name = "aione-cli"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 license = "Apache-2.0"
 description = "Local-first CLI/session manager with a Web UI"

@@ -97,6 +97,9 @@ enum Commands {
             default_missing_value = GENERATE_AUTH_TOKEN
         )]
         auth_token: Option<String>,
+        /// Install完成后立即启动服务（等价于 install 之后再跑一次 start）。
+        #[arg(long)]
+        start: bool,
     },
     /// Uninstall the local service.
     Uninstall,
@@ -150,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
             config,
             database,
             auth_token,
+            start,
         } => {
             let auth_token = resolve_auth_token(auth_token);
             if let Some(token) = &auth_token {
@@ -167,6 +171,9 @@ async fn main() -> anyhow::Result<()> {
                 database,
                 auth_token,
             })?;
+            if start {
+                service::start()?;
+            }
         }
         Commands::Uninstall => {
             service::uninstall()?;

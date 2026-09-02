@@ -88,12 +88,14 @@ export function SettingsDialog({
       }
     >
       <form id="settings-dialog-form" className="space-y-5" onSubmit={async (event) => {
+          // 必须在任何 await 之前同步阻止默认行为：一旦 handler 在 await 处让出，
+          // 浏览器就认为没人取消提交，会走原生表单提交导致整页跳转
+          //（in-flight 的 /api/settings/* 请求被 canceled、setLanguage 的
+          // localStorage 写入被丢弃，语言看起来"没保存"）。
+          event.preventDefault()
           if (onBeforeSubmit) {
             const ok = await onBeforeSubmit()
-            if (!ok) {
-              event.preventDefault()
-              return
-            }
+            if (!ok) return
           }
           onSubmit(event)
         }}>

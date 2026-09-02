@@ -8,7 +8,7 @@ import { Button } from '../../components/ui/button'
 import { Checkbox } from '../../components/ui/checkbox'
 import { Dialog } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
-import { useI18n } from '../../i18n'
+import { useI18n, type Translate } from '../../i18n'
 import {
   type LocalProcess,
   type LocalProcessPort,
@@ -42,6 +42,26 @@ function saveLastActiveToolId(id: string | null): void {
   } catch {
     // 忽略存储失败（隐私模式、配额超限等），不影响选中行为。
   }
+}
+
+/**
+ * 工具名 / 描述的本地化查表。
+ *
+ * 后端 `/api/tools` 下发的 `name` / `description` 是固定语言的字符串
+ * （见 `src/tools.rs::list_tools`），跟随不了前端的语言切换。所以这里
+ * 以稳定的 `tool.id` 为准去查 `localTools.items.<id>.<field>`；查不到
+ * （后端新增了工具但前端还没补文案）就回退到后端下发的原文，保证列表
+ * 永远有内容可显示，而不是露出 i18n key。
+ */
+function toolLabel(
+  t: Translate,
+  tool: LocalToolDescriptor,
+  field: 'name' | 'description',
+): string {
+  const key = `localTools.items.${tool.id}.${field}`
+  const translated = t(key)
+  if (translated !== key) return translated
+  return field === 'name' ? tool.name : tool.description
 }
 
 /**
@@ -117,9 +137,9 @@ export function LocalToolsPanel() {
                   }
                   onClick={() => setActiveId(tool.id)}
                 >
-                  <span className="font-medium">{tool.name}</span>
+                  <span className="font-medium">{toolLabel(t, tool, 'name')}</span>
                   <span className="line-clamp-2 text-xs text-muted-foreground">
-                    {tool.description}
+                    {toolLabel(t, tool, 'description')}
                   </span>
                 </button>
               </li>
@@ -159,6 +179,37 @@ function formatPorts(ports: LocalProcessPort[]): string {
     .join(', ')
 }
 
+/** `note_code` → i18n 键后缀。后端取值见 `src/tools.rs::stop_note_code`。 */
+const STOP_NOTE_KEYS: Record<string, string> = {
+  terminate_process: 'terminateProcess',
+  sigkill: 'sigkill',
+  sigterm: 'sigterm',
+}
+
+/**
+ * 把杀进程结果的 note 本地化。
+ *
+ * 后端的 `note` 是固定中文，跟不了语言切换，所以优先用 `note_code` 查
+ * `localProcesses.note.*`；`still_running` 为真时再套一层 `stillRunning`
+ * 模板（后端在那种情况下也会给 `note` 拼中文后缀，这里不用它）。
+ *
+ * 旧后端不返回 `note_code` / `still_running`，此时回退到 `note` 原文 ——
+ * 语言可能不对，但绝不会显示空白或 i18n key。
+ */
+function localizeStopNote(
+  t: Translate,
+  result: StopProcessResult,
+): string {
+  const suffix = result.note_code ? STOP_NOTE_KEYS[result.note_code] : undefined
+  if (suffix === undefined) {
+    return result.note || t('localProcesses.note.unknown')
+  }
+  const base = t(`localProcesses.note.${suffix}`)
+  return result.still_running
+    ? t('localProcesses.note.stillRunning', { note: base })
+    : base
+}
+
 /** 本地进程工具：列出全部进程 + 过滤（PID/进程名/端口/路径）+ 杀进程。 */
 function LocalProcessesTool() {
   const { t } = useI18n()
@@ -166,6 +217,10 @@ function LocalProcessesTool() {
   const [loading, setLoading] = useState(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const [filter, setFilter] = useState('')
+  // 防抖：输入框每次按键都更新 `filter`（受控流畅），但真正参与过滤的是
+  // `debouncedFilter` —— 用户停下来 ~250ms 后才推进，避免每按一键就重算
+  // 全量 processes.map / 多次 toLowerCase / 多字段 includes 在大列表上卡顿。
+  const [debouncedFilter, setDebouncedFilter] = useState('')
   const [onlyListening, setOnlyListening] = useState(false)
   const [pendingStop, setPendingStop] = useState<LocalProcess | null>(null)
   const [forceKill, setForceKill] = useState(false)
@@ -199,8 +254,16 @@ function LocalProcessesTool() {
     void refresh()
   }, [refresh])
 
+  // 防抖同步：filter -> debouncedFilter。
+  // effect 依赖 [filter]：每次按键都重置 timer，cleanup 清掉上一次的，
+  // 真正停下来 ~250ms 才把值推进到 debouncedFilter。
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedFilter(filter), 250)
+    return () => window.clearTimeout(timer)
+  }, [filter])
+
   const filtered = useMemo(() => {
-    const q = filter.trim().toLowerCase()
+    const q = debouncedFilter.trim().toLowerCase()
     return processes.filter((proc) => {
       if (onlyListening && proc.ports.length === 0) {
         return false
@@ -224,7 +287,7 @@ function LocalProcessesTool() {
       }
       return false
     })
-  }, [processes, filter, onlyListening])
+  }, [processes, debouncedFilter, onlyListening])
 
   async function handleConfirmStop() {
     if (!pendingStop) return
@@ -236,12 +299,13 @@ function LocalProcessesTool() {
       )
       setPendingStop(null)
       setForceKill(false)
+      const note = localizeStopNote(t, result)
       if (result.stopped) {
         setStopMessage({
           kind: 'success',
           text: t('localProcesses.stopSuccess', {
             pid: pendingStop.pid,
-            note: result.note,
+            note,
           }),
         })
       } else {
@@ -249,7 +313,7 @@ function LocalProcessesTool() {
           kind: 'error',
           text: t('localProcesses.stopResultNotStopped', {
             pid: pendingStop.pid,
-            note: result.note,
+            note,
           }),
         })
       }

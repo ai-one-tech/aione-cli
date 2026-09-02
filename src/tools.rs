@@ -25,6 +25,12 @@ use tokio::process::Command;
 use crate::shell;
 
 /// 工具元数据，前端用它在「本地工具」页的左侧列出工具。
+///
+/// `name` / `description` 是固定中文，只作为旧前端 / 非 Web 调用方
+/// （MCP 等）的兜底文案。Web 前端按 `id` 查 i18n
+/// （`localTools.items.<id>.name` / `.description`），才能跟随语言切换，
+/// 所以新增工具时除了在 `list_tools` 里 push 一项，还要在
+/// `web/src/i18n/locales/*/translation.json` 的 `localTools.items` 下补两种语言。
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolDescriptor {
     pub id: String,
@@ -97,7 +103,17 @@ pub struct StopProcessResult {
     /// 是否成功结束该进程：仅表示信号送达成功。
     pub stopped: bool,
     /// 进程退出后的附加信息（命令、信号、平台提示）。
+    ///
+    /// 保留该字段是为了兼容旧前端；新前端只读 `note_code`，
+    /// 自己按语言渲染文案。
     pub note: String,
+    /// `note` 的机器可读版本，前端据此查 i18n 文案（`localProcesses.note.*`）：
+    /// - `terminate_process`：Windows 上调用了 TerminateProcess；
+    /// - `sigkill` / `sigterm`：类 Unix 上发出的信号；
+    /// - `still_running`：信号已送达但进程还在（前端会套 `stillRunning` 模板）。
+    pub note_code: &'static str,
+    /// 进程尚未完全退出：`note_code` 之外的独立标记，避免前端解析文案。
+    pub still_running: bool,
 }
 
 /// 列出本机所有正在运行的进程，并把监听端口按 PID 拼接到对应进程上。
@@ -434,6 +450,7 @@ pub async fn stop_process(pid: u32, req: StopProcessRequest) -> Result<StopProce
     };
 
     let note = build_stop_note(signal, req.force);
+    let note_code = stop_note_code(signal);
     let stopped = proc.kill_with(signal).unwrap_or(false);
 
     // 等一会再确认进程是否真的没了；只要进程从 sysinfo map 中消失就算成功。
@@ -452,6 +469,8 @@ pub async fn stop_process(pid: u32, req: StopProcessRequest) -> Result<StopProce
                     force: req.force,
                     stopped: true,
                     note,
+                    note_code,
+                    still_running: false,
                 });
             }
         }
@@ -461,6 +480,8 @@ pub async fn stop_process(pid: u32, req: StopProcessRequest) -> Result<StopProce
             force: req.force,
             stopped: true,
             note: format!("{note}（进程尚未完全退出，请稍候）"),
+            note_code,
+            still_running: true,
         });
     }
 
@@ -502,6 +523,20 @@ fn build_stop_note(signal: Signal, force: bool) -> String {
                 "已发送 SIGTERM，进程可执行清理逻辑".to_string()
             }
         }
+    }
+}
+
+/// `build_stop_note` 的机器可读对应物：只回稳定的 code，文案交给前端 i18n。
+///
+/// 与 `build_stop_note` 保持同样的分支结构（Windows 优先、然后按信号分），
+/// 改其中一个时务必同步另一个。code 取值见 `StopProcessResult::note_code`。
+fn stop_note_code(signal: Signal) -> &'static str {
+    if cfg!(windows) {
+        return "terminate_process";
+    }
+    match signal {
+        Signal::Kill => "sigkill",
+        _ => "sigterm",
     }
 }
 

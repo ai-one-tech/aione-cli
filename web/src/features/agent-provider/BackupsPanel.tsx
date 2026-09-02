@@ -147,12 +147,19 @@ export function BackupsPanel() {
             type="button"
             variant="secondary"
             onClick={() => manualBackupMut.mutate(undefined, {
-              onSuccess: (result) => pushToast('success', `手动备份完成：新增 ${result.saved} 个快照，跳过 ${result.skipped} 个`),
-              onError: (error) => pushToast('error', `手动备份失败：${error instanceof Error ? error.message : String(error)}`),
+              onSuccess: (result) => pushToast('success', t('agentProvider.backups.manualBackupSuccess', {
+                saved: result.saved,
+                skipped: result.skipped,
+              })),
+              onError: (error) => pushToast('error', t('agentProvider.backups.manualBackupFailed', {
+                error: error instanceof Error ? error.message : String(error),
+              })),
             })}
             disabled={manualBackupMut.isPending}
           >
-            {manualBackupMut.isPending ? '正在备份…' : '手动备份全部用户'}
+            {manualBackupMut.isPending
+              ? t('agentProvider.backups.manualBackupRunning')
+              : t('agentProvider.backups.manualBackup')}
           </Button>
         </div>
         <div className="flex items-center gap-2">
