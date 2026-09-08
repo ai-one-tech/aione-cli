@@ -1,16 +1,23 @@
 // web/src/features/agent-provider/hooks/useProviders.ts
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { agentProviderApi } from '../api'
-import type { AddProviderModelRequest, NewProvider, UpdateProvider } from '../types'
+import type { AddProviderModelRequest, NewProvider, ProviderKind, UpdateProvider } from '../types'
 
 export const providerKeys = {
   all: ['agent-provider', 'providers'] as const,
+  // 列表按 kind 分 key: 管理页 'custom' 与绑定弹窗全量('all')各自缓存,
+  // 但都在 providerKeys.all 前缀下, 现有 invalidateQueries(all) 一并失效.
+  list: (kind?: ProviderKind) => [...providerKeys.all, 'list', kind ?? 'all'] as const,
   detail: (id: string) => [...providerKeys.all, id] as const,
   models: (id: string) => [...providerKeys.all, id, 'models'] as const,
 }
 
-export function useProviders() {
-  return useQuery({ queryKey: providerKeys.all, queryFn: () => agentProviderApi.listProviders() })
+/** kind 省略时拉全量(含官方); 传 'custom' 只拉用户自建行. */
+export function useProviders(kind?: ProviderKind) {
+  return useQuery({
+    queryKey: providerKeys.list(kind),
+    queryFn: () => agentProviderApi.listProviders(kind),
+  })
 }
 
 export function useCreateProvider() {
@@ -47,6 +54,8 @@ export function useFetchProviderModels() {
   return useMutation({
     mutationFn: (id: string) => agentProviderApi.fetchProviderModels(id),
     onSuccess: (_data, id) => qc.invalidateQueries({ queryKey: providerKeys.models(id) }),
+    // 上游拉取失败(Key 错 / 地址不通 / 官方未配置)不再走右上角 toast ——
+    // 由 ProviderFormDialog 用 mutateAsync 捕获, 展示在"模型列表"标题下方.
   })
 }
 

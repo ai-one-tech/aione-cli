@@ -18,6 +18,7 @@ import type {
   NewMapping,
   NewProvider,
   Provider,
+  ProviderKind,
   ProviderModel,
   RefreshBaselineResult,
   RenderedFile,
@@ -83,7 +84,13 @@ export const agentProviderApi = {
     }),
 
   // providers
-  listProviders: () => api<Provider[]>('/api/agent-provider/providers'),
+  /** 可选 kind 过滤: 提供商管理页传 'custom' 隐藏官方 seed 行, 绑定弹窗不传拉全量. */
+  listProviders: (kind?: ProviderKind) =>
+    api<Provider[]>(
+      kind
+        ? `/api/agent-provider/providers?kind=${encodeURIComponent(kind)}`
+        : '/api/agent-provider/providers',
+    ),
   createProvider: (req: NewProvider) =>
     api<Provider>('/api/agent-provider/providers', { method: 'POST', body: JSON.stringify(req) }),
   getProvider: (id: string) =>

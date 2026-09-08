@@ -279,7 +279,6 @@ export function ActionsPanel({
             clearLogsPending={clearLogsPending}
             logLineLimit={logLineLimit}
             onSelect={onSelectAction}
-            onCopyField={onCopyField}
             onEdit={onEditAction}
             onView={onViewAction}
             onDelete={onDeleteAction}

@@ -42,7 +42,9 @@ export function supportedProtocols(p: Provider): Protocol[] {
 
 export function ProvidersPanel() {
   const { t } = useI18n()
-  const { data: providers = [] } = useProviders()
+  // 只拉用户自建的 provider —— 官方 seed 行(Claude Code Official 等)由后端
+  // `?kind=custom` 过滤掉, 不在管理列表里展示; 绑定弹窗仍拉全量可选官方.
+  const { data: providers = [] } = useProviders('custom')
   const createMut = useCreateProvider()
   const updateMut = useUpdateProvider()
   const deleteMut = useDeleteProvider()

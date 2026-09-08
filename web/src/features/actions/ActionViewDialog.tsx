@@ -21,7 +21,7 @@ export function ActionViewDialog({ action, onClose }: { action: ActionDefinition
         <label className="space-y-1 text-sm text-muted-foreground"><span>{t('action.environmentVariables')}</span><Textarea value={envText} readOnly /></label>
         <label className="space-y-1 text-sm text-muted-foreground"><span>{t('action.environmentFile')}</span><Textarea value={envFiles} readOnly /></label>
         <label className="space-y-1 text-sm text-muted-foreground"><span>{t('action.operationType')}</span><Input value={action?.type ?? action?.action_type ?? 'shell'} readOnly /></label>
-        <label className="space-y-1 text-sm text-muted-foreground"><span>{t('action.shellCommand')}</span><Textarea value={action?.command ?? ''} readOnly /></label>
+        <label className="space-y-1 text-sm text-muted-foreground"><span>{t('action.shellCommand')}</span><Textarea className="min-h-[180px]" value={action?.command ?? ''} readOnly /></label>
         <div className="flex justify-end"><Button type="button" variant="ghost" onClick={onClose}>{t('common.close')}</Button></div>
       </div>
     </Dialog>

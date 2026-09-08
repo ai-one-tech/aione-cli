@@ -355,8 +355,20 @@ async fn replace_mappings(
 
 // ---------------- providers ----------------
 
-async fn list_providers(State(s): State<AppState>) -> Json<serde_json::Value> {
-    let p = agent_provider::providers::list_providers(&s.inner.db).unwrap_or_default();
+async fn list_providers(
+    State(s): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let mut p = agent_provider::providers::list_providers(&s.inner.db).unwrap_or_default();
+    // 可选 `?kind=custom|official` 过滤。提供商管理页默认只看自定义行,
+    // 官方 seed 行不再混在列表里; agent 绑定弹窗仍拉全量(不带参数)。
+    // 无法识别的 kind 值忽略, 返回全量 —— 宽松语义, 不给前端造 400.
+    if let Some(kind) = q
+        .get("kind")
+        .and_then(|s| agent_provider::providers::ProviderKind::parse(s).ok())
+    {
+        p.retain(|prov| prov.kind == kind);
+    }
     Json(json!(p))
 }
 
@@ -409,13 +421,25 @@ async fn delete_provider(
 async fn fetch_provider_models(
     State(s): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, axum::http::StatusCode> {
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)> {
+    // 错误统一带 {"error": ...} body: 前端 lib/api.ts 的 api() 会解析该字段
+    // 并 toast 给用户; 裸 StatusCode 在 HTTP/2 下连 statusText 都是空串,
+    // UI 侧完全拿不到可展示的失败原因.
+    fn err(
+        code: axum::http::StatusCode,
+        msg: String,
+    ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
+        (code, Json(json!({"error": msg})))
+    }
     let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
-        .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
+        .map_err(|_| err(axum::http::StatusCode::NOT_FOUND, format!("provider {id} 不存在")))?;
     // 官方 provider 缺省 base_url/api_key 为空串, 没有真上游可拉 —— 直接 400.
     // 用户在 UI 编辑过 base_url/api_key 后, 应允许 fetch (用户自配的"官方预设").
     if provider.api_key.trim().is_empty() && provider.base_url.trim().is_empty() {
-        return Err(axum::http::StatusCode::BAD_REQUEST);
+        return Err(err(
+            axum::http::StatusCode::BAD_REQUEST,
+            "请先填写 API 地址与 API Key".to_string(),
+        ));
     }
     // 多协议 provider 下, fetch 一次只走一个协议. 默认取首项 (主协议);
     // 后续要 fan-out / 指定协议再加 query 参数.
@@ -425,7 +449,10 @@ async fn fetch_provider_models(
         .copied()
         .ok_or_else(|| {
             tracing::error!(provider_id = %id, "provider has no supported_protocols");
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            err(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "provider 未配置任何协议".to_string(),
+            )
         })?;
     // 鉴权头、URL 拼接、响应解析全部交给 rig：anthropic 自动用
     // `x-api-key + anthropic-version` 并补 /v1，openai 用 Bearer + /models，
@@ -434,7 +461,7 @@ async fn fetch_provider_models(
         .await
         .map_err(|e| {
             tracing::warn!(error = %e, "fetch models failed");
-            axum::http::StatusCode::BAD_GATEWAY
+            err(axum::http::StatusCode::BAD_GATEWAY, e.to_string())
         })?;
     // 把"拉取者协议"写入每条 ap_provider_models.protocol, 后续
     // test_provider / 路由层用模型协议决定走哪条 URL. 元组里第二项是
@@ -450,7 +477,12 @@ async fn fetch_provider_models(
         // 已存在的行 update 时不动 enabled, 用户之前的 toggle 状态保留.
         false,
     )
-    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|e| {
+        err(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("模型列表写入失败: {e}"),
+        )
+    })?;
     Ok(Json(json!({"upserted": n})))
 }
 

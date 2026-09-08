@@ -1909,6 +1909,7 @@ export function App() {
             selectedStatuses={selectedStatuses}
             actionsLoadFailed={termGridActionsQuery.isError}
             autoStartSet={autoStartSet}
+            onAutoStartSaved={handleAutoStartSaved}
             logRefs={logRefs}
             stickyLogRefs={stickyLogRefs}
             clearLogsPending={clearLogsMutation.isPending}

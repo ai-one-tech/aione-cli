@@ -101,6 +101,7 @@
       "enableAll": "Enable All",
       "disableAll": "Disable All",
       "refreshModels": "Refresh Model List",
+      "fetchModelsFailed": "Failed to fetch model list: {error}",
       "addModel": "Add Model",
       "addModelTitle": "Add a Single Model",
       "modelId": "Model ID",

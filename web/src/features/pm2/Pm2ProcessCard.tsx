@@ -112,6 +112,9 @@ export function Pm2ProcessCard({
                 {shortcutIndex}
               </Kbd>
             )}
+            <Badge className="shrink-0" tone="default" title={process.namespace || 'default'}>
+              {process.namespace || 'default'}
+            </Badge>
             <h2 className="truncate text-base font-semibold">{process.name}</h2>
           </div>
           <p className="mt-1 truncate text-xs text-muted-foreground">

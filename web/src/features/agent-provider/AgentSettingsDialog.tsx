@@ -173,13 +173,18 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     setModelId(binding.default_model_id)
   }, [open, binding])
 
-  // configs 加载后默认勾选所有 role
+  // configs 加载后默认勾选所有 role。
+  //
+  // 必须用函数式更新读取 roles: 本 effect 与上面的"打开时重置" effect 在
+  // 同一次 commit 中先后执行, 重新打开 dialog 时闭包里的 roles 还是上一次
+  // 会话遗留的非空数组 —— 若直接读闭包值, `roles.length === 0` 不成立会
+  // 跳过全选; 随后重置 effect 的 setRoles([]) 生效, 而 configs 引用未变
+  // (react-query 结构共享) 使本 effect 不再触发, roles 永远卡在空数组,
+  // canApply 恒为 false, 应用按钮被永久禁用。函数式更新拿到的 prev 是
+  // React 更新队列里排在前面的 setRoles([]) 之后的值, 时序天然正确。
   useEffect(() => {
-    if (!open) return
-    if (configs.length > 0 && roles.length === 0) {
-      setRoles(configs.map((c) => c.role))
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (!open || configs.length === 0) return
+    setRoles((prev) => (prev.length === 0 ? configs.map((c) => c.role) : prev))
   }, [open, configs])
 
   // 切换 provider 时清空 model

@@ -124,6 +124,9 @@ export function ProviderFormDialog({ open, mode, initial, onClose, onSubmit }: P
   const [addEnabled, setAddEnabled] = useState(false)
   // 展示后端错误 (409 冲突 / 400 协议防呆 / 其他).
   const [addError, setAddError] = useState<string | null>(null)
+  // 批量拉取模型失败的错误 (Key 错 / 地址不通 / 上游 Bad Gateway) ——
+  // 不再走右上角 toast, 展示在"模型列表"标题下方.
+  const [fetchError, setFetchError] = useState<string | null>(null)
 
   // open / initial?.id / mode 变化时把 form 字段从 initial 重新派生一次，
   // 否则因为组件一直常驻（useState 仅在 mount 时跑一次），
@@ -156,6 +159,7 @@ export function ProviderFormDialog({ open, mode, initial, onClose, onSubmit }: P
     setAddProtocol('openai')
     setAddEnabled(false)
     setAddError(null)
+    setFetchError(null)
     // 新增流程创建的 provider 由 dialog 内部维护; open 变化时清空,
     // 防止「保存后关闭 → 再次打开新增」残留上次的 id.
     setCreatedProvider(null)
@@ -257,7 +261,15 @@ export function ProviderFormDialog({ open, mode, initial, onClose, onSubmit }: P
 
   async function handleFetchModels() {
     if (!providerId) return
-    await fetchMut.mutateAsync(providerId)
+    // 失败不再右上角 toast: 用 mutateAsync 捕获, 把错误落到 fetchError,
+    // 展示在"模型列表"标题下方 (成功 / 重新拉取时先清空).
+    setFetchError(null)
+    try {
+      await fetchMut.mutateAsync(providerId)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setFetchError(t('agentProvider.providers.fetchModelsFailed', { error: msg }))
+    }
   }
 
   /**
@@ -643,6 +655,13 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                   </button>
                 </div>
               </div>
+
+              {/* 批量拉取模型失败: 展示在"模型列表"标题下方 (替代右上角 toast). */}
+              {fetchError && (
+                <div className="mb-2 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-600 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-400">
+                  {fetchError}
+                </div>
+              )}
 
               {/* inline 新增单条模型面板 (非 Modal, 避免与外层 Dialog 嵌套). */}
               {addOpen && providerId && (

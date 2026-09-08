@@ -3,6 +3,8 @@
 //! 替代早期 `test_runner.rs` 里手写的 `Transport` / `HttpTransport` /
 //! `list_models_url` / `chat_request` / `chat_headers` / `extract_model_ids`
 //! / `run_test`：每个 provider 的鉴权头、URL 拼接、响应解析都由 rig 处理。
+//! 例外：Anthropic 的列模型走本仓 reqwest 直连（见 [`fetch_via_anthropic`]
+//! 内注释），因为 rig 的 lister 对第三方兼容端点的响应过于严格。
 //!
 //! 公开面只有两个 async fn：
 //! - [`fetch_models`]：列模型，返回 `(model_id, owned_by)` 元组列表，
@@ -166,20 +168,54 @@ async fn fetch_via_openai(p: &Provider) -> Result<Vec<(String, Option<String>)>>
 }
 
 async fn fetch_via_anthropic(p: &Provider) -> Result<Vec<(String, Option<String>)>> {
-    // rig 的 `normalize_anthropic_base_url` 也会去掉末尾 `/v1`，
-    // 我们这里先 trim 一次，避免在 builder 报错时把 `/v1/v1/...` 暴露给上层。
+    // 这里不走 rig 的 `AnthropicModelLister`：它内部用强类型 serde 解析
+    // `/v1/models` 响应，把 `has_more` 等分页字段当必填。官方 API 会返回，
+    // 但第三方 Anthropic 兼容端点（各类中转站）常缺失这些字段，导致整个
+    // list 失败（`missing field \`has_more\``）。改用 reqwest + Value 宽容
+    // 解析：缺失分页字段一律按"无更多页"处理。
     let base = strip_trailing_v1(p.base_url.trim_end_matches('/'));
-    let client = rig_core::providers::anthropic::Client::builder()
-        .api_key(&p.api_key)
-        .base_url(base)
-        .build()
-        .map_err(|e| anyhow!("anthropic client build: {e}"))?;
-    let lister = rig_core::providers::anthropic::model_listing::AnthropicModelLister::new(client);
-    let list = lister.list_all().await.map_err(|e| anyhow!("anthropic list: {e}"))?;
-    // Anthropic `/v1/models` 返回 `{data:[{id, display_name?, type?, ...}]}`，
-    // 没有 `owned_by`，统一置 None（与现状 `extract_model_ids` 对 Gemini 的处理对齐）。
-    let payload = serde_json::to_value(&list).map_err(|e| anyhow!("serialize model list: {e}"))?;
-    Ok(extract_anthropic_shape(&payload))
+    let url = format!("{base}/v1/models");
+    let client = reqwest::Client::new();
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    let mut after_id: Option<String> = None;
+    // 官方 API 单页上限 1000，正常一页拿完；防御性限制最多翻 10 页，
+    // 避免不规范端点返回恒为 true 的 `has_more` 导致死循环。
+    for _ in 0..10 {
+        let mut req = client
+            .get(&url)
+            .header("x-api-key", &p.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .query(&[("limit", "1000")]);
+        if let Some(a) = after_id.as_deref() {
+            req = req.query(&[("after_id", a)]);
+        }
+        let resp = req.send().await.map_err(|e| anyhow!("anthropic list: {e}"))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| anyhow!("anthropic list: read body: {e}"))?;
+        if !status.is_success() {
+            let snippet: String = body.chars().take(200).collect();
+            return Err(anyhow!("anthropic list: HTTP {status}: {snippet}"));
+        }
+        let payload: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|e| anyhow!("anthropic list: parse json: {e}"))?;
+        out.extend(extract_anthropic_shape(&payload));
+        let has_more = payload
+            .get("has_more")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let last_id = payload
+            .get("last_id")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        match (has_more, last_id) {
+            (true, Some(id)) => after_id = Some(id),
+            _ => break,
+        }
+    }
+    Ok(out)
 }
 
 async fn fetch_via_gemini(p: &Provider) -> Result<Vec<(String, Option<String>)>> {

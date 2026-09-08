@@ -20,6 +20,7 @@ export function TermGridModulePage({
   searchQuery,
   onSearchChange,
   runs,
+  onAutoStartSaved,
   ...actionsPanelProps
 }: {
   links: TermGridLink[]
@@ -31,6 +32,11 @@ export function TermGridModulePage({
   onSearchChange: (value: string) => void
   /** Full run list, used by the auto-start dialog to skip already-running cells. */
   runs?: ActionRun[]
+  /** 自启动配置保存后的回调，用于刷新卡片列表的自启动状态。 */
+  onAutoStartSaved?: (next: {
+    entries: { target_kind: 'action' | 'term_grid'; target_id: string; enabled: boolean }[]
+    runNowIds: string[]
+  }) => void
 } & Omit<ComponentProps<typeof ActionsPanel>, 'title' | 'description' | 'headerAction'>) {
   const { t } = useI18n()
   const activeLink = links.find((link) => link.id === activeLinkId) ?? null
@@ -113,6 +119,7 @@ export function TermGridModulePage({
                   activeLink={activeLink}
                   termGridLinks={links}
                   runs={runs ?? []}
+                  onSaved={onAutoStartSaved}
                 />
                 <Button variant="destructive" onClick={() => onUnlinkLink(activeLink)}>
                   <Unlink className="h-4 w-4" />

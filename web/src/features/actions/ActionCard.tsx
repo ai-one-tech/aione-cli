@@ -11,7 +11,6 @@ import Square from 'lucide-react/dist/esm/icons/square'
 import Terminal from 'lucide-react/dist/esm/icons/terminal'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2'
 import Eye from 'lucide-react/dist/esm/icons/eye'
-import Copy from 'lucide-react/dist/esm/icons/copy'
 import Loader2 from 'lucide-react/dist/esm/icons/loader-2'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -77,7 +76,6 @@ export function ActionCard({
   clearLogsPending,
   logLineLimit,
   onSelect,
-  onCopyField,
   onEdit,
   onView,
   onDelete,
@@ -106,7 +104,6 @@ export function ActionCard({
   clearLogsPending: boolean
   logLineLimit: number
   onSelect: (action: ActionDefinition, run?: ActionRun) => void
-  onCopyField: (action: ActionDefinition, field: 'cwd' | 'env' | 'env_file') => void
   onEdit: (action: ActionDefinition) => void
   onView: (action: ActionDefinition) => void
   onDelete: (action: ActionDefinition) => void
@@ -220,7 +217,7 @@ export function ActionCard({
     <Card
       data-shortcut-selected={shortcutSelected || undefined}
       className={cn(
-        'relative flex h-[400px] min-w-0 flex-col gap-3 transition-all duration-150',
+        'relative flex h-[310px] min-w-0 flex-col gap-3 transition-all duration-150',
         shortcutSelected && 'ring-2 ring-primary shadow-md',
         shortcutDimmed && 'opacity-50',
       )}
@@ -255,6 +252,9 @@ export function ActionCard({
                 {t('autoStart.badge')}
               </Badge>
             )}
+            <Badge className="shrink-0" tone="default" title={action.group}>
+              {action.group}
+            </Badge>
             <h2 className="truncate text-base font-semibold">{action.name}</h2>
           </div>
           {shortcutSelected && (
@@ -337,72 +337,6 @@ export function ActionCard({
               </Button>
             </>
           )}
-        </div>
-      </div>
-      <div className="relative shrink-0">
-        <pre className="max-h-16 overflow-hidden rounded-md bg-muted p-3 pr-12 text-xs text-muted-foreground">{action.command}</pre>
-        <Button
-          variant="ghost"
-          className="absolute right-1 top-1 h-8 w-8 px-0"
-          onClick={(event) => {
-            event.stopPropagation()
-            console.log('action.command', action.command)
-            void navigator.clipboard?.writeText(action.command)
-          }}
-          aria-label={t('action.copyCommand')}
-          title={t('action.copyCommand')}
-        >
-          <Copy className="h-4 w-4" />
-        </Button>
-      </div>
-      <div className="grid shrink-0 gap-1 text-xs text-muted-foreground sm:grid-cols-2">
-        <div className="flex min-w-0 items-center gap-1">
-          <p className="truncate" title={action.cwd || '-'}>cwd: {action.cwd || '-'}</p>
-          <Button
-            variant="ghost"
-            className="cursor-pointer h-6 w-6 shrink-0 px-0"
-            disabled={readOnly || !action.cwd}
-            onClick={(event) => {
-              event.stopPropagation()
-              onCopyField(action, 'cwd')
-            }}
-            aria-label={t('action.copyField.cwd')}
-            title={t('action.copyField.cwd')}
-          >
-            <Copy className="h-3.5 w-3.5" />
-          </Button>
-        </div>
-        <div className="flex min-w-0 items-center gap-1">
-          <p className="truncate" title={Object.entries(action.env ?? {}).map(([key, value]) => `${key}=${value}`).join(', ') || '-'}>env: {Object.keys(action.env ?? {}).length ? Object.keys(action.env).join(', ') : '-'}</p>
-          <Button
-            variant="ghost"
-            className="cursor-pointer h-6 w-6 shrink-0 px-0"
-            disabled={readOnly || !Object.keys(action.env ?? {}).length}
-            onClick={(event) => {
-              event.stopPropagation()
-              onCopyField(action, 'env')
-            }}
-            aria-label={t('action.copyField.env')}
-            title={t('action.copyField.env')}
-          >
-            <Copy className="h-3.5 w-3.5" />
-          </Button>
-        </div>
-        <div className="flex min-w-0 items-center gap-1 sm:col-span-2">
-          <p className="truncate" title={[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}>env file: {[...(action.env_files ?? []), action.env_file].filter(Boolean).join(', ') || '-'}</p>
-          <Button
-            variant="ghost"
-            className="cursor-pointer h-6 w-6 shrink-0 px-0"
-            disabled={readOnly || !(action.env_file || (action.env_files ?? []).length)}
-            onClick={(event) => {
-              event.stopPropagation()
-              onCopyField(action, 'env_file')
-            }}
-            aria-label={t('action.copyField.envFile')}
-            title={t('action.copyField.envFile')}
-          >
-            <Copy className="h-3.5 w-3.5" />
-          </Button>
         </div>
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -507,7 +441,7 @@ export function ActionCard({
         onScroll={(event) => {
           stickyLogRefs.current[action.id] = isScrolledToBottom(event.currentTarget)
         }}
-        className="min-h-0 flex-1 overflow-auto rounded-md border bg-black p-3 font-mono text-xs dark:bg-slate-950"
+        className="min-h-0 flex-1 overflow-auto rounded-md border bg-black p-1 font-mono text-xs dark:bg-slate-950"
       >
         <div className="mb-2 flex items-center gap-2 text-slate-500">
           <Terminal className="h-3.5 w-3.5 text-primary" />
