@@ -74,6 +74,19 @@ pub struct AutoStartEntry {
     pub updated_at: DateTime<Utc>,
 }
 
+/// 一条端口 -> 动态域名映射。`(target_kind, target_id, port)` 唯一。
+/// `subdomain` 为 `None` 表示让 lt 服务器随机分配子域名；`last_url` 是上次
+/// 成功分配到的完整公网 URL（隧道未起时也用于回显）。
+#[derive(Debug, Clone, Serialize)]
+pub struct PortTunnel {
+    pub target_kind: String,
+    pub target_id: String,
+    pub port: u16,
+    pub subdomain: Option<String>,
+    pub last_url: Option<String>,
+    pub enabled: bool,
+}
+
 /// Single source of truth for the database schema. Both the initial
 /// pool-bootstrap connection and `Database::migrate` run this exact
 /// DDL, so the schema is consistent regardless of which connection
@@ -138,6 +151,25 @@ create table if not exists auto_start_entries (
     primary key (target_kind, target_id)
 );
 create index if not exists idx_auto_start_enabled on auto_start_entries(enabled);
+
+-- ----------------------------------------------------------------------------
+-- 动态域名：端口 -> localtunnel 子域名映射
+-- ----------------------------------------------------------------------------
+-- 每个"卡片端口"一行，(target_kind, target_id, port) 唯一。target_kind /
+-- target_id 复用 auto_start_entries 的寻址方式（action = command_id，
+-- pm2 = 进程 name），跨 run 重启稳定。subdomain 为空表示让 lt 服务器随机分配。
+-- last_url 缓存上次分配到的完整 URL，供 UI 在隧道未起时也能回显历史地址。
+create table if not exists port_tunnels (
+    target_kind text not null,
+    target_id   text not null,
+    port        integer not null,
+    subdomain   text,
+    last_url    text,
+    enabled     integer not null default 1,
+    created_at  text not null,
+    updated_at  text not null,
+    primary key (target_kind, target_id, port)
+);
 
 -- ----------------------------------------------------------------------------
 -- 日志拆分存储 (PR 1 / 方案 B)
@@ -263,6 +295,7 @@ create table if not exists ap_agent_provider_bindings (
     agent_id text primary key references ap_agents(id) on delete cascade,
     provider_id text not null references ap_providers(id) on delete restrict,
     default_model_id text not null,
+    default_model_1m integer not null default 0,
     updated_at text not null
 );
 create index if not exists idx_ap_agent_provider_bindings_provider
@@ -563,6 +596,9 @@ impl Database {
         // `ap_agent_configs.is_user_baseline`：种子默认 0, 任何 upsert 路径翻 1.
         // 老库走 ALTER + default 0 平滑升级; 老 seed 行保留 0 表示"出厂未基线化".
         self.ensure_ap_agent_configs_is_user_baseline_column(&conn)?;
+        // `ap_agent_provider_bindings.default_model_1m`：默认模型的 1M 上下文开关。
+        // 老库走 ALTER + default 0 平滑升级；缺列时按 false 处理。
+        self.ensure_ap_bindings_default_model_1m_column(&conn)?;
         // ap_agents 版本探测五件套（installed_version / latest_version /
         // latest_version_checked_at / latest_version_error / upgrade_available）。
         // 老库走 ALTER + DEFAULT 0 平滑升级；老行 upgrade_available 由 default 0 回填。
@@ -825,6 +861,36 @@ impl Database {
                  legacy databases will keep the column-less schema (seeded baseline \
                  flag will be missing — apply paths will still work but may treat \
                  unedited rows as 'baseline' instead of 'pristine')"
+            );
+        }
+        Ok(())
+    }
+
+    /// `ap_agent_provider_bindings.default_model_1m`:默认模型是否启用 1M
+    /// 上下文。0 = 不启用, 1 = 启用 (渲染时给默认模型追加小写 `[1m]` 后缀,
+    /// Claude Code 会剥掉并加 `anthropic-beta: context-1m-2025-08-07` 头)。
+    /// 老库回填 0 = 不启用, 与历史「不写 1M」行为一致。失败仅 warn:缺列时
+    /// 绑定读取按 false 处理, 不阻断 Database::open。
+    fn ensure_ap_bindings_default_model_1m_column(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_agent_provider_bindings)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "default_model_1m" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_agent_provider_bindings \
+             add column default_model_1m integer not null default 0",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_agent_provider_bindings ADD COLUMN default_model_1m \
+                 failed; legacy databases will treat the default-model 1M toggle as off"
             );
         }
         Ok(())
@@ -1386,15 +1452,21 @@ impl Database {
         limit: usize,
     ) -> anyhow::Result<RunLogSlice> {
         let conn = self.conn()?;
-        let total: i64 = conn
+        let (total, byte_total): (i64, i64) = conn
             .query_row(
-                "select coalesce(stdout_line_total, 0) + coalesce(stderr_line_total, 0)
+                "select coalesce(stdout_line_total, 0) + coalesce(stderr_line_total, 0),
+                        coalesce(stdout_byte_total, 0) + coalesce(stderr_byte_total, 0)
                  from runs_log_meta where run_id = ?1",
                 params![run_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .unwrap_or(0);
-        if total <= 0 {
+            .unwrap_or((0, 0));
+        // 早退判据用 byte_total 而非 line_total: 历史上 line_count 曾按 chunk
+        // content 里的 '\n' 计数, 而每条 content 是"不含换行的单行", 使
+        // line_total 恒为 0 —— 若继续用它早退, 分页接口对所有流式 run 永远
+        // 返回空. byte_total 始终按 content.len() 累加, 可靠反映"是否真有日志",
+        // 也能让 line_count 修复前已落库的旧 run 继续翻出历史.
+        if byte_total <= 0 {
             return Ok(RunLogSlice {
                 run_id: run_id.to_string(),
                 total_lines: 0,
@@ -2141,6 +2213,132 @@ impl Database {
             params![target_id],
         )?;
         Ok(deleted)
+    }
+
+    // -----------------------------------------------------------------------
+    // port_tunnels：端口 -> 动态域名映射
+    // -----------------------------------------------------------------------
+
+    fn map_port_tunnel(row: &rusqlite::Row<'_>) -> rusqlite::Result<PortTunnel> {
+        Ok(PortTunnel {
+            target_kind: row.get(0)?,
+            target_id: row.get(1)?,
+            port: row.get::<_, i64>(2)? as u16,
+            subdomain: row.get(3)?,
+            last_url: row.get(4)?,
+            enabled: row.get::<_, i64>(5)? != 0,
+        })
+    }
+
+    /// 全部映射，供 `PortManager` 启动时装载 + 探测循环比对。
+    pub fn list_all_port_tunnels(&self) -> anyhow::Result<Vec<PortTunnel>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select target_kind, target_id, port, subdomain, last_url, enabled \
+             from port_tunnels order by target_kind, target_id, port",
+        )?;
+        let rows = stmt.query_map([], Self::map_port_tunnel)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 某目标的全部端口映射，供 `GET /api/port-tunnels` 初始渲染。
+    pub fn list_port_tunnels_for_target(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+    ) -> anyhow::Result<Vec<PortTunnel>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select target_kind, target_id, port, subdomain, last_url, enabled \
+             from port_tunnels where target_kind = ?1 and target_id = ?2 order by port",
+        )?;
+        let rows = stmt.query_map(params![target_kind, target_id], Self::map_port_tunnel)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_port_tunnel(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        port: u16,
+    ) -> anyhow::Result<Option<PortTunnel>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select target_kind, target_id, port, subdomain, last_url, enabled \
+             from port_tunnels where target_kind = ?1 and target_id = ?2 and port = ?3",
+        )?;
+        let mut rows = stmt.query_map(
+            params![target_kind, target_id, port as i64],
+            Self::map_port_tunnel,
+        )?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 新增/更新一条端口映射。落库即视为 `enabled = 1`（用户显式配置了域名）。
+    /// `subdomain = None` 表示随机分配。写入不覆盖 `last_url`（由隧道分配后单独更新）。
+    pub fn upsert_port_tunnel(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        port: u16,
+        subdomain: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "insert into port_tunnels \
+                (target_kind, target_id, port, subdomain, last_url, enabled, created_at, updated_at) \
+             values (?1, ?2, ?3, ?4, null, 1, ?5, ?5) \
+             on conflict(target_kind, target_id, port) do update set \
+                subdomain = excluded.subdomain, \
+                enabled = 1, \
+                updated_at = excluded.updated_at",
+            params![target_kind, target_id, port as i64, subdomain, now],
+        )?;
+        Ok(())
+    }
+
+    /// 记录隧道最近一次分配到的公网 URL。
+    pub fn update_port_tunnel_url(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        port: u16,
+        url: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update port_tunnels set last_url = ?4, updated_at = ?5 \
+             where target_kind = ?1 and target_id = ?2 and port = ?3",
+            params![target_kind, target_id, port as i64, url, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_port_tunnel(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        port: u16,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "delete from port_tunnels where target_kind = ?1 and target_id = ?2 and port = ?3",
+            params![target_kind, target_id, port as i64],
+        )?;
+        Ok(())
     }
 }
 

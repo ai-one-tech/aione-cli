@@ -116,12 +116,39 @@ export interface Binding {
   agent_id: string
   provider_id: string
   default_model_id: string
+  /** 默认模型是否启用 1M 上下文（渲染时给默认模型追加小写 `[1m]`）。
+   *  老库迁移前 / 老响应可能缺该字段 → 视为 false。 */
+  default_model_1m: boolean
   updated_at: string
+}
+
+/**
+ * 角色模型映射键。仅 anthropic 系（claude-code）消费，对应 settings.json
+ * 的 env 家族：sonnet/opus/fable/haiku → `ANTHROPIC_DEFAULT_*_MODEL`，
+ * subagent → `CLAUDE_CODE_SUBAGENT_MODEL`。
+ */
+export type ModelRole = 'sonnet' | 'opus' | 'fable' | 'haiku' | 'subagent'
+
+/**
+ * 单条角色映射（前端编辑态 + 请求 DTO，字段与 Rust `merge::RoleModel` 1:1）。
+ * - `actual_model` 为空 → 该角色继承默认模型（subagent 例外：空则不写）。
+ * - `display_name` 为空 → 写 `_MODEL_NAME` 时回退到 `actual_model`。
+ * - `supports_1m` → 给该角色的 `_MODEL` 追加小写 `[1m]`。
+ */
+export interface RoleMappingInput {
+  role: ModelRole
+  actual_model: string
+  display_name: string
+  supports_1m: boolean
 }
 
 export interface ApplyBindingRequest {
   provider_id: string
   default_model_id: string
+  /** 仅 anthropic 系消费；空 → 全部角色继承默认模型。 */
+  role_mappings?: RoleMappingInput[]
+  /** 默认模型是否启用 1M 上下文。 */
+  default_model_1m?: boolean
 }
 
 export interface RenderedFile {
@@ -242,6 +269,10 @@ export interface MultiApplyRequest {
   default_model_id: string
   roles: string[] | null
   usernames: string[]
+  /** 仅 anthropic 系消费；空 → 全部角色继承默认模型。 */
+  role_mappings?: RoleMappingInput[]
+  /** 默认模型是否启用 1M 上下文。 */
+  default_model_1m?: boolean
 }
 
 export interface MultiApplyResult {

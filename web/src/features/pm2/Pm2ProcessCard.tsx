@@ -13,6 +13,7 @@ import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { Kbd } from '../../components/ui/kbd'
 import { ShortcutOverlay, type ShortcutOperation } from '../../components/ui/shortcut-overlay'
+import { PortsBar } from '../ports/PortsBar'
 import { cn } from '../../lib/utils'
 import { isBlankLogLine, isScrolledToBottom, pm2LogClassName, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import { formatBytes, formatUptime, pm2Tone } from '../../lib/pm2'
@@ -128,6 +129,7 @@ export function Pm2ProcessCard({
             </span>
           ) : null}
           <Badge tone={pm2Tone(process.status)}>{statusLabel(t, process.status)}</Badge>
+          <PortsBar targetKind="pm2" targetId={process.name} />
           <Button
             variant="ghost"
             className="h-8 w-8 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"

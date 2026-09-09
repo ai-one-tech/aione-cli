@@ -43,6 +43,40 @@ export type AppSettings = {
   pm2_poll_interval_secs: number
   term_grid_poll_interval_secs: number
   auto_start_delay_secs: number
+  /** localtunnel `--host` 服务器地址；留空 = lt 默认服务器。 */
+  lt_host: string
+  /** lt 服务器域名后缀，仅供前台预览自定义子域名（`<label>.<suffix>`）。 */
+  lt_domain_suffix: string
+  /** 端口探测循环间隔（秒）。 */
+  port_probe_interval_secs: number
+}
+
+/** 端口的动态域名（localtunnel）状态。见后端 `tunnel::TunnelInfo`。 */
+export type PortTunnelStatus = 'starting' | 'active' | 'error' | 'stopped'
+
+export type PortTunnelInfo = {
+  /** 是否已在库里配置（enabled）。 */
+  enabled: boolean
+  /** 子域名标签；null = 随机分配。 */
+  subdomain: string | null
+  /** 当前/上次分配到的公网 URL。 */
+  url: string | null
+  status: PortTunnelStatus
+  /** 错误态说明（如未安装 lt）。 */
+  error?: string | null
+}
+
+export type PortEntry = {
+  port: number
+  /** 无配置且无活跃隧道时省略。 */
+  tunnel?: PortTunnelInfo | null
+}
+
+/** realtime `ports` topic 的按目标帧。target_kind: 'action' | 'pm2'。 */
+export type PortsEvent = {
+  target_kind: string
+  target_id: string
+  ports: PortEntry[]
 }
 
 export type AutoStartEntry = {

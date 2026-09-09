@@ -1,7 +1,7 @@
 // web/src/features/agent-provider/hooks/useBindings.ts
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { agentProviderApi } from '../api'
-import type { ApplyBindingRequest, Binding } from '../types'
+import type { ApplyBindingRequest, Binding, ModelMapping } from '../types'
 import { agentKeys } from './useAgents'
 
 export function useBinding(agentId: string | null) {
@@ -9,6 +9,21 @@ export function useBinding(agentId: string | null) {
     queryKey: agentId ? agentKeys.binding(agentId) : (['agent-provider', 'agents', 'noop'] as const),
     queryFn: () =>
       agentId ? agentProviderApi.getBinding(agentId) : Promise.resolve(null as Binding | null),
+    enabled: !!agentId,
+  })
+}
+
+/**
+ * 读该 agent 已保存的模型映射行 (source_model=角色键)。AgentSettingsDialog
+ * 打开时用它回填「按角色映射」编辑器。apply 成功后 useMultiUserApply /
+ * useSetBinding 会失效 binding, 但映射单独一份 key, 这里由 dialog 在打开时
+ * 主动 refetch 兜底 (映射不常变, 不做跨 mutation 自动失效)。
+ */
+export function useMappings(agentId: string | null) {
+  return useQuery({
+    queryKey: agentId ? agentKeys.mappings(agentId) : (['agent-provider', 'agents', 'noop'] as const),
+    queryFn: () =>
+      agentId ? agentProviderApi.listMappings(agentId) : Promise.resolve([] as ModelMapping[]),
     enabled: !!agentId,
   })
 }

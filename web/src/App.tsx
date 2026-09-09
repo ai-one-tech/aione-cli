@@ -40,6 +40,7 @@ import { api, apiUrl, authStatus, login, logout } from './lib/api'
 import { scrollElementToBottom } from './lib/logs'
 import { moduleForActivePanel, resolveTermGridPanel, termGridLinkId } from './lib/navigation'
 import { pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
+import { portsStore } from './lib/ports'
 import { probeEventMatchesSearch } from './lib/probe'
 import { useRealtimeTopic } from './lib/useRealtime'
 import {
@@ -71,6 +72,7 @@ import type {
   AutoStartEntry,
   Pm2LogEvent,
   Pm2Process,
+  PortsEvent,
   ProbeEvent,
   TermGridLink,
   TermGridLinkFormState,
@@ -434,6 +436,19 @@ export function App() {
               return prevList
           }
         })
+      },
+    },
+  )
+  // 端口 + 动态域名：realtime `ports` topic 直接喂进模块级 portsStore，
+  // 卡片通过 usePortsForTarget 只读取用。不走 React Query（帧高频、按目标切片，
+  // 与 action/pm2 缓存无从属关系）。
+  useRealtimeTopic<PortsEvent[]>(
+    'ports',
+    {
+      snapshot: (data) => portsStore.applySnapshot(data),
+      delta: (raw) => {
+        if (typeof raw !== 'object' || raw === null) return
+        portsStore.applyDelta(raw as PortsEvent)
       },
     },
   )
@@ -840,6 +855,9 @@ export function App() {
   const [pm2PollIntervalSecsInput, setPm2PollIntervalSecsInput] = useState('30')
   const [termGridPollIntervalSecsInput, setTermGridPollIntervalSecsInput] = useState('10')
   const [autoStartDelaySecsInput, setAutoStartDelaySecsInput] = useState('3')
+  const [ltHostInput, setLtHostInput] = useState('')
+  const [ltDomainSuffixInput, setLtDomainSuffixInput] = useState('')
+  const [portProbeIntervalSecsInput, setPortProbeIntervalSecsInput] = useState('5')
   const [languageInput, setLanguageInput] = useState<Language>(language)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [form, setForm] = useState<ActionFormState>(emptyForm)
@@ -1206,6 +1224,9 @@ export function App() {
       pm2PollIntervalSecs,
       termGridPollIntervalSecs,
       autoStartDelaySecs,
+      ltHost,
+      ltDomainSuffix,
+      portProbeIntervalSecs,
     }: {
       terminalLogLines: number
       terminalLogBytesPerLine: number
@@ -1216,6 +1237,9 @@ export function App() {
       pm2PollIntervalSecs: number
       termGridPollIntervalSecs: number
       autoStartDelaySecs: number
+      ltHost: string
+      ltDomainSuffix: string
+      portProbeIntervalSecs: number
       language: Language
     }) =>
       api<AppSettings>('/api/settings', {
@@ -1230,6 +1254,9 @@ export function App() {
           pm2_poll_interval_secs: pm2PollIntervalSecs,
           term_grid_poll_interval_secs: termGridPollIntervalSecs,
           auto_start_delay_secs: autoStartDelaySecs,
+          lt_host: ltHost,
+          lt_domain_suffix: ltDomainSuffix,
+          port_probe_interval_secs: portProbeIntervalSecs,
         }),
       }),
     onSuccess: (settings, values) => {
@@ -1482,6 +1509,9 @@ export function App() {
     setPm2PollIntervalSecsInput(String(settingsQuery.data?.pm2_poll_interval_secs ?? 30))
     setTermGridPollIntervalSecsInput(String(settingsQuery.data?.term_grid_poll_interval_secs ?? 10))
     setAutoStartDelaySecsInput(String(settingsQuery.data?.auto_start_delay_secs ?? 3))
+    setLtHostInput(settingsQuery.data?.lt_host ?? '')
+    setLtDomainSuffixInput(settingsQuery.data?.lt_domain_suffix ?? '')
+    setPortProbeIntervalSecsInput(String(settingsQuery.data?.port_probe_interval_secs ?? 5))
     setLanguageInput(language)
     setSettingsOpen(true)
   }
@@ -1588,6 +1618,11 @@ export function App() {
       setSettingsError(t('settings.invalidLogListLines'))
       return
     }
+    const portProbeInterval = Number(portProbeIntervalSecsInput)
+    if (!Number.isSafeInteger(portProbeInterval) || portProbeInterval < 1) {
+      setSettingsError(t('settings.invalidPortProbeInterval'))
+      return
+    }
     setSettingsError(null)
     updateSettingsMutation.mutate({
       terminalLogLines: value,
@@ -1599,6 +1634,9 @@ export function App() {
       pm2PollIntervalSecs: pm2Interval,
       termGridPollIntervalSecs: termGridInterval,
       autoStartDelaySecs: autoStartDelay,
+      ltHost: ltHostInput.trim(),
+      ltDomainSuffix: ltDomainSuffixInput.trim(),
+      portProbeIntervalSecs: portProbeInterval,
       language: languageInput,
     })
   }
@@ -2056,6 +2094,12 @@ export function App() {
         termGridPollIntervalSecs={termGridPollIntervalSecsInput}
         autoStartDelaySecs={autoStartDelaySecsInput}
         onAutoStartDelaySecsChange={setAutoStartDelaySecsInput}
+        ltHost={ltHostInput}
+        onLtHostChange={setLtHostInput}
+        ltDomainSuffix={ltDomainSuffixInput}
+        onLtDomainSuffixChange={setLtDomainSuffixInput}
+        portProbeIntervalSecs={portProbeIntervalSecsInput}
+        onPortProbeIntervalSecsChange={setPortProbeIntervalSecsInput}
         language={languageInput}
         error={settingsError}
         isSaving={updateSettingsMutation.isPending}

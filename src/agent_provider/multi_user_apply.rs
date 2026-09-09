@@ -14,7 +14,8 @@
 use crate::agent_provider::backups::{record_backup, NewBackup};
 use crate::agent_provider::bindings::{mark_touched, render_for_apply, target_path_for_user, Binding};
 use crate::agent_provider::configs::list_configs;
-use crate::agent_provider::mappings::{list_mappings, mappings_to_lookup};
+use crate::agent_provider::mappings::{replace_mappings, role_models_to_new_mappings};
+use crate::agent_provider::merge;
 use crate::agent_provider::providers::{get_provider, ProviderKind};
 use crate::db::Database;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,13 @@ pub struct MultiApplyRequest {
     /// means "all roles for this agent" (consistent with `preview::PreviewRequest`).
     pub roles: Option<Vec<String>>,
     pub usernames: Vec<String>,
+    /// 按角色的模型映射 (sonnet/opus/fable/haiku/subagent → 实际模型 + 是否 1M)。
+    /// 仅 anthropic 系 (claude-code) 消费;其它 agent 忽略。空 → 全部继承默认模型。
+    #[serde(default)]
+    pub role_mappings: Vec<merge::RoleModel>,
+    /// 默认模型是否启用 1M 上下文 (给默认模型追加小写 `[1m]` 后缀)。
+    #[serde(default)]
+    pub default_model_1m: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,15 +96,14 @@ pub fn apply_for_users(
 ) -> anyhow::Result<MultiApplyResult> {
     let provider = get_provider(db, &req.provider_id)?;
     let operation_id = crate::agent_provider::backups::begin_operation(db, "switch", Some(agent_id))?;
-    let mappings = list_mappings(db, agent_id)?;
-    let lookup = mappings_to_lookup(&mappings);
 
-    // Mirror `bindings::apply_binding` (line 172): mapping source 命中 →
-    // 用 target; 否则原样.
-    let (resolved_model, _extra) = lookup
-        .get(&req.default_model_id)
-        .cloned()
-        .unwrap_or_else(|| (req.default_model_id.clone(), None));
+    // 按角色映射的解析上下文, 与 `bindings::apply_binding` 一致:默认模型 +
+    // 默认 1M + 各角色覆盖。仅 claude-code 的 settings render 会展开 roles。
+    let res = merge::ModelResolution {
+        default_model: req.default_model_id.clone(),
+        default_1m: req.default_model_1m,
+        roles: req.role_mappings.clone(),
+    };
 
     let role_filter: Option<Vec<String>> = req
         .roles
@@ -141,7 +148,7 @@ pub fn apply_for_users(
         }
 
         // official 下未覆盖的 (agent, role) → 整条跳过, 每个 username 记一条 Skipped.
-        let Some(rendered) = render_for_apply(&provider, cfg, &resolved_model) else {
+        let Some(rendered) = render_for_apply(&provider, cfg, &res) else {
             for username in &req.usernames {
                 per_target.push(PerTargetResult {
                     username: username.clone(),
@@ -291,13 +298,24 @@ pub fn apply_for_users(
     //
     // 官方 provider 由 `seed_official_providers` 在启动期 upsert 到
     // ap_providers, FK 已满足, 这里无需再写占位行.
+    // 持久化「按角色映射」, 与单用户 apply 一致 (映射是 per-agent, 与分发到
+    // 几个 home 正交, 写一份即可)。
+    replace_mappings(db, agent_id, role_models_to_new_mappings(&req.role_mappings))?;
+
     let now = chrono::Utc::now().to_rfc3339();
     db.conn()?.execute(
-        "insert into ap_agent_provider_bindings (agent_id, provider_id, default_model_id, updated_at) \
-         values (?1, ?2, ?3, ?4) \
+        "insert into ap_agent_provider_bindings (agent_id, provider_id, default_model_id, default_model_1m, updated_at) \
+         values (?1, ?2, ?3, ?4, ?5) \
          on conflict(agent_id) do update set provider_id = excluded.provider_id, \
-         default_model_id = excluded.default_model_id, updated_at = excluded.updated_at",
-        rusqlite::params![agent_id, req.provider_id, req.default_model_id, now],
+         default_model_id = excluded.default_model_id, default_model_1m = excluded.default_model_1m, \
+         updated_at = excluded.updated_at",
+        rusqlite::params![
+            agent_id,
+            req.provider_id,
+            req.default_model_id,
+            req.default_model_1m as i64,
+            now
+        ],
     )?;
 
     let op_status = if per_target.iter().any(|r| matches!(r.status, ApplyTargetStatus::Err)) { "partial" } else { "success" };
@@ -307,6 +325,7 @@ pub fn apply_for_users(
             agent_id: agent_id.into(),
             provider_id: req.provider_id,
             default_model_id: req.default_model_id,
+            default_model_1m: req.default_model_1m,
             updated_at: now,
         },
         per_target,

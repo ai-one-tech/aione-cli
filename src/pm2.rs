@@ -278,6 +278,10 @@ impl Pm2Manager {
 pub struct Pm2Process {
     pub id: i64,
     pub name: String,
+    /// 该进程的 OS pid（pm2 jlist 顶层 `pid` 字段）。进程未在线时可能为 None。
+    /// 端口探测按此 pid 归属该 pm2 进程监听的端口。
+    #[serde(default)]
+    pub pid: Option<i32>,
     pub namespace: String,
     pub status: String,
     pub cpu: f64,
@@ -503,6 +507,12 @@ fn parse_process(value: &Value) -> Pm2Process {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string(),
+        // pm2 online 时顶层 `pid` 为 node 进程的 OS pid；stopped 时为 0/缺失。
+        pid: value
+            .get("pid")
+            .and_then(Value::as_i64)
+            .filter(|pid| *pid > 0)
+            .map(|pid| pid as i32),
         status: env
             .get("status")
             .and_then(Value::as_str)

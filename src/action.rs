@@ -1307,7 +1307,11 @@ async fn handle_log_line(
         let fallback_stream = stream;
         let fallback_created_at = created_at_string.clone();
         tokio::task::spawn_blocking(move || {
-            let line_count = fallback_line.bytes().filter(|b| *b == b'\n').count() as i64;
+            // `content` 是 spawn_reader 读到的"不含换行的单行", 用数 '\n'
+            // 会算成 0 —— 而读取侧 (load_run_logs) 按 `content.lines()` 展开,
+            // 单行会产出 1 行. 两边必须一致, 否则 runs_log_meta 的行数累加
+            // 恒为 0, 分页接口用 total<=0 早退, 对流式 run 永远返回空.
+            let line_count = fallback_line.lines().count() as i64;
             let byte_size = fallback_line.len();
             if let Err(err) = db.append_run_log_chunk(
                 &run_id,
@@ -1814,7 +1818,10 @@ async fn flush_chunk_buckets(
     let _ = tokio::task::spawn_blocking(move || {
         for (run_id, items) in stdout_jobs.drain(..) {
             for (seq, content, created_at) in items {
-                let line_count = content.bytes().filter(|b| *b == b'\n').count() as i64;
+                // 每条 content 是"不含换行的单行"; 数 '\n' 会得 0. 必须与
+                // 读取侧 load_run_logs 的 `content.lines()` 一致, 否则
+                // runs_log_meta 的行数累加恒为 0, 分页接口早退返回空.
+                let line_count = content.lines().count() as i64;
                 let byte_size = content.len();
                 if let Err(err) = db.append_run_log_chunk(
                     &run_id,
@@ -1831,7 +1838,8 @@ async fn flush_chunk_buckets(
         }
         for (run_id, items) in stderr_jobs.drain(..) {
             for (seq, content, created_at) in items {
-                let line_count = content.bytes().filter(|b| *b == b'\n').count() as i64;
+                // 同 stdout: 单行 content 用 `.lines().count()` 计数, 与读取侧一致.
+                let line_count = content.lines().count() as i64;
                 let byte_size = content.len();
                 if let Err(err) = db.append_run_log_chunk(
                     &run_id,

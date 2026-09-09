@@ -21,7 +21,6 @@
 
 use crate::agent_provider::bindings::RenderedFile;
 use crate::agent_provider::configs::{hash_content, list_configs, render, AgentConfig, ConfigFormat};
-use crate::agent_provider::mappings::{list_mappings, mappings_to_lookup, ModelMapping};
 use crate::agent_provider::merge;
 use crate::agent_provider::os_users;
 use crate::agent_provider::providers::get_provider;
@@ -46,6 +45,13 @@ pub struct PreviewRequest {
     /// Restrict the preview to a subset of roles. `None` or an empty list
     /// means "all roles for this agent".
     pub roles: Option<Vec<String>>,
+    /// 按角色的模型映射 (sonnet/opus/fable/haiku/subagent → 实际模型 + 是否 1M)。
+    /// 仅 anthropic 系 (claude-code) 消费;空 → 全部继承默认模型。
+    #[serde(default)]
+    pub role_mappings: Vec<merge::RoleModel>,
+    /// 默认模型是否启用 1M 上下文。
+    #[serde(default)]
+    pub default_model_1m: bool,
 }
 
 /// Resolve a representative preview username — current OS user when known,
@@ -78,19 +84,14 @@ pub fn render_configs(
     provider_name: &str,
     provider_base_url: &str,
     provider_api_key: &str,
-    default_model_id: &str,
-    mappings: &[ModelMapping],
+    res: &merge::ModelResolution,
     configs: &[AgentConfig],
     role_filter: Option<&[String]>,
     path_for: impl Fn(&str, &str) -> Option<String>,
 ) -> Vec<RenderedFile> {
-    let _lookup = mappings_to_lookup(mappings);
-
-    // 模型解析：用户选的 default_model_id 直接当作最终 model —— 不再走
-    // mappings 的 source → target 改写 (UI 已隐藏)。`mappings` 入参 /
-    // `mappings_to_lookup` 都保留以维持调用方接口稳定, 后续恢复映射语义
-    // 时只需把这一行换回 lookup 查询即可。
-    let resolved_model = default_model_id.to_string();
+    // 顶层 model 用默认模型;角色映射 (含 1M) 由 ModelResolution 在
+    // claude-code/settings 的 env 家族里展开, 见 json_paths_with_model_env。
+    let resolved_model = res.default_model.clone();
 
     let mut out = Vec::new();
     for cfg in configs {
@@ -109,22 +110,29 @@ pub fn render_configs(
                 (
                     merge::FieldPaths::Json(jp),
                     ConfigFormat::Json,
-                ) => merge::merge_into_baseline_json(
-                    &cfg.content,
-                    jp,
-                    provider_base_url,
-                    provider_api_key,
-                    &resolved_model,
-                )
-                .unwrap_or_else(|_| {
-                    // merge 失败时 (baseline 非 JSON) fallback 到 render,
-                    // 不让 preview 整体挂掉 —— preview 路径容忍单 role 失败。
-                    let mut ctx = std::collections::HashMap::new();
-                    ctx.insert("BASE_URL", provider_base_url);
-                    ctx.insert("API_KEY", provider_api_key);
-                    ctx.insert("MODEL", resolved_model.as_str());
-                    render(&cfg.content, &ctx)
-                }),
+                ) => {
+                    // claude-code/settings: 用 ModelResolution 展开角色 env;
+                    // 其它 JSON 角色 extra_env 保持空 (与 apply 路径一致)。
+                    let jp = merge::json_paths_with_model_env(
+                        jp, &cfg.agent_id, &cfg.role, res,
+                    );
+                    merge::merge_into_baseline_json(
+                        &cfg.content,
+                        &jp,
+                        provider_base_url,
+                        provider_api_key,
+                        &resolved_model,
+                    )
+                    .unwrap_or_else(|_| {
+                        // merge 失败时 (baseline 非 JSON) fallback 到 render,
+                        // 不让 preview 整体挂掉 —— preview 路径容忍单 role 失败。
+                        let mut ctx = std::collections::HashMap::new();
+                        ctx.insert("BASE_URL", provider_base_url);
+                        ctx.insert("API_KEY", provider_api_key);
+                        ctx.insert("MODEL", resolved_model.as_str());
+                        render(&cfg.content, &ctx)
+                    })
+                }
                 (
                     merge::FieldPaths::Toml(tp),
                     ConfigFormat::Toml,
@@ -204,9 +212,16 @@ pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<Render
     let default_model_id = req.default_model_id.clone().unwrap_or_default();
 
     let provider = get_provider(db, &req.provider_id)?;
-    let mappings = list_mappings(db, &agent_id)?;
     let username = preview_username();
     let role_filter = req.roles.as_deref();
+
+    // 按角色映射的解析上下文, 与 apply 路径一致。预览用请求里的 role_mappings
+    // (未落库的实时选择), 不读 DB —— 这样操作员边改边看即时生效。
+    let res = merge::ModelResolution {
+        default_model: default_model_id.clone(),
+        default_1m: req.default_model_1m,
+        roles: req.role_mappings.clone(),
+    };
 
     if provider.kind == ProviderKind::Official {
         // 官方路径不依赖 DB `ap_agent_configs` 行, 直接从 builtin roles 构造内存
@@ -227,11 +242,6 @@ pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<Render
             })
             .collect::<Vec<_>>();
 
-        let _lookup = mappings_to_lookup(&mappings);
-        // 与 render_configs / apply_binding 保持一致: 用户选的模型直接
-        // 落到磁盘, 不再走映射改写。
-        let resolved_model = default_model_id.clone();
-
         let mut out = Vec::new();
         for cfg in &builtin {
             if !role_passes(&cfg.role, role_filter) {
@@ -240,7 +250,7 @@ pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<Render
             let Some(rendered) = crate::agent_provider::bindings::render_for_apply(
                 &provider,
                 cfg,
-                &resolved_model,
+                &res,
             ) else {
                 continue;
             };
@@ -269,8 +279,7 @@ pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<Render
         &provider.name,
         &provider.base_url,
         &provider.api_key,
-        &default_model_id,
-        &mappings,
+        &res,
         &configs,
         role_filter,
         |a, role| {

@@ -22,6 +22,7 @@ import type {
   ProviderModel,
   RefreshBaselineResult,
   RenderedFile,
+  RoleMappingInput,
   TestReport,
   UpdateProvider,
   UpsertConfig,
@@ -64,7 +65,16 @@ export const agentProviderApi = {
       { method: 'PUT', body: JSON.stringify(req) },
     ),
 
-  previewBinding: (agentId: string, req: { provider_id: string; default_model_id: string; roles?: string[] | null }) =>
+  previewBinding: (
+    agentId: string,
+    req: {
+      provider_id: string
+      default_model_id: string
+      roles?: string[] | null
+      role_mappings?: RoleMappingInput[]
+      default_model_1m?: boolean
+    },
+  ) =>
     api<RenderedFile[]>(
       `/api/agent-provider/agents/${encodeURIComponent(agentId)}/binding/preview`,
       { method: 'POST', body: JSON.stringify(req) },

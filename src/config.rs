@@ -158,6 +158,20 @@ pub struct AppSettings {
     /// PAT（只需 `public_repo` 读取权限），避免触发 GitHub 限流。
     #[serde(default)]
     pub github_token: Option<String>,
+    /// localtunnel（`lt`）动态域名映射时传给 `--host` 的服务器地址，例如
+    /// `http://lt.cloudfame.com`。留空 = 使用 localtunnel 默认公共服务器
+    /// （loca.lt）。这就是"用自己的服务器 / lt 默认服务器"的切换开关。
+    #[serde(default)]
+    pub lt_host: String,
+    /// lt 服务器的域名后缀，例如 `lt.cloudfame.com`。仅供前台在设置自定义
+    /// 子域名时做实时预览（`<label>.<lt_domain_suffix>`）；不影响 `lt` 调用
+    /// 本身（分配到的真实 URL 以 lt stdout 为准）。
+    #[serde(default)]
+    pub lt_domain_suffix: String,
+    /// 端口探测循环的间隔（秒）。每轮对运行中的目标（action run / term-grid /
+    /// pm2）用 `ss` 扫描其监听的 TCP 端口，并驱动动态域名隧道的起/停。默认 5。
+    #[serde(default = "default_port_probe_interval_secs")]
+    pub port_probe_interval_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -178,8 +192,15 @@ impl Default for AppSettings {
             auto_start_delay_secs: default_auto_start_delay_secs(),
             npm_registry_url: default_npm_registry_url(),
             github_token: None,
+            lt_host: String::new(),
+            lt_domain_suffix: String::new(),
+            port_probe_interval_secs: default_port_probe_interval_secs(),
         }
     }
+}
+
+pub fn default_port_probe_interval_secs() -> u64 {
+    5
 }
 
 pub fn default_terminal_log_lines() -> usize {

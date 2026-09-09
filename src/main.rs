@@ -9,6 +9,7 @@ mod env_file;
 mod log_tail;
 mod mcp;
 mod pm2;
+mod port_probe;
 mod probe;
 mod process;
 mod realtime;
@@ -23,6 +24,7 @@ mod switch_user;
 mod templates;
 mod term_grid;
 mod tools;
+mod tunnel;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

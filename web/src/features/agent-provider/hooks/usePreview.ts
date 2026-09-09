@@ -1,7 +1,7 @@
 // web/src/features/agent-provider/hooks/usePreview.ts
 import { useMutation } from '@tanstack/react-query'
 import { agentProviderApi } from '../api'
-import type { RenderedFile } from '../types'
+import type { RenderedFile, RoleMappingInput } from '../types'
 
 export interface PreviewVariables {
   provider_id: string
@@ -13,6 +13,10 @@ export interface PreviewVariables {
    * `None` on the server.
    */
   roles?: string[] | null
+  /** 仅 anthropic 系消费；空 → 全部角色继承默认模型。 */
+  role_mappings?: RoleMappingInput[]
+  /** 默认模型是否启用 1M 上下文。 */
+  default_model_1m?: boolean
 }
 
 /**

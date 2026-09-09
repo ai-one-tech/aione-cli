@@ -22,6 +22,9 @@ pub mod topic {
     pub const RUNS: &str = "runs";
     pub const PM2_PROCESSES: &str = "pm2_processes";
     pub const PROBE_EVENTS: &str = "probe_events";
+    /// 端口 + 动态域名。snapshot 为 `Vec<PortsEvent>`（全量），delta 为单个
+    /// `PortsEvent`（按 target 增量更新）。
+    pub const PORTS: &str = "ports";
 }
 
 /// Heartbeat cadence — prevents idle proxies / load balancers from killing
@@ -86,6 +89,10 @@ async fn probe_snapshot_value(state: &AppState) -> Value {
     }
 }
 
+async fn ports_snapshot_value(state: &AppState) -> Value {
+    json!(state.inner.ports.snapshot().await)
+}
+
 async fn realtime_connection(socket: WebSocket, state: AppState) {
     let (mut tx, mut rx) = socket.split();
 
@@ -97,6 +104,7 @@ async fn realtime_connection(socket: WebSocket, state: AppState) {
     let mut runs_rx = state.inner.runs.subscribe();
     let mut pm2_rx = state.inner.pm2.subscribe();
     let mut probe_rx = state.inner.probe.subscribe();
+    let mut ports_rx = state.inner.ports.subscribe();
 
     // ---- Snapshot frames (gathered up front, in order) ----
     let configured_log_lines = state
@@ -113,6 +121,7 @@ async fn realtime_connection(socket: WebSocket, state: AppState) {
     let runs_snapshot = runs_snapshot_value(&state).await;
     let pm2_snapshot = pm2_snapshot_value(&state).await;
     let probe_snapshot = probe_snapshot_value(&state).await;
+    let ports_snapshot = ports_snapshot_value(&state).await;
 
     for (topic, value) in [
         (topic::TERM_GRID_ACTIONS, term_grid_snapshot),
@@ -120,6 +129,7 @@ async fn realtime_connection(socket: WebSocket, state: AppState) {
         (topic::RUNS, runs_snapshot),
         (topic::PM2_PROCESSES, pm2_snapshot),
         (topic::PROBE_EVENTS, probe_snapshot),
+        (topic::PORTS, ports_snapshot),
     ] {
         if send_frame(&mut tx, "snapshot", topic, &value)
             .await
@@ -204,6 +214,16 @@ async fn realtime_connection(socket: WebSocket, state: AppState) {
                     Ok(false) => {
                         let snap = probe_snapshot_value(&state).await;
                         if send_frame(&mut tx, "snapshot", topic::PROBE_EVENTS, &snap).await.is_err() { break; }
+                    }
+                    Err(_) => break,
+                }
+            }
+            evt = ports_rx.recv() => {
+                match forward_delta(&mut tx, topic::PORTS, evt).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let snap = ports_snapshot_value(&state).await;
+                        if send_frame(&mut tx, "snapshot", topic::PORTS, &snap).await.is_err() { break; }
                     }
                     Err(_) => break,
                 }

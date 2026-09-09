@@ -26,7 +26,9 @@ use crate::agent_provider::backups::{record_backup, NewBackup};
 use crate::agent_provider::configs::{
     hash_content, list_configs, render, AgentConfig, ConfigFormat,
 };
-use crate::agent_provider::mappings::mappings_to_lookup;
+use crate::agent_provider::mappings::{
+    mappings_to_lookup, replace_mappings, role_models_to_new_mappings,
+};
 use crate::agent_provider::merge;
 use crate::agent_provider::official::{self, OfficialRender};
 use crate::agent_provider::providers::{get_provider, Provider, ProviderKind};
@@ -39,6 +41,11 @@ pub struct Binding {
     pub agent_id: String,
     pub provider_id: String,
     pub default_model_id: String,
+    /// 默认模型是否声明支持 1M 上下文。随 binding 走, 空角色继承该值。
+    /// 老库 (无 default_model_1m 列) 读出为 false; wire 层 `#[serde(default)]`
+    /// 兜底旧客户端。
+    #[serde(default)]
+    pub default_model_1m: bool,
     pub updated_at: String,
 }
 
@@ -48,6 +55,13 @@ pub struct Binding {
 pub struct ApplyBindingRequest {
     pub provider_id: String,
     pub default_model_id: String,
+    /// anthropic 角色模型映射 (sonnet/opus/fable/haiku/subagent)。
+    /// 空 = 无映射, 各角色继承默认模型 (旧行为的超集)。旧客户端不带 → 空。
+    #[serde(default)]
+    pub role_mappings: Vec<merge::RoleModel>,
+    /// 默认模型是否 1M。旧客户端不带 → false。
+    #[serde(default)]
+    pub default_model_1m: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,7 +95,7 @@ pub fn get_binding(db: &Database, agent_id: &str) -> anyhow::Result<Option<Bindi
     let conn = db.conn()?;
     let res = conn
         .query_row(
-            "select agent_id, provider_id, default_model_id, updated_at \
+            "select agent_id, provider_id, default_model_id, default_model_1m, updated_at \
              from ap_agent_provider_bindings where agent_id = ?1",
             [agent_id],
             |r| {
@@ -89,7 +103,9 @@ pub fn get_binding(db: &Database, agent_id: &str) -> anyhow::Result<Option<Bindi
                     agent_id: r.get(0)?,
                     provider_id: r.get(1)?,
                     default_model_id: r.get(2)?,
-                    updated_at: r.get(3)?,
+                    // default_model_1m 存 INTEGER 0/1, 读成 bool。
+                    default_model_1m: r.get::<_, i64>(3)? != 0,
+                    updated_at: r.get(4)?,
                 })
             },
         )
@@ -186,7 +202,7 @@ pub struct RenderedForApply {
 pub fn render_for_apply(
     provider: &Provider,
     cfg: &AgentConfig,
-    resolved_model: &str,
+    res: &merge::ModelResolution,
 ) -> Option<RenderedForApply> {
     match provider.kind {
         ProviderKind::Custom => {
@@ -200,14 +216,24 @@ pub fn render_for_apply(
                     (
                         merge::FieldPaths::Json(jp),
                         ConfigFormat::Json,
-                    ) => merge::merge_into_baseline_json(
-                        &cfg.content,
-                        jp,
-                        &provider.base_url,
-                        &provider.api_key,
-                        resolved_model,
-                    )
-                    .ok(),
+                    ) => {
+                        // claude-code/settings: 用 ModelResolution 展开角色 env
+                        // (ANTHROPIC_MODEL + SONNET/OPUS/FABLE/HAIKU 的
+                        // _MODEL/_MODEL_NAME + 可选 SUBAGENT)。其它 JSON 角色
+                        // extra_env 保持空。顶层 model 传 res.default_model
+                        // (claude-code paths.model=None, 不会写顶层)。
+                        let jp = merge::json_paths_with_model_env(
+                            jp, &cfg.agent_id, &cfg.role, res,
+                        );
+                        merge::merge_into_baseline_json(
+                            &cfg.content,
+                            &jp,
+                            &provider.base_url,
+                            &provider.api_key,
+                            &res.default_model,
+                        )
+                        .ok()
+                    }
                     (
                         merge::FieldPaths::Toml(tp),
                         ConfigFormat::Toml,
@@ -217,7 +243,7 @@ pub fn render_for_apply(
                         &provider.name,
                         &provider.base_url,
                         &provider.api_key,
-                        resolved_model,
+                        &res.default_model,
                     )
                     .ok(),
                     // paths 变体与 cfg.format 不匹配 (例: (claude-code, settings)
@@ -234,7 +260,7 @@ pub fn render_for_apply(
             let mut ctx = std::collections::HashMap::new();
             ctx.insert("BASE_URL", provider.base_url.as_str());
             ctx.insert("API_KEY", provider.api_key.as_str());
-            ctx.insert("MODEL", resolved_model);
+            ctx.insert("MODEL", res.default_model.as_str());
             Some(RenderedForApply {
                 content: render(&cfg.content, &ctx),
                 action: PathAction::Write,
@@ -333,12 +359,20 @@ pub fn apply_binding(
 ) -> anyhow::Result<ApplyBindingResult> {
     let provider = get_provider(db, &req.provider_id)?;
     let operation_id = crate::agent_provider::backups::begin_operation(db, "switch", Some(agent_id))?;
-    // 当前不再消费 mappings (UI 上映射编辑器已隐藏) —— 不再读表, 直接让
-    // default_model_id 原样落到磁盘。`list_mappings` / `mappings_to_lookup`
-    // 的 import 与函数仍保留以维持 module surface; 后续若要恢复 source→target
-    // 语义, 把这两行换成 `let _mappings = list_mappings(...)` + `lookup`
-    // 即可。
+    // 旧的 source→target 映射查表(mappings_to_lookup)已不再消费:模型映射语义
+    // 改为「按角色映射」(sonnet/opus/… → 实际模型 + 是否 1M), 在渲染时经
+    // ModelResolution 展开到 settings.json 的 env 家族。保留 import 以维持
+    // module surface。
     let _ = mappings_to_lookup;
+
+    // 按角色映射的解析上下文:默认模型 + 默认 1M + 各角色覆盖。仅
+    // anthropic 系 (claude-code) 会消费 roles;其它 agent 的 render_for_apply
+    // 只取 res.default_model。
+    let res = merge::ModelResolution {
+        default_model: req.default_model_id.clone(),
+        default_1m: req.default_model_1m,
+        roles: req.role_mappings.clone(),
+    };
 
     // 官方 provider 不依赖 DB `ap_agent_configs` —— 用户即使从没在
     // 「配置文件」区手动添加, 也能"恢复官方". 直接从 builtin roles 构造
@@ -365,11 +399,6 @@ pub fn apply_binding(
     };
 
     let mut rendered_files = Vec::new();
-    // 模型解析：当前「用户选什么模型就落什么模型」，不再走 mappings
-    // (source → target) 改写 —— 模型映射 UI 已隐藏。`lookup` 仍按 DB 行
-    // 读出来, 但不再消费; 调用方接口与 DB schema 都保留, 后续若要恢复
-    // 映射语义只需把下面这一行换回 lookup 的查询即可。
-    let resolved_model = req.default_model_id.as_str();
 
     // official 切换单独用一个 reason，让备份面板能把「恢复官方」与普通
     // 换服务商区分开（Task 10 冒烟就是按这个字段核对的）。
@@ -401,7 +430,7 @@ pub fn apply_binding(
         )?;
 
         // official 下未覆盖的 (agent, role) → 整条跳过。
-        let Some(rendered) = render_for_apply(&provider, cfg, &resolved_model) else {
+        let Some(rendered) = render_for_apply(&provider, cfg, &res) else {
             continue;
         };
         let content_hash = hash_content(&rendered.content);
@@ -447,15 +476,27 @@ pub fn apply_binding(
         });
     }
 
+    // 持久化「按角色映射」: 复用 ap_agent_model_mappings, source_model=角色键。
+    // actual_model 为空的角色不落库 (继承默认)。GET binding 时前端据此回填
+    // 映射编辑器。空列表 → 整表清空, 与旧映射语义解耦。
+    replace_mappings(db, agent_id, role_models_to_new_mappings(&req.role_mappings))?;
+
     // UPSERT binding. 官方 provider 由 `seed_official_providers` 在启动期
     // upsert 到 ap_providers, FK 已满足, 这里无需再写占位行.
     let now = chrono::Utc::now().to_rfc3339();
     db.conn()?.execute(
-        "insert into ap_agent_provider_bindings (agent_id, provider_id, default_model_id, updated_at) \
-         values (?1, ?2, ?3, ?4) \
+        "insert into ap_agent_provider_bindings (agent_id, provider_id, default_model_id, default_model_1m, updated_at) \
+         values (?1, ?2, ?3, ?4, ?5) \
          on conflict(agent_id) do update set provider_id = excluded.provider_id, \
-         default_model_id = excluded.default_model_id, updated_at = excluded.updated_at",
-        rusqlite::params![agent_id, req.provider_id, req.default_model_id, now],
+         default_model_id = excluded.default_model_id, default_model_1m = excluded.default_model_1m, \
+         updated_at = excluded.updated_at",
+        rusqlite::params![
+            agent_id,
+            req.provider_id,
+            req.default_model_id,
+            req.default_model_1m as i64,
+            now
+        ],
     )?;
 
     crate::agent_provider::backups::finish_operation(db, &operation_id, "success", None)?;
@@ -464,6 +505,7 @@ pub fn apply_binding(
             agent_id: agent_id.into(),
             provider_id: req.provider_id,
             default_model_id: req.default_model_id,
+            default_model_1m: req.default_model_1m,
             updated_at: now,
         },
         rendered_files,

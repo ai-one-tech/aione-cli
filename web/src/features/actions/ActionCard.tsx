@@ -16,6 +16,7 @@ import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { Kbd } from '../../components/ui/kbd'
+import { PortsBar } from '../ports/PortsBar'
 import { statusTone } from '../../lib/actions'
 import { formatDuration } from '../../lib/duration'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
@@ -308,6 +309,7 @@ export function ActionCard({
             </span>
           )}
           <Badge tone={statusTone(status)}>{statusLabel(t, status)}</Badge>
+          <PortsBar targetKind="action" targetId={action.id} />
           <Button variant="ghost" className="h-8 w-8 px-0" onClick={(event) => { event.stopPropagation(); onView(action) }} aria-label={t('action.view')} title={t('action.view')}>
             <Eye className="h-4 w-4" />
           </Button>

@@ -10,7 +10,7 @@ import { useI18n } from '../../i18n'
 import { getPlatformInfo } from '../../lib/api'
 import { pushToast } from '../../lib/toast'
 import { useProviders, useProviderModels } from './hooks/useProviders'
-import { useBinding } from './hooks/useBindings'
+import { useBinding, useMappings } from './hooks/useBindings'
 import { useAgentConfigs } from './hooks/useAgents'
 import { useCredentialsList } from './hooks/useCredentialsList'
 import { usePreviewBinding } from './hooks/usePreview'
@@ -19,7 +19,13 @@ import { UserMultiSelect } from './UserMultiSelect'
 import { RenderedPreview } from './RenderedPreview'
 import { supportedProtocols } from './ProvidersPanel'
 import { AgentConfigEditor } from './AgentConfigEditor'
-import type { Agent, Protocol, Provider, RenderedFile } from './types'
+import {
+  AgentMappingsEditor,
+  ROLE_KEYS,
+  emptyRoleMappings,
+  type RoleMappings,
+} from './AgentMappingsEditor'
+import type { Agent, Protocol, Provider, RenderedFile, RoleMappingInput } from './types'
 
 interface Props {
   open: boolean
@@ -34,6 +40,7 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
   const { data: providers = [] } = useProviders()
   const { data: binding } = useBinding(agentId)
   const { data: configs = [], refetch: refetchConfigs } = useAgentConfigs(agentId)
+  const { data: mappingsData, refetch: refetchMappings } = useMappings(agentId)
   const { data: credResp } = useCredentialsList()
   const credentials = credResp?.credentials ?? []
 
@@ -103,6 +110,10 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
   // 表单状态
   const [providerId, setProviderId] = useState('')
   const [modelId, setModelId] = useState('')
+  // 默认模型是否启用 1M 上下文 (给默认模型追加 `[1m]`)。
+  const [defaultModel1m, setDefaultModel1m] = useState(false)
+  // 按角色映射 (sonnet/opus/fable/haiku/subagent → 实际模型 + 是否 1M)。
+  const [roleMappings, setRoleMappings] = useState<RoleMappings>(emptyRoleMappings)
   // apply 时真正需要写入的角色集合；预览不再挑 role (全部一次渲染),
   // 但 apply 走的是同一份 role 列表, 所以这里仍要存它。
   const [roles, setRoles] = useState<string[]>([])
@@ -116,7 +127,10 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
 
   const previewMut = usePreviewBinding(agentId ?? '')
   const applyMut = useMultiUserApply(agentId ?? '')
-  const { data: models = [] } = useProviderModels(providerId || null)
+  const modelsQuery = useProviderModels(providerId || null)
+  const models = useMemo(() => modelsQuery.data ?? [], [modelsQuery.data])
+  // 映射编辑器下拉只列「已启用 / 当前已选」的模型 —— 与「默认模型」下拉一致。
+  const enabledModels = useMemo(() => models.filter((m) => m.enabled), [models])
 
   // 当前选中的 provider 是不是官方 —— 决定模型下拉是否禁用 + 应用按钮文案.
   // 放在 providerId 声明之后, 避免 TS 报"used before declaration".
@@ -125,6 +139,31 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     [sortedProviders, providerId],
   )
   const isOfficialSelected = (selectedProvider?.kind ?? 'custom') === 'official'
+  // 模型映射仅对 anthropic 系服务商开放 (claude-code)。官方 provider 走
+  // OAuth / 清空 env, 不注入模型 env —— 选官方时隐藏映射编辑器。
+  const isAnthropic = useMemo(
+    () => !!selectedProvider && supportedProtocols(selectedProvider).includes('anthropic'),
+    [selectedProvider],
+  )
+  const showMappings = isAnthropic && !isOfficialSelected
+
+  // 构造发给后端的 role_mappings:display_name 由所选模型 label 派生
+  // (空则后端回退到 actual_model)。仅 anthropic 系发送, 其余传空数组。
+  const buildRoleMappings = useMemo<() => RoleMappingInput[]>(() => {
+    return () => {
+      if (!showMappings) return []
+      return ROLE_KEYS.map((role) => {
+        const row = roleMappings[role]
+        const label = models.find((m) => m.model_id === row.actual_model)?.label ?? ''
+        return {
+          role,
+          actual_model: row.actual_model,
+          display_name: label ?? '',
+          supports_1m: row.supports_1m,
+        }
+      })
+    }
+  }, [showMappings, roleMappings, models])
 
   // 打开 dialog 时重置所有表单 —— 只依赖 [open, agentId, refetchConfigs].
   //
@@ -147,15 +186,19 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     // 失败也不致命, 后端自身有 staleTime; 静默吞错即可.
     if (agentId) {
       refetchConfigs().catch(() => {})
+      // 映射同理:关闭期间可能被别的会话改动, 打开时主动刷新兜底。
+      refetchMappings().catch(() => {})
     }
     setProviderId('')
     setModelId('')
+    setDefaultModel1m(false)
+    setRoleMappings(emptyRoleMappings())
     setRoles([])
     setSelectedUsers([])
     setPreviewFiles([])
     previewMut.reset()
     applyMut.reset()
-  }, [open, agentId, refetchConfigs])
+  }, [open, agentId, refetchConfigs, refetchMappings])
 
   // binding 后端数据变化时, 仅把 provider/model 同步到表单.
   // 触发时机:
@@ -171,7 +214,24 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     if (!open || !binding) return
     setProviderId(binding.provider_id)
     setModelId(binding.default_model_id)
+    // 老响应可能缺 default_model_1m → 兜底 false。
+    setDefaultModel1m(!!binding.default_model_1m)
   }, [open, binding])
+
+  // 已保存的角色映射回填编辑器。后端行 source_model=角色键,
+  // target_model=实际模型, extra_params.{display_name,supports_1m}。
+  // 未出现在响应里的角色保持「继承默认」(空)。
+  useEffect(() => {
+    if (!open || !mappingsData) return
+    const next = emptyRoleMappings()
+    for (const m of mappingsData) {
+      const role = m.source_model as (typeof ROLE_KEYS)[number]
+      if (!ROLE_KEYS.includes(role)) continue
+      const supports1m = !!(m.extra_params as { supports_1m?: boolean } | null)?.supports_1m
+      next[role] = { actual_model: m.target_model, supports_1m: supports1m }
+    }
+    setRoleMappings(next)
+  }, [open, mappingsData])
 
   // configs 加载后默认勾选所有 role。
   //
@@ -187,15 +247,32 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     setRoles((prev) => (prev.length === 0 ? configs.map((c) => c.role) : prev))
   }, [open, configs])
 
-  // 切换 provider 时清空 model
+  // 切换 provider 后, 待新 provider 的模型列表加载完成, 对「默认模型」+ 各
+  // 角色映射做**保留式裁剪**:仍存在于新 provider 的模型保留, 不存在的清空
+  // (需求②)。只在 modelsQuery.isSuccess 后运行 —— 加载中 models 为空, 若此时
+  // 裁剪会误清所有选择。isSuccess 的 data 一定对应当前 providerId 的 key
+  // (react-query 按 key 隔离缓存), 故裁剪基准始终是"新 provider 的真实模型"。
   useEffect(() => {
-    if (!open) return
-    setModelId((prev) => {
-      if (providerId && binding?.provider_id !== providerId) return ''
-      return prev
+    if (!open || !providerId) return
+    if (!modelsQuery.isSuccess) return
+    const available = new Set(models.map((m) => m.model_id))
+    setModelId((prev) => (prev && !available.has(prev) ? '' : prev))
+    setRoleMappings((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const role of ROLE_KEYS) {
+        const cur = next[role]
+        if (cur.actual_model && !available.has(cur.actual_model)) {
+          // 模型在新 provider 不存在 → 清空该角色 (回到"继承默认"),
+          // 顺带把 1M 复位, 避免残留一个对空模型无意义的标记。
+          next[role] = { actual_model: '', supports_1m: false }
+          changed = true
+        }
+      }
+      return changed ? next : prev
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providerId])
+  }, [open, providerId, modelsQuery.isSuccess, models])
 
   // 任意 (providerId, modelId, baseline configs) 变化触发预览。
   // configs.content_hash 进依赖是关键 —— 用户在 AgentConfigEditor 里
@@ -211,6 +288,11 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
   // 传 `roles: null` 给后端 = 渲染该 agent 的所有角色, 与 preview API
   // 文档 (PreviewRequest.roles: Option<Vec<String>>) 的语义一致。
   const configsHash = configs.map((c) => `${c.role}:${c.content_hash}`).join('|')
+  // 映射 / 默认 1M 变化也要重新预览 —— 序列化成稳定字符串进依赖数组。
+  const mappingsHash = showMappings
+    ? `${defaultModel1m ? '1' : '0'}|` +
+      ROLE_KEYS.map((r) => `${r}:${roleMappings[r].actual_model}:${roleMappings[r].supports_1m ? 1 : 0}`).join(',')
+    : ''
   useEffect(() => {
     if (!open || !agentId) return
     if (!providerId) {
@@ -228,6 +310,8 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
         provider_id: providerId,
         default_model_id: modelId || 'official-default',
         roles: null,
+        role_mappings: buildRoleMappings(),
+        default_model_1m: defaultModel1m,
       })
       .then((files) => {
         if (!cancelled) setPreviewFiles(files)
@@ -239,7 +323,7 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, agentId, providerId, modelId, isOfficialSelected, configsHash, refreshSeq])
+  }, [open, agentId, providerId, modelId, isOfficialSelected, configsHash, refreshSeq, mappingsHash])
 
   const title = useMemo(() => {
     if (!agent) return t('agentProvider.settings.button')
@@ -276,6 +360,8 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
         default_model_id: modelId || 'official-default',
         roles,
         usernames: selectedUsers,
+        role_mappings: buildRoleMappings(),
+        default_model_1m: defaultModel1m,
       })
       const successCount = result.per_target.filter((t) => t.status === 'ok').length
       const failureCount = result.per_target.filter((t) => t.status === 'err').length
@@ -420,6 +506,20 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
                 <option value={modelId}>{modelId}</option>
               )}
             </select>
+            {/* 默认模型的 1M 上下文开关 —— 仅 anthropic 系服务商 (claude-code)
+                有意义。勾选后给默认模型追加小写 `[1m]`, 各留空角色一并继承。 */}
+            {showMappings && (
+              <label className="mt-1 flex items-center gap-1.5 text-xs font-normal text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={defaultModel1m}
+                  onChange={(e) => setDefaultModel1m(e.target.checked)}
+                  disabled={!modelId}
+                  className="h-3.5 w-3.5"
+                />
+                <span>{t('agentProvider.settings.model1mLabel')}</span>
+              </label>
+            )}
           </label>
         </div>
 
@@ -448,14 +548,21 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
             <AgentConfigEditor agentId={agentId} configs={configs} />
           </CollapsibleSection>
         )}
-        {/* 模型映射（AgentMappingsEditor）暂未启用：用户选的「默认模型」
-            会由后端直接写入 Claude Code 的 ANTHROPIC_MODEL +
-            ANTHROPIC_DEFAULT_HAIKU/SONNET/OPUS_MODEL env，不再做 source→target
-            的二次重写。等后续若需要按 agent / 子任务分发再打开。 */}
-        {agentId && (
-          <div className="rounded-md border border-muted bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-            {t('agentProvider.agents.mappingsDisabledHint')}
-          </div>
+        {/* 模型映射：仅对 anthropic 系服务商 (claude-code) 显示。按角色把
+            Sonnet/Opus/Fable/Haiku/Subagent 映射到已启用的模型 + 各自 1M 开关;
+            留空的角色 (含 Subagent) 继承默认模型。渲染落到
+            settings.json 的 ANTHROPIC_DEFAULT_*_MODEL / CLAUDE_CODE_SUBAGENT_MODEL。 */}
+        {agentId && showMappings && (
+          <CollapsibleSection
+            title={t('agentProvider.settings.mappings.title')}
+            defaultOpen
+          >
+            <AgentMappingsEditor
+              models={enabledModels}
+              value={roleMappings}
+              onChange={setRoleMappings}
+            />
+          </CollapsibleSection>
         )}
 
         {/* 预览生成内容:常驻显示,与"模型映射"段并列。预览内容由后端

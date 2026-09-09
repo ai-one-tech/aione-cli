@@ -11,6 +11,7 @@ export const agentKeys = {
   detail: (id: string) => [...agentKeys.all, id] as const,
   configs: (id: string) => [...agentKeys.all, id, 'configs'] as const,
   binding: (id: string) => [...agentKeys.all, id, 'binding'] as const,
+  mappings: (id: string) => [...agentKeys.all, id, 'mappings'] as const,
   installations: (id: string) => [...agentKeys.all, id, 'installations'] as const,
 }
 

@@ -92,6 +92,28 @@ pub fn replace_mappings(
     list_mappings(db, agent_id)
 }
 
+/// 把角色映射 (RoleModel) 转成可持久化的 `NewMapping` 行。
+///
+/// 复用 `ap_agent_model_mappings`:source_model=角色键 (sonnet/opus/…/subagent),
+/// target_model=实际模型, extra_params={display_name, supports_1m}。
+/// actual_model 为空的角色跳过——空角色在渲染时继承默认模型, 无需落库。
+pub fn role_models_to_new_mappings(
+    roles: &[crate::agent_provider::merge::RoleModel],
+) -> Vec<NewMapping> {
+    roles
+        .iter()
+        .filter(|r| !r.actual_model.trim().is_empty())
+        .map(|r| NewMapping {
+            source_model: r.role.clone(),
+            target_model: r.actual_model.clone(),
+            extra_params: Some(serde_json::json!({
+                "display_name": r.display_name,
+                "supports_1m": r.supports_1m,
+            })),
+        })
+        .collect()
+}
+
 /// 把映射表展平成 (source_model → target_model + extra_params) HashMap。
 // Wired in Task 9: Binding apply path (render-time lookup).
 #[allow(dead_code)]

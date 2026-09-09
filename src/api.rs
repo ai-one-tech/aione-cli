@@ -55,6 +55,9 @@ pub struct AppStateInner {
     pub pm2: crate::pm2::Pm2Manager,
     pub term_grid: crate::term_grid::TermGridManager,
     pub runs: crate::runs_event::RunsManager,
+    /// 端口探测 + localtunnel 动态域名管理。周期扫描运行中目标监听的端口，
+    /// 命中 `port_tunnels` 配置的自动拉起 `lt`。见 [`crate::tunnel::PortManager`]。
+    pub ports: crate::tunnel::PortManager,
     pub auth: AuthSettings,
     /// Centralized per-task heartbeat registry used by
     /// `GET /api/diagnostics/background`. See `diagnostics::Heartbeats`.
@@ -246,6 +249,15 @@ pub struct UpdateSettingsRequest {
     pub terminal_log_bytes_per_run: usize,
     #[serde(default = "config::default_terminal_log_list_lines")]
     pub terminal_log_list_lines: usize,
+    /// localtunnel `--host` 服务器地址；留空 = lt 默认服务器。
+    #[serde(default)]
+    pub lt_host: String,
+    /// lt 域名后缀，仅供前台预览自定义子域名（`<label>.<suffix>`）。
+    #[serde(default)]
+    pub lt_domain_suffix: String,
+    /// 端口探测循环间隔（秒）。改动在下次重启后生效（探测循环已在启动时按旧值起）。
+    #[serde(default = "config::default_port_probe_interval_secs")]
+    pub port_probe_interval_secs: u64,
 }
 
 fn default_action_type() -> ActionType {
@@ -333,6 +345,20 @@ impl AppState {
         // variable is already constructed above and shared with the
         // `ActionRunManager` so a single file load reaches both readers.
         let credentials_path = paths.credentials.clone();
+        // 端口探测 / 动态域名。间隔取 settings.port_probe_interval_secs。
+        // 构造后立即拉起探测循环——它就是"卡片启动后挂的钩子"：探测到端口后
+        // 查 port_tunnels，命中 enabled 的自动起 lt；未关联则仅上报端口供展示。
+        let port_probe_interval = {
+            let cfg = config_lock.read().await;
+            cfg.settings.port_probe_interval_secs.max(1)
+        };
+        let ports = crate::tunnel::PortManager::new(
+            Arc::clone(&config_lock),
+            db.clone(),
+            action_runs.clone(),
+            pm2.clone(),
+        );
+        ports.spawn_probe_loop(port_probe_interval);
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 paths,
@@ -344,6 +370,7 @@ impl AppState {
                 pm2,
                 term_grid,
                 runs,
+                ports,
                 auth,
                 heartbeats,
                 http_client,
@@ -363,6 +390,11 @@ impl AppState {
         // 保留 `shutdown` 入口是为了让 `main::shutdown_signal` 的 future
         // 仍然是一个可 await 的位置，便于将来挂接真正必要的清理工作
         // （例如持久化最终心跳、刷新 sampler ring buffer 等）。
+        //
+        // 例外：localtunnel（`lt`）子进程是 aione 自己派生的辅助进程（不是用户
+        // 的服务），必须随 aione 一起关掉，否则会遗留孤儿进程占用子域名、
+        // 重启后重复分配。Linux 下已额外挂了 PR_SET_PDEATHSIG 兜底硬崩溃。
+        self.inner.ports.shutdown().await;
     }
 }
 
@@ -416,6 +448,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/auto-start/:target_kind/:target_id",
             axum::routing::put(set_auto_start),
+        )
+        .route("/api/port-tunnels", get(list_port_tunnels))
+        .route(
+            "/api/port-tunnels/:target_kind/:target_id/:port",
+            axum::routing::put(set_port_tunnel).delete(delete_port_tunnel),
         )
         .route("/api/action-runs", get(list_action_runs))
         .route("/api/action-runs/:id", get(get_action_run))
@@ -800,6 +837,12 @@ async fn update_settings(
         config.settings.terminal_log_list_lines = req.terminal_log_list_lines;
         config.settings.probe_retention_days = req.probe_retention_days;
         config.settings.runs_retention_days = req.runs_retention_days;
+        // localtunnel / 端口探测配置。lt_host / lt_domain_suffix 立即生效
+        //（PortManager 每次起隧道都读当前 config）；port_probe_interval_secs
+        // 改动只在下次重启后生效——探测循环已在 AppState::new 时按旧值起。
+        config.settings.lt_host = req.lt_host.trim().to_string();
+        config.settings.lt_domain_suffix = req.lt_domain_suffix.trim().to_string();
+        config.settings.port_probe_interval_secs = req.port_probe_interval_secs.max(1);
         config::save_config(&state.inner.paths.config, &config)?;
         config.settings.clone()
     };
@@ -1111,6 +1154,69 @@ async fn set_auto_start(
         .find(|entry| entry.target_kind == target_kind && entry.target_id == target_id)
         .ok_or_else(|| ApiError::not_found("auto-start entry missing"))?;
     Ok(Json(updated))
+}
+
+async fn list_port_tunnels(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::db::PortTunnel>>, ApiError> {
+    let db = state.inner.db.clone();
+    let entries =
+        tokio::task::spawn_blocking(move || db.list_all_port_tunnels()).await??;
+    Ok(Json(entries))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SetPortTunnelRequest {
+    /// 子域名标签；留空 / 省略 = 由 lt 服务器随机分配。
+    #[serde(default)]
+    subdomain: Option<String>,
+}
+
+/// 校验 target_kind：仅 "action"（含 term-grid）/ "pm2" 两类。
+fn validate_target_kind(kind: &str) -> Result<(), ApiError> {
+    if kind == crate::tunnel::TARGET_KIND_ACTION || kind == crate::tunnel::TARGET_KIND_PM2 {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(
+            "target_kind must be 'action' or 'pm2'",
+        ))
+    }
+}
+
+async fn set_port_tunnel(
+    State(state): State<AppState>,
+    Path((target_kind, target_id, port)): Path<(String, String, u16)>,
+    Json(req): Json<SetPortTunnelRequest>,
+) -> Result<Json<crate::tunnel::TunnelInfo>, ApiError> {
+    validate_target_kind(&target_kind)?;
+    // 同步等待 lt 分配好公网域名再返回，前端拿到 url 立即展示。
+    let info = state
+        .inner
+        .ports
+        .set_tunnel_wait(&target_kind, &target_id, port, req.subdomain)
+        .await?;
+    // lt 未安装 / spawn 失败 / 超时：回 4xx 让前端 toast 出明确原因（含安装指引）。
+    if info.status == crate::tunnel::TunnelStatus::Error {
+        return Err(ApiError::bad_request(
+            info.error.as_deref().unwrap_or("分配动态域名失败"),
+        ));
+    }
+    Ok(Json(info))
+}
+
+async fn delete_port_tunnel(
+    State(state): State<AppState>,
+    Path((target_kind, target_id, port)): Path<(String, String, u16)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    validate_target_kind(&target_kind)?;
+    state
+        .inner
+        .ports
+        .remove_tunnel(&target_kind, &target_id, port)
+        .await?;
+    // 返回 JSON 而非 204：前端共享的 `api()` helper 总是对响应体做 json()
+    // 解析，空 body 会抛错。
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn run_term_grid_action(
