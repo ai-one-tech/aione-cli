@@ -10,6 +10,7 @@ import { ToastStack } from './components/ToastStack'
 import type { ToastMessage } from './types'
 import { pushToast, subscribeToToasts } from './lib/toast'
 import { Button } from './components/ui/button'
+import { Badge } from './components/ui/badge'
 import { RealtimeStatusIndicator } from './components/RealtimeStatusIndicator'
 import { Input } from './components/ui/input'
 import { TabsList, TabsTrigger } from './components/ui/tabs'
@@ -58,7 +59,15 @@ import {
   runsScopeForPanel,
   termGridActionsQueryKey,
   type RunsScope,
-} from './lib/queryScopes' 
+} from './lib/queryScopes'
+import {
+  loadFilterCache,
+  saveFilterCache,
+  getCachedFilters,
+  updateCachedFilters,
+  removeTermGridFromCache,
+  type FilterCache,
+} from './lib/filterCache' 
 import type {
   ActionDefinition,
   ActionFormState,
@@ -90,11 +99,12 @@ const probePageSize = 100
 const defaultTerminalLogLines = 100
 const activePanelStorageKey = 'aione-cli-active-panel'
 const panelScrollPositionsStorageKey = 'aione-cli-panel-scroll-positions'
+const lastTermGridIdStorageKey = 'aione-cli-last-termgrid-id'
 
 function savedActivePanel(): ActivePanel {
   if (typeof window === 'undefined') return 'actions'
 
-  const saved = localStorage.getItem(activePanelStorageKey)
+  const saved = localStorage.getItem(activePanelStorageKey) || localStorage.getItem('aione:active-panel')
   if (
     saved === 'actions' ||
     saved === 'pm2' ||
@@ -714,38 +724,56 @@ export function App() {
     const names = Array.from(new Set(activeTermGridActions.map((action) => groupName(action.group)))).sort()
     return names.length ? names : ['default']
   }, [activeTermGridActions])
-  const [selectedGroups, setSelectedGroups] = useState<string[]>([])
-  // 仅当前面板所需的 runs：actions tab 时按当前选中分组过滤；term-grid
+  const [filterCache, setFilterCache] = useState<FilterCache>(() => loadFilterCache())
+
+  useEffect(() => {
+    saveFilterCache(filterCache)
+  }, [filterCache])
+
+  const actionsFilter = useMemo(
+    () => getCachedFilters(filterCache, 'actions', ''),
+    [filterCache],
+  )
+  const actionsSelectedGroups = actionsFilter.groups
+  const actionsSelectedStatuses = actionsFilter.statuses as ActionStatusFilter[]
+
+  const pm2Filter = useMemo(
+    () => getCachedFilters(filterCache, 'pm2', ''),
+    [filterCache],
+  )
+  const selectedPm2Namespaces = pm2Filter.groups
+  const selectedPm2Statuses = pm2Filter.statuses
+
+  const activeTermGridFileKey = activeTermGridLink?.path || activeTermGridLinkId || ''
+  const termGridFilter = useMemo(
+    () => getCachedFilters(filterCache, 'termgrid', activeTermGridFileKey, activeTermGridLinkId ?? undefined),
+    [filterCache, activeTermGridFileKey, activeTermGridLinkId],
+  )
+  const currentTermGridSelectedGroups = termGridFilter.groups
+  const currentTermGridSelectedStatuses = termGridFilter.statuses as ActionStatusFilter[]
+
+  // 仅当前面板所需的 runs：actions tab 时按当前快捷指令选中分组过滤；term-grid
   // tab 时按当前 link 过滤。WebSocket 仍持续推全量作为兜底。
   // - runsScopeIds 派生出当前面板"应包含哪些 command_id"，排序后作
   //   为 queryKey 的一部分；scope / 选中分组 / link 内 actions 列表任一
   //   变化都会触发 refetch，符合"按分组 / link 拉取"的语义。
   // - 首次进入 term-grid 时，termGridActionsQuery 还没返回，ids 为空；
   //   用 enabled 阻止空查询，请求暂不发，等 actions 数据到位。
-  // 用户勾选/取消分组时会同步更新 selectedGroups；为了避免连续点击
-  // 触发 N 次重发，把 selectedGroups 用 useDeferredValue 包裹。React
-  // 会在高优先级渲染结束（filter 勾选 UI 立即响应）后再用这个低
-  // 优先级值去重算 runsQueryKey → runs fetch 自动合并到一批。
-  // 用户勾选/取消分组时会同步更新 selectedGroups；用 useDeferredValue
-  // 包裹后，React 会在高优先级渲染结束（filter 勾选 UI 立即响应）后
-  // 再用这个低优先级值去重算 runsQueryKey，连续点击不会再发 N 次
-  // 请求。term-grid 切 link 是低频动作（一次切一个），仍走即时 fetch，
-  // 避免 UI 切换后短暂显示旧 link 数据。
-  const deferredSelectedGroups = useDeferredValue(selectedGroups)
+  const deferredActionsSelectedGroups = useDeferredValue(actionsSelectedGroups)
   const runsScopeIds = useMemo<string[]>(() => {
     if (runsScope === 'actions') {
       // 选中分组为空 -> "全部分组" -> 拉所有 actions 的 id；
       // 选中具体分组 -> 仅传这些分组的 action id。
-      if (deferredSelectedGroups.length === 0) return actions.map((a) => a.id)
+      if (deferredActionsSelectedGroups.length === 0) return actions.map((a) => a.id)
       return actions
-        .filter((action) => deferredSelectedGroups.includes(groupName(action.group)))
+        .filter((action) => deferredActionsSelectedGroups.includes(groupName(action.group)))
         .map((a) => a.id)
     }
     if (runsScope.startsWith('term-grid:')) {
       return (termGridActionsQuery.data ?? []).map((a) => a.id)
     }
     return []
-  }, [runsScope, deferredSelectedGroups, actions, termGridActionsQuery.data])
+  }, [runsScope, deferredActionsSelectedGroups, actions, termGridActionsQuery.data])
   const runsQueryKeyValue = useMemo(
     () => [...runsQueryKey(runsScope), ...runsScopeIds.slice().sort()],
     [runsScope, runsScopeIds],
@@ -820,7 +848,6 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在 activePanel
     // 字符串变化时触发;queryClient / runsQueryKeyValue 是稳定引用,忽略即可。
   }, [activePanel, queryClient, runsQueryKeyValue])
-  const [selectedStatuses, setSelectedStatuses] = useState<ActionStatusFilter[]>([])
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null)
   const [editingAction, setEditingAction] = useState<ActionDefinition | null>(null)
@@ -830,8 +857,6 @@ export function App() {
   const [linkingTermGrid, setLinkingTermGrid] = useState(false)
   const [deletingTermGridLink, setDeletingTermGridLink] = useState<TermGridLink | null>(null)
   const [deletingPm2, setDeletingPm2] = useState<Pm2Process | null>(null)
-  const [selectedPm2Statuses, setSelectedPm2Statuses] = useState<string[]>([])
-  const [selectedPm2Namespaces, setSelectedPm2Namespaces] = useState<string[]>([])
   const [expandedPm2Process, setExpandedPm2Process] = useState<Pm2Process | null>(null)
   const [pm2LogsByProcess, setPm2LogsByProcess] = useState<Record<number, Pm2LogEvent[]>>({})
   const [pm2Form, setPm2Form] = useState<Pm2FormState>(emptyPm2Form)
@@ -881,11 +906,17 @@ export function App() {
     setActivePanel(panel)
   }
 
-  const lastTermGridId = useRef<string | null>(termGridLinkId(activePanel))
+  const lastTermGridId = useRef<string | null>(
+    termGridLinkId(activePanel) ||
+      (typeof window !== 'undefined' ? localStorage.getItem(lastTermGridIdStorageKey) : null),
+  )
 
   useEffect(() => {
     const id = termGridLinkId(activePanel)
-    if (id) lastTermGridId.current = id
+    if (id) {
+      lastTermGridId.current = id
+      localStorage.setItem(lastTermGridIdStorageKey, id)
+    }
   }, [activePanel])
 
   function selectTermGridModule() {
@@ -958,13 +989,6 @@ export function App() {
     pushToast(tone, message)
   }
 
-  useEffect(() => {
-    setSelectedGroups((current) => {
-      const availableGroups = activePanel.startsWith('term-grid:') ? termGridGroups : groups
-      const next = current.filter((group) => availableGroups.includes(group))
-      return next.length === current.length ? current : next
-    })
-  }, [activePanel, groups, termGridGroups])
 
   const createMutation = useMutation({
     mutationFn: (payload: ReturnType<typeof actionPayload>) =>
@@ -972,7 +996,12 @@ export function App() {
     onSuccess: (action) => {
       setEditingAction(null)
       const nextGroup = groupName(action.group)
-      setSelectedGroups((current) => (current.length && !current.includes(nextGroup) ? [...current, nextGroup] : current))
+      setFilterCache((current) =>
+        updateCachedFilters(current, 'actions', '', (prev) => ({
+          ...prev,
+          groups: prev.groups.length && !prev.groups.includes(nextGroup) ? [...prev.groups, nextGroup] : prev.groups,
+        })),
+      )
       queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
     },
     onError: (err) => setError(err instanceof Error ? err.message : t('action.createFailed')),
@@ -984,7 +1013,12 @@ export function App() {
     onSuccess: (action) => {
       setEditingAction(null)
       const nextGroup = groupName(action.group)
-      setSelectedGroups((current) => (current.length && !current.includes(nextGroup) ? [...current, nextGroup] : current))
+      setFilterCache((current) =>
+        updateCachedFilters(current, 'actions', '', (prev) => ({
+          ...prev,
+          groups: prev.groups.length && !prev.groups.includes(nextGroup) ? [...prev.groups, nextGroup] : prev.groups,
+        })),
+      )
       queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
     },
     onError: (err) => setError(err instanceof Error ? err.message : t('action.updateFailed')),
@@ -1109,8 +1143,11 @@ export function App() {
       setPm2Form(emptyPm2Form)
       const namespace = payload.namespace
       if (namespace) {
-        setSelectedPm2Namespaces((current) =>
-          current.length && !current.includes(namespace) ? [...current, namespace] : current,
+        setFilterCache((current) =>
+          updateCachedFilters(current, 'pm2', '', (prev) => ({
+            ...prev,
+            groups: prev.groups.length && !prev.groups.includes(namespace) ? [...prev.groups, namespace] : prev.groups,
+          })),
         )
       }
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
@@ -1133,10 +1170,9 @@ export function App() {
 
   const deleteTermGridLinkMutation = useMutation({
     mutationFn: (id: string) => api(`/api/term-grid/links/${id}`, { method: 'DELETE' }),
-    onSuccess: () => {
+    onSuccess: (_, deletedId) => {
       setDeletingTermGridLink(null)
-      setSelectedGroups([])
-      setSelectedStatuses([])
+      setFilterCache((current) => removeTermGridFromCache(current, deletedId, deletingTermGridLink?.path))
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
       queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
@@ -1299,12 +1335,6 @@ export function App() {
     () => Array.from(new Set(pm2Processes.map((process) => process.namespace || 'default'))).sort(),
     [pm2Processes],
   )
-  useEffect(() => {
-    setSelectedPm2Namespaces((current) => {
-      const next = current.filter((namespace) => pm2Namespaces.includes(namespace))
-      return next.length === current.length ? current : next
-    })
-  }, [pm2Namespaces])
   const probeApps = useMemo(() => Array.from(new Set(probeEvents.map((event) => event.app_id))).sort(), [probeEvents])
   const probeLevels = useMemo(
     () => Array.from(new Set(probeEvents.map((event) => event.level || 'unknown'))).sort(),
@@ -1327,8 +1357,8 @@ export function App() {
   const visibleActions = actions.filter((action) => {
     const group = groupName(action.group)
     const status = latestRun(action.id)?.status ?? 'not_run'
-    const groupMatches = !selectedGroups.length || selectedGroups.includes(group)
-    const statusMatches = !selectedStatuses.length || selectedStatuses.includes(status)
+    const groupMatches = !actionsSelectedGroups.length || actionsSelectedGroups.includes(group)
+    const statusMatches = !actionsSelectedStatuses.length || actionsSelectedStatuses.includes(status)
     return groupMatches && statusMatches && actionMatchesSearch(action, normalizedSearchQuery)
   })
 
@@ -1341,8 +1371,8 @@ export function App() {
   const visibleTermGridActions = activeTermGridActions.filter((action) => {
     const group = groupName(action.group)
     const status = latestRun(action.id)?.status ?? 'not_run'
-    const groupMatches = !selectedGroups.length || selectedGroups.includes(group)
-    const statusMatches = !selectedStatuses.length || selectedStatuses.includes(status)
+    const groupMatches = !currentTermGridSelectedGroups.length || currentTermGridSelectedGroups.includes(group)
+    const statusMatches = !currentTermGridSelectedStatuses.length || currentTermGridSelectedStatuses.includes(status)
     return groupMatches && statusMatches && actionMatchesSearch(action, normalizedSearchQuery)
   })
   const visibleProbeEvents = probeEvents.filter((event) => {
@@ -1437,21 +1467,139 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pm2LogScrollKey])
 
-  function toggleGroup(group: string) {
-    setSelectedGroups((current) => (current.includes(group) ? current.filter((item) => item !== group) : [...current, group]))
+  function toggleActionsGroup(group: string) {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'actions', '', (prev) => ({
+        ...prev,
+        groups: prev.groups.includes(group) ? prev.groups.filter((item) => item !== group) : [...prev.groups, group],
+      })),
+    )
   }
 
-  function toggleStatus(status: ActionStatusFilter) {
-    setSelectedStatuses((current) => (current.includes(status) ? current.filter((item) => item !== status) : [...current, status]))
+  function clearActionsGroups() {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'actions', '', (prev) => ({
+        ...prev,
+        groups: [],
+      })),
+    )
+  }
+
+  function toggleActionsStatus(status: ActionStatusFilter) {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'actions', '', (prev) => ({
+        ...prev,
+        statuses: prev.statuses.includes(status) ? prev.statuses.filter((item) => item !== status) : [...prev.statuses, status],
+      })),
+    )
+  }
+
+  function clearActionsStatuses() {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'actions', '', (prev) => ({
+        ...prev,
+        statuses: [],
+      })),
+    )
   }
 
   function togglePm2Status(status: string) {
-    setSelectedPm2Statuses((current) => (current.includes(status) ? current.filter((item) => item !== status) : [...current, status]))
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'pm2', '', (prev) => ({
+        ...prev,
+        statuses: prev.statuses.includes(status) ? prev.statuses.filter((item) => item !== status) : [...prev.statuses, status],
+      })),
+    )
+  }
+
+  function clearPm2Statuses() {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'pm2', '', (prev) => ({
+        ...prev,
+        statuses: [],
+      })),
+    )
   }
 
   function togglePm2Namespace(namespace: string) {
-    setSelectedPm2Namespaces((current) =>
-      current.includes(namespace) ? current.filter((item) => item !== namespace) : [...current, namespace],
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'pm2', '', (prev) => ({
+        ...prev,
+        groups: prev.groups.includes(namespace) ? prev.groups.filter((item) => item !== namespace) : [...prev.groups, namespace],
+      })),
+    )
+  }
+
+  function clearPm2Namespaces() {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'pm2', '', (prev) => ({
+        ...prev,
+        groups: [],
+      })),
+    )
+  }
+
+  function toggleTermGridGroup(group: string) {
+    if (!activeTermGridLinkId && !activeTermGridLink?.path) return
+    setFilterCache((current) =>
+      updateCachedFilters(
+        current,
+        'termgrid',
+        activeTermGridFileKey,
+        (prev) => ({
+          ...prev,
+          groups: prev.groups.includes(group) ? prev.groups.filter((item) => item !== group) : [...prev.groups, group],
+        }),
+        { linkId: activeTermGridLinkId ?? undefined, file: activeTermGridLink?.path },
+      ),
+    )
+  }
+
+  function clearTermGridGroups() {
+    if (!activeTermGridLinkId && !activeTermGridLink?.path) return
+    setFilterCache((current) =>
+      updateCachedFilters(
+        current,
+        'termgrid',
+        activeTermGridFileKey,
+        (prev) => ({
+          ...prev,
+          groups: [],
+        }),
+        { linkId: activeTermGridLinkId ?? undefined, file: activeTermGridLink?.path },
+      ),
+    )
+  }
+
+  function toggleTermGridStatus(status: ActionStatusFilter) {
+    if (!activeTermGridLinkId && !activeTermGridLink?.path) return
+    setFilterCache((current) =>
+      updateCachedFilters(
+        current,
+        'termgrid',
+        activeTermGridFileKey,
+        (prev) => ({
+          ...prev,
+          statuses: prev.statuses.includes(status) ? prev.statuses.filter((item) => item !== status) : [...prev.statuses, status],
+        }),
+        { linkId: activeTermGridLinkId ?? undefined, file: activeTermGridLink?.path },
+      ),
+    )
+  }
+
+  function clearTermGridStatuses() {
+    if (!activeTermGridLinkId && !activeTermGridLink?.path) return
+    setFilterCache((current) =>
+      updateCachedFilters(
+        current,
+        'termgrid',
+        activeTermGridFileKey,
+        (prev) => ({
+          ...prev,
+          statuses: [],
+        }),
+        { linkId: activeTermGridLinkId ?? undefined, file: activeTermGridLink?.path },
+      ),
     )
   }
 
@@ -1475,7 +1623,7 @@ export function App() {
 
   function openCreate() {
     setError(null)
-    const group = selectedGroups[0] ?? 'default'
+    const group = actionsSelectedGroups[0] ?? 'default'
     setEditingAction({ id: '', name: '', group, env: {}, command: '' })
     setForm({ ...emptyForm, group })
   }
@@ -1703,7 +1851,20 @@ export function App() {
               <LockKeyhole className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-sm font-medium text-primary">Aione CLI</p>
+              <div className="flex items-center gap-2">
+                <p className="text-sm font-medium text-primary">Aione CLI</p>
+                {authQuery.data?.version && (
+                  <Badge
+                    tone="default"
+                    className="h-5 px-1.5 text-[11px] font-mono text-muted-foreground"
+                    title={t('app.serverVersion', { version: authQuery.data.version })}
+                  >
+                    {authQuery.data.version.startsWith('v')
+                      ? authQuery.data.version
+                      : `v${authQuery.data.version}`}
+                  </Badge>
+                )}
+              </div>
               <h1 className="text-xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
             </div>
           </div>
@@ -1734,7 +1895,20 @@ export function App() {
         <header className="sticky top-0 z-20 border-b bg-background">
           <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-3 px-4 pb-4 pt-5">
             <div className="flex-shrink-0">
-              <p className="text-sm font-medium text-primary">Aione CLI</p>
+              <div className="flex items-center gap-2">
+                <p className="text-sm font-medium text-primary">Aione CLI</p>
+                {authQuery.data?.version && (
+                  <Badge
+                    tone="default"
+                    className="h-5 px-1.5 text-[11px] font-mono text-muted-foreground"
+                    title={t('app.serverVersion', { version: authQuery.data.version })}
+                  >
+                    {authQuery.data.version.startsWith('v')
+                      ? authQuery.data.version
+                      : `v${authQuery.data.version}`}
+                  </Badge>
+                )}
+              </div>
               <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
             </div>
           <TabsList className="flex-1 justify-center">
@@ -1813,8 +1987,8 @@ export function App() {
             actions={actions}
             visibleActions={visibleActions}
             groups={groups}
-            selectedGroups={selectedGroups}
-            selectedStatuses={selectedStatuses}
+            selectedGroups={actionsSelectedGroups}
+            selectedStatuses={actionsSelectedStatuses}
             actionsLoadFailed={actionsQuery.isError}
             autoStartSet={autoStartSet}
             logRefs={logRefs}
@@ -1834,10 +2008,10 @@ export function App() {
               />
             }
             onOpenCreate={openCreate}
-            onToggleGroup={toggleGroup}
-            onClearGroups={() => setSelectedGroups([])}
-            onToggleStatus={toggleStatus}
-            onClearStatuses={() => setSelectedStatuses([])}
+            onToggleGroup={toggleActionsGroup}
+            onClearGroups={clearActionsGroups}
+            onToggleStatus={toggleActionsStatus}
+            onClearStatuses={clearActionsStatuses}
             onSelectAction={(action, run) => {
               setSelectedActionId(action.id)
               if (run) setSelectedRunId(run.id)
@@ -1886,9 +2060,9 @@ export function App() {
             onSave={() => savePm2Mutation.mutate()}
             onOpenCreate={openCreatePm2}
             onToggleStatus={togglePm2Status}
-            onClearStatuses={() => setSelectedPm2Statuses([])}
+            onClearStatuses={clearPm2Statuses}
             onToggleNamespace={togglePm2Namespace}
-            onClearNamespaces={() => setSelectedPm2Namespaces([])}
+            onClearNamespaces={clearPm2Namespaces}
             onAction={(id, action) => pm2ActionMutation.mutate({ id, action })}
             onDelete={(process) => {
               setError(null)
@@ -1943,8 +2117,8 @@ export function App() {
             runs={runs}
             visibleActions={visibleTermGridActions}
             groups={termGridGroups}
-            selectedGroups={selectedGroups}
-            selectedStatuses={selectedStatuses}
+            selectedGroups={currentTermGridSelectedGroups}
+            selectedStatuses={currentTermGridSelectedStatuses}
             actionsLoadFailed={termGridActionsQuery.isError}
             autoStartSet={autoStartSet}
             onAutoStartSaved={handleAutoStartSaved}
@@ -1954,10 +2128,10 @@ export function App() {
             logLineLimit={terminalLogLines}
             latestRun={latestRun}
             onOpenCreate={openLinkTermGrid}
-            onToggleGroup={toggleGroup}
-            onClearGroups={() => setSelectedGroups([])}
-            onToggleStatus={toggleStatus}
-            onClearStatuses={() => setSelectedStatuses([])}
+            onToggleGroup={toggleTermGridGroup}
+            onClearGroups={clearTermGridGroups}
+            onToggleStatus={toggleTermGridStatus}
+            onClearStatuses={clearTermGridStatuses}
             onSelectAction={(action, run) => {
               setSelectedActionId(action.id)
               if (run) setSelectedRunId(run.id)

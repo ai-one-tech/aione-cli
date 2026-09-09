@@ -247,6 +247,19 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     setRoles((prev) => (prev.length === 0 ? configs.map((c) => c.role) : prev))
   }, [open, configs])
 
+  // credentials 加载后默认勾选所有目标用户 (与 roles 默认全选对称)。
+  //
+  // 同样的函数式更新理由: 与本组件顶部的「打开时重置」effect 在同一次 commit
+  // 中先后执行 —— 重新打开 dialog 时闭包里的 selectedUsers 还是上一次会话
+  // 遗留的非空数组, 若直接读闭包值会跳过默认全选; 随后重置 effect 的
+  // setSelectedUsers([]) 生效, 而 credentials 引用未变 (react-query 结构共享)
+  // 使本 effect 不再触发, 目标用户永远卡在空数组。函数式更新拿到的 prev 是
+  // React 更新队列里排在前面的 setSelectedUsers([]) 之后的值, 时序天然正确。
+  useEffect(() => {
+    if (!open || credentials.length === 0) return
+    setSelectedUsers((prev) => (prev.length === 0 ? credentials.map((c) => c.username) : prev))
+  }, [open, credentials])
+
   // 切换 provider 后, 待新 provider 的模型列表加载完成, 对「默认模型」+ 各
   // 角色映射做**保留式裁剪**:仍存在于新 provider 的模型保留, 不存在的清空
   // (需求②)。只在 modelsQuery.isSuccess 后运行 —— 加载中 models 为空, 若此时

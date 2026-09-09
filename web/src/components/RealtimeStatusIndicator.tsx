@@ -260,6 +260,8 @@ function topicLabel(topic: RealtimeTopic, t: Translations): string {
       return t.realtime.termGridActions
     case 'probe_events':
       return t.realtime.probeEvents
+    default:
+      return topic
   }
 }
 

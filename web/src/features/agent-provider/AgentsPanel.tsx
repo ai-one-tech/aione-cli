@@ -12,6 +12,7 @@ import { AgentSettingsDialog } from './AgentSettingsDialog'
 import { InstallationDialog } from './InstallationDialog'
 import { Button } from '../../components/ui/button'
 import { useI18n } from '../../i18n'
+import { pushToast } from '../../lib/toast'
 import type { Agent, Installation } from './types'
 
 export function AgentsPanel() {
@@ -46,6 +47,31 @@ export function AgentsPanel() {
     upgradeMut.variables,
     agents,
   ])
+
+  const handleCloseInstall = (finalStatus?: string | null) => {
+    setOpenInstall(null)
+    if (finalStatus === 'success') {
+      refreshMut.mutate()
+    }
+  }
+
+  const handleRetry = () => {
+    if (!openInstall) return
+    const agentId = openInstall.agent.id
+    if (openInstall.installation.kind === 'upgrade') {
+      upgradeMut.mutate(agentId, {
+        onError: (err) => {
+          pushToast('error', err instanceof Error ? err.message : String(err))
+        },
+      })
+    } else {
+      installMut.mutate(agentId, {
+        onError: (err) => {
+          pushToast('error', err instanceof Error ? err.message : String(err))
+        },
+      })
+    }
+  }
 
   return (
     <section className="space-y-3">
@@ -86,7 +112,9 @@ export function AgentsPanel() {
         open={openInstall !== null}
         agent={openInstall?.agent ?? null}
         installation={openInstall?.installation ?? null}
-        onClose={() => setOpenInstall(null)}
+        onClose={handleCloseInstall}
+        onRetry={handleRetry}
+        retryPending={installMut.isPending || upgradeMut.isPending}
       />
       <AgentSettingsDialog
         open={settingsFor !== null}

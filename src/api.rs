@@ -97,6 +97,7 @@ pub struct LoginRequest {
 pub struct AuthStatusResponse {
     enabled: bool,
     authenticated: bool,
+    version: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -586,6 +587,7 @@ async fn auth_status(
         enabled: state.inner.auth.enabled,
         authenticated: !state.inner.auth.enabled
             || request_is_authenticated(&state, &headers, None),
+        version: env!("CARGO_PKG_VERSION"),
     })
 }
 
@@ -597,6 +599,7 @@ async fn auth_login(
         return Ok(Json(AuthStatusResponse {
             enabled: false,
             authenticated: true,
+            version: env!("CARGO_PKG_VERSION"),
         })
         .into_response());
     }
@@ -612,6 +615,7 @@ async fn auth_login(
         Json(AuthStatusResponse {
             enabled: true,
             authenticated: true,
+            version: env!("CARGO_PKG_VERSION"),
         }),
     )
         .into_response())
@@ -624,6 +628,7 @@ async fn auth_logout(State(state): State<AppState>) -> Response {
         Json(AuthStatusResponse {
             enabled: state.inner.auth.enabled,
             authenticated: false,
+            version: env!("CARGO_PKG_VERSION"),
         }),
     )
         .into_response()
@@ -800,6 +805,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let config = state.inner.config.read().await;
     Json(json!({
         "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
         "config": state.inner.paths.config,
         "database": state.inner.paths.database,
         "commands": config.commands.len()

@@ -6,7 +6,6 @@
 use crate::action::ActionRunStatus;
 use crate::agent_provider;
 use crate::api::AppState;
-use crate::db::Database;
 use axum::{
     extract::{Path, State},
     response::sse::{Event, KeepAlive, Sse},
@@ -872,13 +871,19 @@ async fn stream_installation_logs(
             Ok(None) => "running".to_string(),
             Err(_) => "running".to_string(),
         };
-        // 终态时做一次 binary --version 校验，避免 install 命令是空跑/伪退出
-        let initial_status = verify_installation(&db, &installation.agent_id, &initial_status);
+        // 终态时做一次版本校验：install 探测 binary 是否可用，upgrade 还要判断
+        // 版本有没有真的推进（避免「shell 退出 0 就报升级成功但版本没动」）。
+        let (initial_status, initial_error) = agent_provider::installations::verify_terminal_status_with_reason(
+            &db,
+            &installation_id_for_stream,
+            &initial_status,
+        );
         yield Ok::<_, axum::Error>(Event::default()
             .event("snapshot")
             .data(serde_json::json!({
                 "slice": initial_slice,
                 "status": initial_status,
+                "error": initial_error,
             }).to_string()));
 
         let mut last_total = initial_slice.total_lines;
@@ -911,13 +916,43 @@ async fn stream_installation_logs(
                     }
 
                     if let Some(new_status) = evt.status {
-                        let new_status_str =
-                            verify_installation(&db, &installation.agent_id, status_to_ap_status(&new_status));
+                        let (new_status_str, new_error) = agent_provider::installations::verify_terminal_status_with_reason(
+                            &db,
+                            &installation_id_for_stream,
+                            status_to_ap_status(&new_status),
+                        );
                         if new_status_str != current_status {
+                            // 终态前把最后几行日志补抓齐再关流：日志按 ≤1s 合并
+                            // 落库，终态事件常先于 npm 的最后一行（changed / 报错）
+                            // flush 到 SQLite就到达，否则弹窗只剩 profile echo。
+                            if is_ap_status_terminal(&new_status_str) {
+                                let mut idle = 0u8;
+                                for _ in 0..15 {
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                    match db.load_run_logs(&action_run_id, None, 5000) {
+                                        Ok(slice) if slice.total_lines > last_total => {
+                                            yield Ok::<_, axum::Error>(Event::default()
+                                                .event("log")
+                                                .data(serde_json::json!({"slice": slice}).to_string()));
+                                            last_total = slice.total_lines;
+                                            idle = 0;
+                                        }
+                                        _ => {
+                                            idle += 1;
+                                            if idle >= 3 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             current_status = new_status_str.clone();
                             yield Ok::<_, axum::Error>(Event::default()
                                 .event("status")
-                                .data(serde_json::json!({"status": current_status}).to_string()));
+                                .data(serde_json::json!({
+                                    "status": current_status,
+                                    "error": new_error,
+                                }).to_string()));
                             if is_ap_status_terminal(&current_status) {
                                 let _ = agent_provider::installations::mark_finished(
                                     &db,
@@ -940,16 +975,41 @@ async fn stream_installation_logs(
                     // didn't come through as broadcast events (e.g.
                     // service restart / cleaned buses).
                     if let Ok(Some(record)) = db.get_run(&action_run_id) {
-                        let new_status = verify_installation(
+                        let (new_status, new_error) = agent_provider::installations::verify_terminal_status_with_reason(
                             &db,
-                            &installation.agent_id,
+                            &installation_id_for_stream,
                             status_to_ap_status(&status_from_state(&record.state)),
                         );
                         if new_status != current_status {
+                            // 关流前补抓最后几行日志（同广播分支说明）。
+                            if is_ap_status_terminal(&new_status) {
+                                let mut idle = 0u8;
+                                for _ in 0..15 {
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                    match db.load_run_logs(&action_run_id, None, 5000) {
+                                        Ok(slice) if slice.total_lines > last_total => {
+                                            yield Ok::<_, axum::Error>(Event::default()
+                                                .event("log")
+                                                .data(serde_json::json!({"slice": slice}).to_string()));
+                                            last_total = slice.total_lines;
+                                            idle = 0;
+                                        }
+                                        _ => {
+                                            idle += 1;
+                                            if idle >= 3 {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             current_status = new_status.clone();
                             yield Ok::<_, axum::Error>(Event::default()
                                 .event("status")
-                                .data(serde_json::json!({"status": current_status}).to_string()));
+                                .data(serde_json::json!({
+                                    "status": current_status,
+                                    "error": new_error,
+                                }).to_string()));
                             if is_ap_status_terminal(&current_status) {
                                 let _ = agent_provider::installations::mark_finished(
                                     &db,
@@ -1000,58 +1060,4 @@ fn status_from_state(state: &str) -> ActionRunStatus {
 
 fn is_ap_status_terminal(s: &str) -> bool {
     matches!(s, "success" | "failed" | "stopped")
-}
-
-/// 进程退出成功 (`Exited` → "success") 时, 探测一下 binary 确认真实可执行，
-/// 并把探测到的真实 version 同步到 `ap_agents.installed_version`。
-///
-/// 返回值就是要推给前端的 status: 探测成功保留 "success"；探测失败降级为 "failed"，
-/// 并把 DB 里的 `installed_version` 清空（避免「已安装：X.Y.Z」+ 实际 binary 不可用
-/// 的僵尸状态）。非 success 的 raw_status（如 install 进程真失败退出）原样返回，
-/// 不动 `installed_version`（保留上次值，failed install 不该擦掉旧版本记录）。
-///
-/// 对于找不到 spec 的 agent (例如用户自定义 agent), 或者非 success 状态, 原样返回
-/// 也不写库（custom agent 没有 builtin spec，verify_installation 不适用）。
-fn verify_installation(db: &Database, agent_id: &str, raw_status: &str) -> String {
-    if raw_status != "success" {
-        return raw_status.to_string();
-    }
-    let Some(spec) = agent_provider::agents::spec_for(agent_id) else {
-        return raw_status.to_string();
-    };
-    // 内置 agent 的 version_arg 当前统一是 "--version" (见 sync_registry_to_db);
-    // 后续如果 spec 加了 version_arg 字段, 改成 spec.version_arg 即可
-    match agent_provider::agents::probe_version(spec.binary_name, "--version") {
-        Some(version) => {
-            if let Err(e) =
-                agent_provider::agents::persist_installed_version(db, agent_id, Some(&version))
-            {
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    error = %e,
-                    "verify_installation: persist installed_version failed"
-                );
-            }
-            raw_status.to_string()
-        }
-        None => {
-            tracing::warn!(
-                agent_id = %agent_id,
-                binary = %spec.binary_name,
-                "install 进程退出 0 但 binary --version 探测失败, 标记为 failed"
-            );
-            // 探测不到时清空 DB 里的 installed_version，让前端立刻回到「未安装」
-            // 状态，而不是继续显示上次的版本号（实际 binary 此刻不可用）。
-            if let Err(e) =
-                agent_provider::agents::persist_installed_version(db, agent_id, None)
-            {
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    error = %e,
-                    "verify_installation: clear installed_version failed"
-                );
-            }
-            "failed".to_string()
-        }
-    }
 }

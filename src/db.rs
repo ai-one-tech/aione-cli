@@ -343,7 +343,10 @@ create table if not exists ap_installations (
     action_run_id text,
     status text not null,
     started_at text not null,
-    finished_at text
+    finished_at text,
+    -- 触发 install/upgrade 前的 installed_version 快照；终态用来判断 upgrade
+    -- 是否真的把版本推上去（老库由 ensure_ap_installations_prev_version_column ALTER 补齐）。
+    prev_version text
 );
 -- list_installations(db, agent_id) 按 agent_id 过滤时用得到。
 create index if not exists idx_ap_installations_agent on ap_installations(agent_id);
@@ -603,6 +606,10 @@ impl Database {
         // latest_version_checked_at / latest_version_error / upgrade_available）。
         // 老库走 ALTER + DEFAULT 0 平滑升级；老行 upgrade_available 由 default 0 回填。
         self.ensure_ap_agents_version_columns(&conn)?;
+        // `ap_installations.prev_version`：install/upgrade 触发前把 ap_agents
+        // 里那一刻的 installed_version 快照进来，终态时用它判断 upgrade 到底
+        // 有没有把版本推上去（升级成败不再只看 shell 退出码）。老库走 ALTER。
+        self.ensure_ap_installations_prev_version_column(&conn)?;
         // 4 个官方 provider 一次性 seed 到 ap_providers；DB 是 providers 的
         // 单一来源，list_providers 不再注入虚拟行。幂等 upsert 只覆盖元数据
         // 列，保留用户对官方行的 base_url / api_key / notes 编辑。
@@ -783,6 +790,30 @@ impl Database {
             "select count(*) > 0 from pragma_table_info(\'ap_config_backups\') where name = ?1",
             [name], |r| r.get(0))?;
         if !exists { conn.execute(&format!("alter table ap_config_backups add column {name} {definition}"), [])?; }
+        Ok(())
+    }
+
+    /// 升级成败版本校验：给 `ap_installations` 加 `prev_version` 列，存下触发
+    /// install/upgrade 前那一刻的 installed_version。终态校验时对比它与重新
+    /// 探测到的版本，判断 upgrade 是否真的推进了版本。老行为 NULL（无快照，
+    /// 校验回落到"是否已达 latest"）。
+    fn ensure_ap_installations_prev_version_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_installations)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "prev_version" {
+                return Ok(());
+            }
+        }
+        if let Err(err) =
+            conn.execute("alter table ap_installations add column prev_version text", [])
+        {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_installations ADD COLUMN prev_version failed; \
+                 upgrade version-verification will fall back to latest-only check"
+            );
+        }
         Ok(())
     }
 

@@ -170,12 +170,19 @@
     },
     "installations": {
       "title": "Installation Logs",
+      "installTitle": "Install",
+      "upgradeTitle": "Upgrade",
+      "installFailed": "Installation failed",
+      "upgradeFailed": "Upgrade failed",
+      "installFailedDefault": "Installation did not succeed. Please check the terminal log above.",
+      "upgradeFailedDefault": "Upgrade did not succeed. Please check the terminal log above.",
       "status": {
         "running": "Installing",
         "success": "Installation succeeded",
         "failed": "Installation failed",
         "stopped": "Stopped"
       },
+      "retry": "Retry",
       "stop": "Stop Installation",
       "cancel": "Cancel",
       "close": "Close",
@@ -332,7 +339,8 @@
     "toolsIntegrate": "Integrate",
     "toolsIntegrateHint": "Open the Coding Tools integration guide",
     "skills": "Skills",
-    "skillsHint": "Open the Skills install & usage guide for aione-cli"
+    "skillsHint": "Open the Skills install & usage guide for aione-cli",
+    "serverVersion": "Server version {version}"
   },
   "auth": {
     "token": "Auth token",

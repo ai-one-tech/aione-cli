@@ -37,6 +37,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 export type AuthStatus = {
   enabled: boolean
   authenticated: boolean
+  version?: string
 }
 
 export function authStatus(signal?: AbortSignal) {

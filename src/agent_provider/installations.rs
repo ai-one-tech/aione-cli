@@ -79,15 +79,28 @@ pub async fn trigger_install(
         return Ok(existing);
     }
 
+    // 升级成败版本校验：先把这一刻 ap_agents 里的 installed_version 快照下来，
+    // 终态时和重新探测到的版本对比，判断 upgrade 是否真的推进了版本。
+    // 查不到（行不存在 / 未装）就是 None，校验会回落到"是否已达 latest"。
+    let prev_version: Option<String> = db
+        .conn()?
+        .query_row(
+            "select installed_version from ap_agents where id = ?1",
+            rusqlite::params![agent_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+
     let def = command_def_for(spec);
     let started = runs.run(def, ActionRunRequest::default()).await?;
 
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
     db.conn()?.execute(
-        "insert into ap_installations (id, agent_id, kind, action_run_id, status, started_at) \
-         values (?1, ?2, ?3, ?4, 'running', ?5)",
-        rusqlite::params![id, agent_id, kind_str, started.meta.id, now],
+        "insert into ap_installations (id, agent_id, kind, action_run_id, status, started_at, prev_version) \
+         values (?1, ?2, ?3, ?4, 'running', ?5, ?6)",
+        rusqlite::params![id, agent_id, kind_str, started.meta.id, now, prev_version],
     )?;
 
     // status worker：终态后写库（与 SSE handler 双保险）
@@ -206,8 +219,19 @@ pub async fn reconcile_stale_installations(
             }
         };
 
+        // 与 status_watcher / SSE 一致：success 还要过版本校验，避免重启自愈
+        // 时把「跑完但版本没升上去」的 upgrade 误判成功。probe 走 blocking 池。
+        let final_status = {
+            let db2 = db.clone();
+            let iid = inst.id.clone();
+            let raw = status.to_string();
+            tokio::task::spawn_blocking(move || verify_terminal_status(&db2, &iid, &raw))
+                .await
+                .unwrap_or_else(|_| status.to_string())
+        };
+
         let now = chrono::Utc::now().to_rfc3339();
-        if let Err(e) = mark_finished(db, &inst.id, status, &now) {
+        if let Err(e) = mark_finished(db, &inst.id, &final_status, &now) {
             tracing::warn!(
                 error = %e,
                 installation_id = %inst.id,
@@ -218,7 +242,7 @@ pub async fn reconcile_stale_installations(
             tracing::info!(
                 installation_id = %inst.id,
                 agent_id = %agent_id,
-                status,
+                status = %final_status,
                 "reconciled stale running installation"
             );
         }
@@ -316,6 +340,149 @@ fn find_running_installation(
     }))
 }
 
+/// 结合版本探测，把 action run 的原始终态收敛为对外的安装状态字符串。
+///
+/// 这是 install/upgrade「是否成功」的唯一判定入口（status_watcher 与 SSE
+/// `stream_installation_logs` 都走它），取代过去「shell 退出 0 就算成功」的
+/// 天真映射：
+/// - 非 success 的 raw（failed/stopped/running）原样返回，不动 DB。
+/// - 找不到 builtin spec 的自定义 agent：原样返回（无从校验）。
+/// - install：探测到 binary → success 并写回真实版本；探测不到 → failed 并清空
+///   `installed_version`（避免「已安装 X.Y.Z」+ 实际不可用的僵尸态）。
+/// - upgrade：探测到的新版本相对升级前(`prev_version`)是否推进、或是否已达
+///   `latest_version`，决定 success/failed —— 命令跑完但版本原地没动且仍低于
+///   latest 时判 failed（正是「报成功但没真升级」的场景）。
+///
+/// 版本比对全部走严格 semver；prev / latest 缺失或解析失败时，本着「信息不
+/// 全不冤枉判失败」的原则从宽（避免镜像 registry 滞后等造成误报）。
+///
+/// 内部会 fork 子进程跑 `binary --version`；调用方若在 async 上下文，应放到
+/// blocking 池里执行（见 status_watcher）。
+pub fn verify_terminal_status(db: &Database, installation_id: &str, raw_status: &str) -> String {
+    verify_terminal_status_with_reason(db, installation_id, raw_status).0
+}
+
+pub fn verify_terminal_status_with_reason(
+    db: &Database,
+    installation_id: &str,
+    raw_status: &str,
+) -> (String, Option<String>) {
+    if raw_status != "success" {
+        let err = if raw_status == "failed" {
+            Some("进程异常退出，详情请查看终端日志。".to_string())
+        } else {
+            None
+        };
+        return (raw_status.to_string(), err);
+    }
+    // 读安装记录的 agent_id / kind / prev_version。
+    let row: Option<(String, String, Option<String>)> = db.conn().ok().and_then(|conn| {
+        conn.query_row(
+            "select agent_id, kind, prev_version from ap_installations where id = ?1",
+            rusqlite::params![installation_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()
+    });
+    let Some((agent_id, kind, prev_version)) = row else {
+        return (raw_status.to_string(), None);
+    };
+    let Some(spec) = super::agents::spec_for(&agent_id) else {
+        return (raw_status.to_string(), None);
+    };
+
+    // 内置 agent 的 version_arg 统一 "--version"（见 sync_registry_to_db）。
+    match super::agents::probe_version(spec.binary_name, "--version") {
+        None => {
+            // 退出 0 但 binary --version 探测不到：install/upgrade 都视为失败，
+            // 清空 installed_version 让前端回到「未安装」。
+            tracing::warn!(
+                agent_id = %agent_id,
+                binary = %spec.binary_name,
+                kind = %kind,
+                "install/upgrade 进程退出 0 但 binary --version 探测失败，标记 failed"
+            );
+            if let Err(e) = super::agents::persist_installed_version(db, &agent_id, None) {
+                tracing::warn!(agent_id = %agent_id, error = %e, "verify_terminal_status: clear installed_version failed");
+            }
+            (
+                "failed".to_string(),
+                Some("命令执行完成，但未能探测到可执行文件或版本号解析失败，请检查 PATH 与环境配置。".to_string()),
+            )
+        }
+        Some(now_ver) => {
+            // 探测到的真实版本一律写回（无论成败判定如何）。
+            if let Err(e) = super::agents::persist_installed_version(db, &agent_id, Some(&now_ver)) {
+                tracing::warn!(agent_id = %agent_id, error = %e, "verify_terminal_status: persist installed_version failed");
+            }
+
+            // install 只要 binary 可用即成功（首次安装无「推进版本」语义）。
+            if kind != "upgrade" {
+                return ("success".to_string(), None);
+            }
+
+            // upgrade：判断版本是否真的推进 / 是否已达 latest。
+            let latest: Option<String> = db.conn().ok().and_then(|conn| {
+                conn.query_row(
+                    "select latest_version from ap_agents where id = ?1",
+                    rusqlite::params![agent_id],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten()
+            });
+
+            let now_v = semver::Version::parse(now_ver.trim()).ok();
+            let prev_v = prev_version
+                .as_deref()
+                .and_then(|s| semver::Version::parse(s.trim()).ok());
+            let latest_v = latest
+                .as_deref()
+                .and_then(|s| semver::Version::parse(s.trim()).ok());
+
+            let upgraded = match now_v {
+                // probe_version 只返回合法 semver，这里几乎必为 Some；万一
+                // 解析不出就从宽算成功（binary --version 毕竟跑通了）。
+                None => true,
+                Some(now) => match prev_v {
+                    Some(prev) => {
+                        if now < prev {
+                            false // 降级/异常
+                        } else if now > prev {
+                            true // 真的升上去了
+                        } else {
+                            // 版本没动：只有本来就 >= latest（已是最新、重装同版本）
+                            // 才算成功；否则就是「跑完了但没升上去」→ 失败。
+                            // latest 缺失/解析失败时信息不全，不冤枉判失败。
+                            latest_v.as_ref().map_or(true, |l| now >= *l)
+                        }
+                    }
+                    // 没有升级前快照（老记录）：以「是否已达 latest」兜底，
+                    // latest 也缺失则从宽算成功。
+                    None => latest_v.as_ref().map_or(true, |l| now >= *l),
+                },
+            };
+
+            if upgraded {
+                ("success".to_string(), None)
+            } else {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    prev = ?prev_version,
+                    now = %now_ver,
+                    latest = ?latest,
+                    "upgrade 进程退出 0 但版本未推进且低于 latest，标记 failed"
+                );
+                let latest_str = latest.as_deref().unwrap_or("最新版本");
+                let err_msg = format!(
+                    "升级命令执行完成，但当前生效的版本仍为 {now_ver}（未推进至 {latest_str}）。若系统中存在多个同名可执行文件，请检查 PATH 优先级与路径配置。",
+                );
+                ("failed".to_string(), Some(err_msg))
+            }
+        }
+    }
+}
+
 async fn status_watcher(
     runs: ActionRunManager,
     db: Database,
@@ -332,15 +499,25 @@ async fn status_watcher(
             }
         };
         use crate::action::ActionRunStatus;
-        let ap_status = match snap.meta.status {
+        let raw_status = match snap.meta.status {
             ActionRunStatus::Running | ActionRunStatus::Stopping => continue,
             ActionRunStatus::Exited => "success",
             ActionRunStatus::Failed => "failed",
             ActionRunStatus::Stopped => "stopped",
             ActionRunStatus::Abandoned => "failed",
         };
+        // 版本校验：升级/安装到底有没有生效，不再只看 shell 退出码。
+        // verify_terminal_status 会 fork 子进程跑 `--version`，放 blocking 池里跑。
+        let ap_status = {
+            let db2 = db.clone();
+            let iid = installation_id.clone();
+            let raw = raw_status.to_string();
+            tokio::task::spawn_blocking(move || verify_terminal_status(&db2, &iid, &raw))
+                .await
+                .unwrap_or_else(|_| raw_status.to_string())
+        };
         let now = chrono::Utc::now().to_rfc3339();
-        if let Err(e) = mark_finished(&db, &installation_id, ap_status, &now) {
+        if let Err(e) = mark_finished(&db, &installation_id, &ap_status, &now) {
             tracing::warn!(
                 error = %e,
                 installation_id = %installation_id,

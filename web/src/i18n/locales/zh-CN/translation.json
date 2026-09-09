@@ -170,12 +170,19 @@
     },
     "installations": {
       "title": "安装日志",
+      "installTitle": "安装",
+      "upgradeTitle": "升级",
+      "installFailed": "安装失败",
+      "upgradeFailed": "升级失败",
+      "installFailedDefault": "安装未成功完成，详情请查看上方终端日志。",
+      "upgradeFailedDefault": "升级未成功完成，详情请查看上方终端日志。",
       "status": {
         "running": "正在安装",
         "success": "安装成功",
         "failed": "安装失败",
         "stopped": "已停止"
       },
+      "retry": "重试",
       "stop": "停止安装",
       "cancel": "取消",
       "close": "关闭",
@@ -332,7 +339,8 @@
     "toolsIntegrate": "接入",
     "toolsIntegrateHint": "查看 Coding Tools 对接指南",
     "skills": "Skills",
-    "skillsHint": "查看 aione-cli 提供的 Skills 安装与使用示例"
+    "skillsHint": "查看 aione-cli 提供的 Skills 安装与使用示例",
+    "serverVersion": "服务端版本 {version}"
   },
   "auth": {
     "token": "认证令牌",
