@@ -35,6 +35,11 @@
       "cancel": "取消选择",
       "cellLabel": "第 {index} 个 cell 的快捷键"
     },
+    "idPopover": {
+      "label": "Action ID",
+      "copy": "复制",
+      "copied": "已复制"
+    },
     "history": "执行历史",
     "runningStatus": "运行状态",
     "clearGroupFilter": "清除分组筛选",
@@ -340,6 +345,8 @@
     "toolsIntegrateHint": "查看 Coding Tools 对接指南",
     "skills": "Skills",
     "skillsHint": "查看 aione-cli 提供的 Skills 安装与使用示例",
+    "refresh": "刷新",
+    "refreshHint": "强制刷新网页",
     "serverVersion": "服务端版本 {version}"
   },
   "auth": {
@@ -383,7 +390,12 @@
     "save": "保存",
     "saving": "保存中",
     "search": "搜索",
-    "settings": "设置"
+    "settings": "设置",
+    "viewMode": {
+      "grid": "网格视图",
+      "list": "列表视图",
+      "switch": "切换显示方式"
+    }
   },
   "history": {
     "title": "{name} 执行历史",
@@ -713,7 +725,11 @@
     "unlinkFailed": "解除 TermGrid 关联失败",
     "emptyState": "还没有关联任何 TermGrid 项目，点击下方按钮关联一个项目。",
     "pageTitle": "TermGrid",
-    "pageDescription": "集中管理与运行已关联项目中的 .term-grid / 脚本。"
+    "pageDescription": "集中管理与运行已关联项目中的 .term-grid / 脚本。",
+    "pluginEntry": "IDE 插件",
+    "pluginVscode": "VS Code 插件市场",
+    "pluginOpenVsx": "Open VSX 插件市场",
+    "pluginJetbrains": "JetBrains 插件市场"
   },
   "tools": {
     "integrationTitle": "如何接入 Coding Tools",

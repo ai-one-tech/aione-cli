@@ -1068,6 +1068,19 @@ impl ActionRunManager {
                 let _ = tx.send(());
             }
 
+            // stop 请求已受理，立刻推 op_stop_requested：前端点击后 ms 级得到
+            // 反馈（卡片先 flip 到"停止中"），不必等子进程真正退出；真正的
+            // 终态 status 帧稍后由 spawn_waiter 在 finish_run 之后落地。
+            // 必须在下面的同步等待之前推送——否则子进程退出够快时，
+            // `finish_run` 已经把 meta.status 落到 Stopped 并广播过一次
+            // status=Stopped 事件，这里再读到的 `current` 也是 Stopped，
+            // 但前端收到 op_stop_requested 时会无条件把卡片状态改写回
+            // "stopping"，把刚刚落地的 Stopped 结果打回去；此后 run 很快
+            // 从内存里被移除，不会再有事件来纠正它，UI 只能靠刷新页面才能
+            // 看到真实状态。
+            let current = run.meta.read().await.status.clone();
+            push_op_event(&run, "op_stop_requested", current, "").await;
+
             // 同步等 `spawn_waiter`（rehydrate 后是 `spawn_reattach_watcher`）
             // 把 `finish_run` 跑完，让 `meta.status` 真正落到 Stopped 才返回。
             // 否则紧跟其后的 `run()` 会撞上 `active_by_action` 短路逻辑——
@@ -1086,10 +1099,6 @@ impl ActionRunManager {
                 );
             }
         }
-        // stop 请求已受理，立刻推 op_stop_requested：前端点击后 ms 级得到
-        // 反馈，子进程真正终结的 status 帧稍后由 spawn_waiter 落地。
-        let current = run.meta.read().await.status.clone();
-        push_op_event(&run, "op_stop_requested", current, "").await;
         Ok(snapshot(&run, LogInclusion::Full).await)
     }
 

@@ -1,15 +1,21 @@
 import { useRef, type MutableRefObject, type ReactNode } from 'react'
 import FilterX from 'lucide-react/dist/esm/icons/filter-x'
+import LayoutGrid from 'lucide-react/dist/esm/icons/layout-grid'
+import List from 'lucide-react/dist/esm/icons/list'
 import Plus from 'lucide-react/dist/esm/icons/plus'
 import Sparkles from 'lucide-react/dist/esm/icons/sparkles'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { Checkbox } from '../../components/ui/checkbox'
 import { Kbd } from '../../components/ui/kbd'
+import { ViewModeSwitcher, type ViewModeOption } from '../../components/ui/view-mode-switcher'
 import { groupName, statusFilters } from '../../lib/actions'
 import { useCellShortcuts } from '../../lib/useCellShortcuts'
+import { useViewMode, type ViewMode } from '../../lib/useViewMode'
+import { cn } from '../../lib/utils'
 import type { ActionDefinition, ActionRun, ActionStatusFilter } from '../../types'
 import { ActionCard } from './ActionCard'
+import { ActionListRow } from './ActionListRow'
 import { statusLabel, useI18n } from '../../i18n'
 
 export function ActionsPanel({
@@ -93,8 +99,19 @@ export function ActionsPanel({
   hidePanelHeader?: boolean
 }) {
   const { t } = useI18n()
+  const { viewMode, setViewMode } = useViewMode()
+  const viewModeOptions: ViewModeOption<ViewMode>[] = [
+    { value: 'grid', label: t('common.viewMode.grid'), icon: LayoutGrid },
+    { value: 'list', label: t('common.viewMode.list'), icon: List },
+  ]
   const clearGroupsActive = selectedGroups.length > 0
   const clearStatusesActive = selectedStatuses.length > 0
+  // 各运行状态下的卡片数量，与是否被选中过滤无关——始终反映 `actions` 全量。
+  const statusCounts = actions.reduce<Partial<Record<ActionStatusFilter, number>>>((acc, action) => {
+    const status = (latestRun(action.id)?.status ?? 'not_run') as ActionStatusFilter
+    acc[status] = (acc[status] ?? 0) + 1
+    return acc
+  }, {})
   // 快捷键始终启用 —— readOnly 只影响按钮展示（新建/编辑/删除），不影响快捷键入口。
   // 之前因为担心 TermGrid 等只读场景误触 mutation 把 enabled 设成 !readOnly，结果整个 TermGrid
   // 面板都收不到快捷键；改成始终启用后，readOnly 面板的快捷键会和按钮语义对齐：
@@ -230,82 +247,97 @@ export function ActionsPanel({
             </Button>
           </div>
           <div className="flex flex-wrap gap-2">
-            {statusFilters.map((status) => (
-              <label
-                key={status}
-                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
-              >
-                <Checkbox checked={selectedStatuses.includes(status)} onChange={() => onToggleStatus(status)} />
-                <span>{statusLabel(t, status)}</span>
-              </label>
-            ))}
+            {statusFilters.map((status) => {
+              const count = statusCounts[status] ?? 0
+              return (
+                <label
+                  key={status}
+                  className={cn(
+                    'inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground',
+                    count === 0 && 'border-dashed bg-muted/40 text-muted-foreground opacity-70 hover:bg-muted/60',
+                  )}
+                >
+                  <Checkbox checked={selectedStatuses.includes(status)} onChange={() => onToggleStatus(status)} />
+                  <span>{statusLabel(t, status)}</span>
+                  {count > 0 && (
+                    <span className="rounded-full bg-muted px-1.5 text-[10px] font-medium text-muted-foreground">
+                      {count}
+                    </span>
+                  )}
+                </label>
+              )
+            })}
           </div>
         </div>
       </section>
 
       {searchPosition === 'after' && searchInput}
 
-      {/* 快捷键提示 —— 仅在有可定位 cell 时显示：双击数字键选中，操作键映射 */}
-      {shortcutCellCount > 0 && (
-        <div
-          role="note"
-          className="flex flex-col gap-2 rounded-md border border-dashed border-primary/40 bg-primary/5 px-3 py-2 text-xs text-muted-foreground"
-        >
-          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-            <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden />
-            <span className="font-medium text-foreground">{t('action.shortcutHint.tip')}</span>
-            <span>{t('action.shortcutHint.doubleTap')}</span>
-            <Kbd>1</Kbd><span>{t('action.run')}</span>
-            <span aria-hidden className="text-border">·</span>
-            <Kbd>2</Kbd><span>{t('action.restart')}</span>
-            <span aria-hidden className="text-border">·</span>
-            <Kbd>3</Kbd><span>{t('action.stop')}</span>
-            <span aria-hidden className="text-border">·</span>
-            <Kbd>4</Kbd><span>{t('action.clearLogs')}</span>
-            <span aria-hidden className="text-border">·</span>
-            <Kbd>Esc</Kbd><span>{t('action.shortcutHint.cancel')}</span>
-          </div>
+      {/* 快捷键提示 + 视图切换 —— 始终显示，不随列表是否为空而隐藏 */}
+      <div
+        role="note"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-dashed border-primary/40 bg-primary/5 px-3 py-2 text-xs text-muted-foreground"
+      >
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+          <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden />
+          <span className="font-medium text-foreground">{t('action.shortcutHint.tip')}</span>
+          <span>{t('action.shortcutHint.doubleTap')}</span>
+          <Kbd>1</Kbd><span>{t('action.run')}</span>
+          <span aria-hidden className="text-border">·</span>
+          <Kbd>2</Kbd><span>{t('action.restart')}</span>
+          <span aria-hidden className="text-border">·</span>
+          <Kbd>3</Kbd><span>{t('action.stop')}</span>
+          <span aria-hidden className="text-border">·</span>
+          <Kbd>4</Kbd><span>{t('action.clearLogs')}</span>
+          <span aria-hidden className="text-border">·</span>
+          <Kbd>Esc</Kbd><span>{t('action.shortcutHint.cancel')}</span>
         </div>
-      )}
+        <ViewModeSwitcher value={viewMode} options={viewModeOptions} onChange={setViewMode} label={t('common.viewMode.switch')} />
+      </div>
 
-      <section className="grid content-start gap-4 lg:grid-cols-2">
-        {visibleActions.map((action, index) => (
-          <ActionCard
-            key={action.id}
-            action={action}
-            run={latestRun(action.id)}
-            logRefs={logRefs}
-            stickyLogRefs={stickyLogRefs}
-            clearLogsPending={clearLogsPending}
-            logLineLimit={logLineLimit}
-            onSelect={onSelectAction}
-            onEdit={onEditAction}
-            onView={onViewAction}
-            onDelete={onDeleteAction}
-            onRun={onRunAction}
-            onRestart={onRestartAction}
-            onStop={onStopRun}
-            onScrollLogToBottom={onScrollLogToBottom}
-            onClearLogs={onClearLogs}
-            onExpandLogs={onExpandLogs}
-            onOpenHistory={onOpenHistory}
-            readOnly={readOnly}
-            autoStart={
-              autoStartSet
-                ? autoStartSet.has(
-                    action.id.startsWith('term-grid:')
-                      ? `term_grid:${action.id}`
-                      : `action:${action.id}`,
-                  )
-                : false
-            }
+      <section className={viewMode === 'grid' ? 'grid content-start gap-4 lg:grid-cols-2' : 'flex flex-col gap-2'}>
+        {visibleActions.map((action, index) => {
+          const commonProps = {
+            action,
+            run: latestRun(action.id),
+            onSelect: onSelectAction,
+            onEdit: onEditAction,
+            onView: onViewAction,
+            onDelete: onDeleteAction,
+            onRun: onRunAction,
+            onRestart: onRestartAction,
+            onStop: onStopRun,
+            onClearLogs,
+            onExpandLogs,
+            onOpenHistory,
+            readOnly,
+            autoStart: autoStartSet
+              ? autoStartSet.has(
+                  action.id.startsWith('term-grid:')
+                    ? `term_grid:${action.id}`
+                    : `action:${action.id}`,
+                )
+              : false,
             // 快捷键编号仅前 9 个 cell 有效；位置 ≥ 9 的 cell 仍可用鼠标操作
-            shortcutIndex={index < 9 ? index + 1 : undefined}
-            shortcutSelected={selectedIndex === index}
-            shortcutReady={selectedIndex === index ? shortcutReady : true}
-            shortcutDimmed={shortcutActive && selectedIndex !== index}
-          />
-        ))}
+            shortcutIndex: index < 9 ? index + 1 : undefined,
+            shortcutSelected: selectedIndex === index,
+            shortcutReady: selectedIndex === index ? shortcutReady : true,
+            shortcutDimmed: shortcutActive && selectedIndex !== index,
+          }
+          return viewMode === 'grid' ? (
+            <ActionCard
+              key={action.id}
+              {...commonProps}
+              logRefs={logRefs}
+              stickyLogRefs={stickyLogRefs}
+              clearLogsPending={clearLogsPending}
+              logLineLimit={logLineLimit}
+              onScrollLogToBottom={onScrollLogToBottom}
+            />
+          ) : (
+            <ActionListRow key={action.id} {...commonProps} clearLogsPending={clearLogsPending} />
+          )
+        })}
         {!visibleActions.length && (
           <Card className="lg:col-span-2">
             <p className="text-sm text-muted-foreground">{t('action.noMatches')}</p>

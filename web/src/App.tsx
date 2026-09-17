@@ -6,6 +6,7 @@ import LockKeyhole from 'lucide-react/dist/esm/icons/lock-keyhole'
 import LogOut from 'lucide-react/dist/esm/icons/log-out'
 import Settings from 'lucide-react/dist/esm/icons/settings'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open'
+import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
 import { ToastStack } from './components/ToastStack'
 import type { ToastMessage } from './types'
 import { pushToast, subscribeToToasts } from './lib/toast'
@@ -1064,21 +1065,26 @@ export function App() {
 
   const stopMutation = useMutation({
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/stop`, { method: 'POST', body: JSON.stringify({}) }),
-    onSuccess: (snapshot, runId) => {
+    onSuccess: (snapshot) => {
       showToast('success', t('action.runStopped'))
-      // server 也会通过 WebSocket 推 op_stop_requested；前端 onSuccess 先
-      // 把当前 run 的 status 标记为 'stopping'，让用户立刻看到反馈，避免
-      // 依赖子进程真正终结带来的 status=stopped 帧。
-      const next: ActionRun = { ...snapshot, status: 'stopping' as ActionRun['status'] }
-      upsertRunByIdInCache(queryClient, next, [runsQueryKeyValue])
+      // `/stop` 现在会在后端同步等子进程真正退出（或超时）才返回，所以
+      // `snapshot.status` 已经是权威结果（多数情况下就是 'stopped'），不要
+      // 再在这里强行改写成 'stopping'——那样反而会把 WS 在等待期间已经
+      // 推送过来的正确终态盖回去；而该 run 一旦进入终态很快会从内存里被
+      // 移除，之后不会再有事件来纠正，UI 就会永久卡在"停止中"，只能刷新
+      // 页面才能看到真实状态。点击后的即时"停止中"反馈改由 WS 的
+      // `op_stop_requested` 事件负责（该事件现在会在这次请求返回之前就
+      // 先行推送）。
       // 之前这里还有一次「兜底」invalidateQueries(['action-runs'])，等子进程
       // 真正终结后重拉一次确保 status 字段被权威值覆盖。但这个 invalidate 几
       // 乎是与本次 stop 点击同时触发的（onSuccess 里同步调用，不等 WS）,
-      // 列表接口默认 include_logs=none, 重拉结果会把 `next` 刚写进 cache 的
-      // 完整 logs（上面这次 stop 请求的响应本身就是 LogInclusion::Full）整体
-      // 替换成 undefined —— 这正是"点了停止、日志立刻被清空"的直接触发点。
-      // 真正的终态 status 会由 WS 的 'status' 事件另行合并进 cache（见上面
-      // useRealtimeTopic 的 delta 处理），不需要在这里再重拉一次整张列表。
+      // 列表接口默认 include_logs=none, 重拉结果会把 `snapshot` 刚写进 cache
+      // 的完整 logs（上面这次 stop 请求的响应本身就是 LogInclusion::Full）
+      // 整体替换成 undefined —— 这正是"点了停止、日志立刻被清空"的直接
+      // 触发点。真正的终态 status 会由 WS 的 'status' 事件另行合并进
+      // cache（见上面 useRealtimeTopic 的 delta 处理），不需要在这里再
+      // 重拉一次整张列表。
+      upsertRunByIdInCache(queryClient, snapshot, [runsQueryKeyValue])
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.stopFailed'))
@@ -1936,6 +1942,15 @@ export function App() {
               okLabel={t('realtime.connectionOk')}
               degradedLabel={t('realtime.connectionDegraded')}
             />
+            <Button
+              variant="ghost"
+              className="h-9 w-9 px-0"
+              onClick={() => window.location.reload()}
+              aria-label={t('app.refresh')}
+              title={t('app.refreshHint')}
+            >
+              <RefreshCw className="h-5 w-5" />
+            </Button>
             <Button
               variant="ghost"
               className="h-9 w-9 px-0"

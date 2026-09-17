@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentType } from 'react'
-import type { MutableRefObject } from 'react'
+import type { MouseEvent, MutableRefObject, ReactNode } from 'react'
 import ArrowDownToLine from 'lucide-react/dist/esm/icons/arrow-down-to-line'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
 import History from 'lucide-react/dist/esm/icons/history'
@@ -12,6 +12,8 @@ import Terminal from 'lucide-react/dist/esm/icons/terminal'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2'
 import Eye from 'lucide-react/dist/esm/icons/eye'
 import Loader2 from 'lucide-react/dist/esm/icons/loader-2'
+import Copy from 'lucide-react/dist/esm/icons/copy'
+import Check from 'lucide-react/dist/esm/icons/check'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
@@ -21,6 +23,7 @@ import { statusTone } from '../../lib/actions'
 import { formatDuration } from '../../lib/duration'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import { useLogPagination } from '../../lib/useLogPagination'
+import { useRunningDuration } from '../../lib/useRunningDuration'
 import type { LogEvent } from '../../lib/useLogPagination'
 import { cn } from '../../lib/utils'
 import type { ActionDefinition, ActionRun, ActionRunEvent } from '../../types'
@@ -65,6 +68,78 @@ function ShortcutOpCell({
       <span className={cn('text-xs font-medium', disabled && 'text-muted-foreground/70')}>
         {label}
       </span>
+    </div>
+  )
+}
+
+/**
+ * 卡片标题前序号（Kbd）上的悬浮弹层 —— 展示完整 action.id 并支持一键复制。
+ * 用 mouseEnter/mouseLeave 控制展开而非原生 title，因为原生 tooltip 内容不可选中/复制。
+ */
+function ActionIdPopover({ id, children }: { id: string; children: ReactNode }) {
+  const { t } = useI18n()
+  const [open, setOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const resetTimer = useRef<number | null>(null)
+
+  useEffect(
+    () => () => {
+      if (resetTimer.current !== null) window.clearTimeout(resetTimer.current)
+    },
+    [],
+  )
+
+  async function handleCopy(event: MouseEvent) {
+    event.stopPropagation()
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(id)
+      } else {
+        const textarea = document.createElement('textarea')
+        textarea.value = id
+        textarea.style.position = 'fixed'
+        textarea.style.opacity = '0'
+        document.body.appendChild(textarea)
+        textarea.select()
+        document.execCommand('copy')
+        document.body.removeChild(textarea)
+      }
+      setCopied(true)
+      if (resetTimer.current !== null) window.clearTimeout(resetTimer.current)
+      resetTimer.current = window.setTimeout(() => setCopied(false), 1600)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  return (
+    <div
+      className="relative inline-flex"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onClick={(event) => event.stopPropagation()}
+    >
+      {children}
+      {open && (
+        // 用 pt-1（padding）而非 margin 撑开与触发器的间距——padding 区域仍属于
+        // 本元素的可悬浮范围，鼠标从 Kbd 移到下方弹层的路径上不会出现"空隙"导致
+        // mouseleave 提前触发、弹层被关闭的问题。
+        <div role="tooltip" className="absolute left-0 top-full z-30 pt-1">
+          <div className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-popover px-2 py-1 text-popover-foreground shadow-md">
+            <span className="select-text font-mono text-xs">{id}</span>
+            <Button
+              type="button"
+              variant="ghost"
+              className="h-5 w-5 shrink-0 px-0"
+              onClick={handleCopy}
+              aria-label={copied ? t('action.idPopover.copied') : t('action.idPopover.copy')}
+              title={copied ? t('action.idPopover.copied') : t('action.idPopover.copy')}
+            >
+              {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -187,25 +262,13 @@ export function ActionCard({
     : liveLogs.slice(-pageSize)
   // 服务端在 snapshot / heartbeat / log / status 帧里都携带当下 uptime_secs
   // （见 src/action.rs::compute_uptime_secs，push_event / push_op_event /
-  // push_created_event 共用）；同时 ActionCard 本地起一个 1s setInterval
-  // 在服务端推送间隔里继续走表，避免静默 run、切换 tab 等场景下出现
-  // "卡在首帧秒数不动"的问题。
-  const baseUptime = run?.uptime_secs
-  const [tickSecs, setTickSecs] = useState(0)
-  // 服务端推来的 uptime_secs 变化时（snapshot / log / status 任意帧），
-  // 把本地累加起点归零，确保"baseUptime + tickSecs"始终等于真实时长。
-  useEffect(() => {
-    setTickSecs(0)
-  }, [baseUptime])
-  useEffect(() => {
-    if (!isRunning) return
-    const id = window.setInterval(() => setTickSecs((s) => s + 1), 1000)
-    return () => window.clearInterval(id)
-  }, [isRunning])
+  // push_created_event 共用）；useRunningDuration 在推送间隔里继续走表，
+  // 避免静默 run、切换 tab 等场景下出现"卡在首帧秒数不动"的问题。
+  const runningSecs = useRunningDuration(run?.uptime_secs, isRunning)
   const runningForLabel =
-    isRunning && typeof baseUptime === 'number'
+    isRunning && runningSecs !== null
       ? t('action.runningFor', {
-          duration: formatDuration((baseUptime + tickSecs) * 1000, {
+          duration: formatDuration(runningSecs * 1000, {
             days: t('action.duration.days'),
             hours: t('action.duration.hours'),
             minutes: t('action.duration.minutes'),
@@ -236,12 +299,14 @@ export function ActionCard({
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             {shortcutIndex !== undefined && (
-              <Kbd
-                aria-label={t('action.shortcutHint.cellLabel', { index: shortcutIndex })}
-                className="shrink-0 border-border bg-muted/50 px-2 font-mono text-xs font-normal text-muted-foreground shadow-none"
-              >
-                {shortcutIndex}
-              </Kbd>
+              <ActionIdPopover id={action.id}>
+                <Kbd
+                  aria-label={t('action.shortcutHint.cellLabel', { index: shortcutIndex })}
+                  className="shrink-0 border-border bg-muted/50 px-2 font-mono text-xs font-normal text-muted-foreground shadow-none"
+                >
+                  {shortcutIndex}
+                </Kbd>
+              </ActionIdPopover>
             )}
             {autoStart && (
               <Badge
@@ -296,7 +361,6 @@ export function ActionCard({
               )}
             </div>
           )}
-          <p className="mt-1 truncate text-xs text-muted-foreground">{action.id}</p>
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {runningForLabel && (

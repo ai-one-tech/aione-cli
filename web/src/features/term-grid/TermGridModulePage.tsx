@@ -1,6 +1,10 @@
-import type { ComponentProps } from 'react'
+import { useEffect, useState, type ComponentProps } from 'react'
 import Plus from 'lucide-react/dist/esm/icons/plus'
 import Unlink from 'lucide-react/dist/esm/icons/unlink'
+import Code2 from 'lucide-react/dist/esm/icons/code-2'
+import Puzzle from 'lucide-react/dist/esm/icons/puzzle'
+import Blocks from 'lucide-react/dist/esm/icons/blocks'
+import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { ModuleSearchInput } from '../../components/ModuleSearchInput'
@@ -10,6 +14,82 @@ import type { TermGridLink } from '../../types'
 import type { ActionDefinition, ActionRun } from '../../types'
 import { ActionsPanel } from '../actions/ActionsPanel'
 import { AutoStartTrigger } from '../auto-start/AutoStartTrigger'
+
+const PLUGIN_LINKS = [
+  {
+    key: 'vscode',
+    labelKey: 'termGrid.pluginVscode',
+    href: 'https://marketplace.visualstudio.com/items?itemName=AiOne.termgrid-aione',
+    icon: Code2,
+  },
+  {
+    key: 'open-vsx',
+    labelKey: 'termGrid.pluginOpenVsx',
+    href: 'https://open-vsx.org/extension/AiOneTech/termgrid-aione',
+    icon: Puzzle,
+  },
+  {
+    key: 'jetbrains',
+    labelKey: 'termGrid.pluginJetbrains',
+    href: 'https://plugins.jetbrains.com/plugin/31980-termgrid-aione',
+    icon: Blocks,
+  },
+] as const
+
+function TermGridPluginMenu() {
+  const { t } = useI18n()
+  const [open, setOpen] = useState(false)
+
+  useEffect(() => {
+    if (!open) return undefined
+    const onDocClick = (event: MouseEvent) => {
+      const target = event.target
+      if (!(target instanceof Element)) return
+      if (target.closest('[data-term-grid-plugin-menu]')) return
+      setOpen(false)
+    }
+    document.addEventListener('mousedown', onDocClick)
+    return () => document.removeEventListener('mousedown', onDocClick)
+  }, [open])
+
+  return (
+    <div className="relative">
+      <Button
+        type="button"
+        variant="outline"
+        onClick={() => setOpen((value) => !value)}
+        aria-label={t('termGrid.pluginEntry')}
+        title={t('termGrid.pluginEntry')}
+        data-term-grid-plugin-menu
+      >
+        {t('termGrid.pluginEntry')}
+        <ChevronDown className="h-3.5 w-3.5" />
+      </Button>
+      {open && (
+        <div
+          role="menu"
+          data-term-grid-plugin-menu
+          className="absolute right-0 z-30 mt-1 w-56 rounded-md border bg-popover p-1 text-popover-foreground shadow-md"
+        >
+          {PLUGIN_LINKS.map(({ key, labelKey, href, icon: Icon }) => (
+            <a
+              key={key}
+              href={href}
+              target="_blank"
+              rel="noreferrer"
+              title={href}
+              className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-popover-foreground hover:bg-accent hover:text-accent-foreground"
+              onClick={() => setOpen(false)}
+            >
+              <Icon className="h-4 w-4 shrink-0" />
+              <span className="truncate">{t(labelKey)}</span>
+            </a>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
 
 export function TermGridModulePage({
   links,
@@ -64,6 +144,7 @@ export function TermGridModulePage({
           <h2 className="text-lg font-semibold">{t('termGrid.pageTitle')}</h2>
           <p className="text-xs text-muted-foreground">{t('termGrid.pageDescription')}</p>
         </div>
+        <TermGridPluginMenu />
       </div>
 
       <ActionsPanel

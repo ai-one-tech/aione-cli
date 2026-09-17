@@ -35,6 +35,11 @@
       "cancel": "to cancel",
       "cellLabel": "Shortcut for cell #{index}"
     },
+    "idPopover": {
+      "label": "Action ID",
+      "copy": "Copy",
+      "copied": "Copied"
+    },
     "history": "Execution history",
     "runningStatus": "Running status",
     "clearGroupFilter": "Clear group filter",
@@ -340,6 +345,8 @@
     "toolsIntegrateHint": "Open the Coding Tools integration guide",
     "skills": "Skills",
     "skillsHint": "Open the Skills install & usage guide for aione-cli",
+    "refresh": "Refresh",
+    "refreshHint": "Force refresh the page",
     "serverVersion": "Server version {version}"
   },
   "auth": {
@@ -383,7 +390,12 @@
     "save": "Save",
     "saving": "Saving",
     "search": "Search",
-    "settings": "Settings"
+    "settings": "Settings",
+    "viewMode": {
+      "grid": "Grid view",
+      "list": "List view",
+      "switch": "Switch view"
+    }
   },
   "history": {
     "title": "{name} History",
@@ -713,7 +725,11 @@
     "unlinkFailed": "Failed to remove TermGrid link",
     "emptyState": "No TermGrid projects linked yet. Click the button below to link one.",
     "pageTitle": "TermGrid",
-    "pageDescription": "Manage and run .term-grid / scripts across linked projects."
+    "pageDescription": "Manage and run .term-grid / scripts across linked projects.",
+    "pluginEntry": "IDE Plugins",
+    "pluginVscode": "VS Code Marketplace",
+    "pluginOpenVsx": "Open VSX Registry",
+    "pluginJetbrains": "JetBrains Marketplace"
   },
   "tools": {
     "integrationTitle": "How to integrate Coding Tools",
