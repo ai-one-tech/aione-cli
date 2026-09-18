@@ -176,3 +176,86 @@ export function runSqlQuery(sql: string, signal?: AbortSignal) {
     signal,
   })
 }
+
+// --- Coding Tools: 内网穿透 ---
+
+export type IntranetTunnelSource = 'manual' | 'action' | 'pm2'
+export type IntranetTunnelStatus = 'starting' | 'running' | 'stopped' | 'error'
+
+/** 内网穿透实现方式；目前只有 `localtunnel`，未来接入 ngrok/frp 等时在此扩展联合类型。 */
+export type IntranetTunnelProvider = 'localtunnel'
+
+export type IntranetTunnelRecord = {
+  id: string
+  binding_key: string
+  source: IntranetTunnelSource
+  provider: IntranetTunnelProvider
+  target_kind: string | null
+  target_id: string | null
+  name: string
+  forward_host: string
+  port: number
+  subdomain: string | null
+  lt_host: string | null
+  auto_start: boolean
+  status: IntranetTunnelStatus
+  last_url: string | null
+  error: string | null
+  created_at: string
+  updated_at: string
+}
+
+export function listIntranetTunnels(signal?: AbortSignal) {
+  return api<IntranetTunnelRecord[]>('/api/tools/intranet-tunnel/tunnels', { signal })
+}
+
+export function createIntranetTunnel(body: {
+  provider: IntranetTunnelProvider
+  name: string
+  forward_host: string
+  port: number
+  subdomain?: string
+  auto_start: boolean
+}) {
+  return api<IntranetTunnelRecord>('/api/tools/intranet-tunnel/tunnels', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function updateIntranetTunnel(
+  id: string,
+  body: {
+    name: string
+    forward_host: string
+    port: number
+    subdomain?: string
+    auto_start: boolean
+  },
+) {
+  return api<IntranetTunnelRecord>(
+    `/api/tools/intranet-tunnel/tunnels/${encodeURIComponent(id)}`,
+    { method: 'PUT', body: JSON.stringify(body) },
+  )
+}
+
+export function startIntranetTunnel(id: string) {
+  return api<IntranetTunnelRecord>(
+    `/api/tools/intranet-tunnel/tunnels/${encodeURIComponent(id)}/start`,
+    { method: 'POST' },
+  )
+}
+
+export function stopIntranetTunnel(id: string) {
+  return api<IntranetTunnelRecord>(
+    `/api/tools/intranet-tunnel/tunnels/${encodeURIComponent(id)}/stop`,
+    { method: 'POST' },
+  )
+}
+
+export function deleteIntranetTunnel(id: string) {
+  return api<{ ok: boolean }>(
+    `/api/tools/intranet-tunnel/tunnels/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  )
+}

@@ -43,6 +43,7 @@ export function ActionListRow({
   shortcutSelected = false,
   shortcutReady = true,
   shortcutDimmed = false,
+  highlighted = false,
 }: {
   action: ActionDefinition
   run?: ActionRun
@@ -63,6 +64,7 @@ export function ActionListRow({
   shortcutSelected?: boolean
   shortcutReady?: boolean
   shortcutDimmed?: boolean
+  highlighted?: boolean
 }) {
   const { t } = useI18n()
   const status = run?.status ?? 'not_run'
@@ -92,10 +94,12 @@ export function ActionListRow({
   return (
     <div
       data-shortcut-selected={shortcutSelected || undefined}
+      data-card-id={action.id}
       className={cn(
         'relative flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-card px-3 py-2.5 text-card-foreground shadow-sm transition-all duration-150',
         shortcutSelected && 'ring-2 ring-primary shadow-md',
         shortcutDimmed && 'opacity-50',
+        highlighted && 'ring-2 ring-amber-400 shadow-md',
       )}
       onClick={() => onSelect(action, run)}
     >
@@ -136,7 +140,7 @@ export function ActionListRow({
         <PortsBar targetKind="action" targetId={action.id} />
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={(event) => {
             event.stopPropagation()
             onView(action)
@@ -148,7 +152,7 @@ export function ActionListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={(event) => {
             event.stopPropagation()
             onRun(action.id)
@@ -161,7 +165,7 @@ export function ActionListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={(event) => {
             event.stopPropagation()
             onRestart(action, run)
@@ -173,7 +177,7 @@ export function ActionListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={(event) => {
             event.stopPropagation()
             if (run) onStop(run.id)
@@ -186,7 +190,7 @@ export function ActionListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={(event) => {
             event.stopPropagation()
             onOpenHistory(action)
@@ -198,7 +202,7 @@ export function ActionListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={(event) => {
             event.stopPropagation()
             if (run) onClearLogs(action.id, run.id)
@@ -211,7 +215,7 @@ export function ActionListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={(event) => {
             event.stopPropagation()
             if (run) onExpandLogs(run.id)
@@ -226,7 +230,7 @@ export function ActionListRow({
           <>
             <Button
               variant="ghost"
-              className="h-8 w-8 px-0"
+              className="h-6 w-6 px-0"
               onClick={(event) => {
                 event.stopPropagation()
                 onEdit(action)
@@ -238,7 +242,7 @@ export function ActionListRow({
             </Button>
             <Button
               variant="ghost"
-              className="h-8 w-8 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+              className="h-6 w-6 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
               onClick={(event) => {
                 event.stopPropagation()
                 onDelete(action)

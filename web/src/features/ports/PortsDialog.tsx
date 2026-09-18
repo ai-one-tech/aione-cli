@@ -43,7 +43,7 @@ export function PortsDialog({
     >
       {ports.length === 0 ? (
         <div className="flex flex-col items-center gap-2 py-10 text-muted-foreground">
-          <Globe className="h-8 w-8 opacity-40" aria-hidden />
+          <Globe className="h-6 w-6 opacity-40" aria-hidden />
           <p className="text-sm">{t('ports.dialogEmpty')}</p>
         </div>
       ) : (
@@ -113,7 +113,7 @@ function PortRow({
         <Button
           type="button"
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={onEdit}
           aria-label={t('ports.dialogEdit', { port: entry.port })}
           title={t('ports.dialogEdit', { port: entry.port })}

@@ -1,4 +1,4 @@
-import { useRef, type MutableRefObject, type ReactNode } from 'react'
+import { useEffect, useRef, type MutableRefObject, type ReactNode } from 'react'
 import AlertTriangle from 'lucide-react/dist/esm/icons/alert-triangle'
 import Eraser from 'lucide-react/dist/esm/icons/eraser'
 import FilterX from 'lucide-react/dist/esm/icons/filter-x'
@@ -47,6 +47,7 @@ export function Pm2Panel({
   onClearProcessLogs,
   onExpandLogs,
   searchInput,
+  highlightedProcessName = null,
 }: {
   visibleProcesses: Pm2Process[]
   pm2Statuses: string[]
@@ -75,6 +76,8 @@ export function Pm2Panel({
   onClearProcessLogs: (processId: number) => void
   onExpandLogs: (process: Pm2Process) => void
   searchInput?: ReactNode
+  /** 从别处跳转过来时要高亮 + 滚动到可视区域的进程名；命中后由调用方在展示一段时间后清空。 */
+  highlightedProcessName?: string | null
 }) {
   const { t } = useI18n()
   const { viewMode, setViewMode } = useViewMode()
@@ -133,6 +136,17 @@ export function Pm2Panel({
     },
   })
   const shortcutActive = selectedIndex !== null
+
+  // 从其它面板跳转过来时，一旦目标进程出现在当前渲染结果里就滚动到可视
+  // 区域；依赖 visibleProcesses 是因为数据可能还没加载完，加载完成后
+  // visibleProcesses 引用变化会重新触发这个 effect，再试一次查找目标卡片。
+  useEffect(() => {
+    if (!highlightedProcessName) return
+    const target = document.querySelector(
+      `[data-card-id="${highlightedProcessName}"]`,
+    )
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [highlightedProcessName, visibleProcesses])
 
   return (
     <section className="space-y-4 pb-5">
@@ -248,6 +262,7 @@ export function Pm2Panel({
             shortcutSelected: selectedIndex === index,
             shortcutReady: selectedIndex === index ? shortcutReady : true,
             shortcutDimmed: shortcutActive && selectedIndex !== index,
+            highlighted: highlightedProcessName === process.name,
           }
           return viewMode === 'grid' ? (
             <Pm2ProcessCard

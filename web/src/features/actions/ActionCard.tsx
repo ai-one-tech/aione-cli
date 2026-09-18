@@ -172,6 +172,8 @@ export function ActionCard({
   shortcutReady = true,
   /** 全局「等待操作」状态下，非选中的其他 cell 是否应该灰显以突出焦点。 */
   shortcutDimmed = false,
+  /** 从其它面板跳转过来时短暂高亮该卡片。 */
+  highlighted = false,
 }: {
   action: ActionDefinition
   run?: ActionRun
@@ -198,6 +200,7 @@ export function ActionCard({
   /** 选中后是否度过了 500ms 冷却期。false 时浮窗显示「加载中...」占位。 */
   shortcutReady?: boolean
   shortcutDimmed?: boolean
+  highlighted?: boolean
 }) {
   const { t } = useI18n()
   const status = run?.status ?? 'not_run'
@@ -280,10 +283,12 @@ export function ActionCard({
   return (
     <Card
       data-shortcut-selected={shortcutSelected || undefined}
+      data-card-id={action.id}
       className={cn(
         'relative flex h-[310px] min-w-0 flex-col gap-3 transition-all duration-150',
         shortcutSelected && 'ring-2 ring-primary shadow-md',
         shortcutDimmed && 'opacity-50',
+        highlighted && 'ring-2 ring-amber-400 shadow-md',
       )}
       onClick={() => onSelect(action, run)}
     >
@@ -374,14 +379,14 @@ export function ActionCard({
           )}
           <Badge tone={statusTone(status)}>{statusLabel(t, status)}</Badge>
           <PortsBar targetKind="action" targetId={action.id} />
-          <Button variant="ghost" className="h-8 w-8 px-0" onClick={(event) => { event.stopPropagation(); onView(action) }} aria-label={t('action.view')} title={t('action.view')}>
+          <Button variant="ghost" className="h-6 w-6 px-0" onClick={(event) => { event.stopPropagation(); onView(action) }} aria-label={t('action.view')} title={t('action.view')}>
             <Eye className="h-4 w-4" />
           </Button>
           {!readOnly && (
             <>
               <Button
                 variant="ghost"
-                className="h-8 w-8 px-0"
+                className="h-6 w-6 px-0"
                 onClick={(event) => {
                   event.stopPropagation()
                   onEdit(action)
@@ -392,7 +397,7 @@ export function ActionCard({
               </Button>
               <Button
                 variant="ghost"
-                className="h-8 w-8 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+                className="h-6 w-6 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
                 onClick={(event) => {
                   event.stopPropagation()
                   onDelete(action)

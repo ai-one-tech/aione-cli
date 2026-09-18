@@ -18,6 +18,7 @@ import {
   listLocalTools,
   stopLocalProcess,
 } from '../../lib/api'
+import { IntranetTunnelTool } from './IntranetTunnelTool'
 import { SqlQueryTool } from './SqlQueryTool'
 
 const LAST_ACTIVE_TOOL_STORAGE_KEY = 'aione-cli.local-tools.active-id'
@@ -72,7 +73,12 @@ function toolLabel(
  * 端口，并按 PID / 进程名 / 端口 / 可执行路径过滤，一键结束占用
  * 进程。后续新增工具时往 `localTools` 中追加即可。
  */
-export function LocalToolsPanel() {
+export function LocalToolsPanel({
+  onJumpToLinkedRecord,
+}: {
+  /** 透传给「内网穿透」工具，点击自动创建记录标题旁的跳转图标时触发。 */
+  onJumpToLinkedRecord?: (source: 'action' | 'pm2', targetId: string) => void
+}) {
   const { t } = useI18n()
   const [tools, setTools] = useState<LocalToolDescriptor[]>([])
   const [loadFailed, setLoadFailed] = useState(false)
@@ -159,6 +165,8 @@ export function LocalToolsPanel() {
           <LocalProcessesTool />
         ) : active.id === 'sql-query' ? (
           <SqlQueryTool />
+        ) : active.id === 'intranet-tunnel' ? (
+          <IntranetTunnelTool onJumpToLinkedRecord={onJumpToLinkedRecord} />
         ) : (
           <div className="flex items-center justify-center rounded-md border bg-card py-12">
             <p className="text-sm text-muted-foreground">

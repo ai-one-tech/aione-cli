@@ -32,6 +32,7 @@ export function Pm2ListRow({
   shortcutSelected = false,
   shortcutReady = true,
   shortcutDimmed = false,
+  highlighted = false,
 }: {
   process: Pm2Process
   hasLogs: boolean
@@ -45,6 +46,7 @@ export function Pm2ListRow({
   shortcutSelected?: boolean
   shortcutReady?: boolean
   shortcutDimmed?: boolean
+  highlighted?: boolean
 }) {
   const { t } = useI18n()
   const isOnline = process.status === 'online'
@@ -59,10 +61,12 @@ export function Pm2ListRow({
   return (
     <div
       data-shortcut-selected={shortcutSelected || undefined}
+      data-card-id={process.name}
       className={cn(
         'relative flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-card px-3 py-2.5 text-card-foreground shadow-sm transition-all duration-150',
         shortcutSelected && 'ring-2 ring-primary shadow-md',
         shortcutDimmed && 'opacity-50',
+        highlighted && 'ring-2 ring-amber-400 shadow-md',
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -93,7 +97,7 @@ export function Pm2ListRow({
         <PortsBar targetKind="pm2" targetId={process.name} />
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={() => onAction(process.id, 'start')}
           disabled={isOnline || pm2ActionPending}
           aria-label={t('pm2.start')}
@@ -103,7 +107,7 @@ export function Pm2ListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={() => onAction(process.id, 'stop')}
           disabled={!isOnline || pm2ActionPending}
           aria-label={t('pm2.stop')}
@@ -113,7 +117,7 @@ export function Pm2ListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={() => onAction(process.id, 'restart')}
           disabled={pm2ActionPending}
           aria-label={t('pm2.restart')}
@@ -123,7 +127,7 @@ export function Pm2ListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={() => onAction(process.id, 'reload')}
           disabled={pm2ActionPending}
           aria-label={t('pm2.reload')}
@@ -133,7 +137,7 @@ export function Pm2ListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={() => onClearLogs(process.id)}
           disabled={!hasLogs || flushLogsPending}
           aria-label={t('pm2.clearLogs')}
@@ -143,7 +147,7 @@ export function Pm2ListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0"
+          className="h-6 w-6 px-0"
           onClick={() => onExpandLogs(process)}
           disabled={!hasLogs}
           aria-label={t('pm2.expandLogs')}
@@ -153,7 +157,7 @@ export function Pm2ListRow({
         </Button>
         <Button
           variant="ghost"
-          className="h-8 w-8 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+          className="h-6 w-6 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
           onClick={() => onDelete(process)}
           aria-label={t('pm2.deleteProcess')}
           title={t('pm2.deleteProcess')}

@@ -427,7 +427,7 @@ function McpTab({ isAuthenticated }: { isAuthenticated: boolean }) {
                 <Button
                   type="button"
                   variant="ghost"
-                  className="h-8 w-8 px-0"
+                  className="h-6 w-6 px-0"
                   onClick={() => setShowToken((value) => !value)}
                   aria-label={showToken ? t('settings.mcpHideToken') : t('settings.mcpShowToken')}
                   title={showToken ? t('settings.mcpHideToken') : t('settings.mcpShowToken')}
@@ -437,7 +437,7 @@ function McpTab({ isAuthenticated }: { isAuthenticated: boolean }) {
                 <Button
                   type="button"
                   variant="ghost"
-                  className="h-8 w-8 px-0"
+                  className="h-6 w-6 px-0"
                   onClick={() => void navigator.clipboard?.writeText(mcpToken)}
                   aria-label={t('settings.copy')}
                   title={t('settings.copy')}
@@ -470,7 +470,7 @@ function CopyableInput({ value }: { value: string }) {
       <Button
         type="button"
         variant="ghost"
-        className="absolute right-1 top-1 h-8 w-8 px-0"
+        className="absolute right-1 top-1 h-6 w-6 px-0"
         onClick={() => void navigator.clipboard?.writeText(value)}
         aria-label={t('settings.copy')}
         title={t('settings.copy')}
@@ -489,7 +489,7 @@ function CopyableCode({ code }: { code: string }) {
       <Button
         type="button"
         variant="ghost"
-        className="absolute right-1 top-1 h-8 w-8 px-0"
+        className="absolute right-1 top-1 h-6 w-6 px-0"
         onClick={() => void navigator.clipboard?.writeText(code)}
         aria-label={t('settings.copy')}
         title={t('settings.copy')}

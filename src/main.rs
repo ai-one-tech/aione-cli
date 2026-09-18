@@ -361,6 +361,20 @@ async fn serve(
             }
         }
     }
+    // 内网穿透历史表的启动期 reconcile：把陈旧的 starting/running 行清成
+    // stopped（重启后旧 lt 子进程必然已退出）。必须在下面的自启动钩子拉起
+    // 新行之前执行，否则会有"reconcile 把刚拉起的新行也标成 stopped"的竞态。
+    match state.inner.db.reconcile_stale_intranet_tunnels() {
+        Ok(count) if count > 0 => {
+            tracing::info!(count, "reconciled stale intranet tunnels to stopped");
+        }
+        Ok(_) => {
+            tracing::debug!("startup intranet tunnel reconciler found no stale rows");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "startup intranet tunnel reconciler failed");
+        }
+    }
     let shutdown_state = state.clone();
     let cleanup_state = state.clone();
 
@@ -465,6 +479,91 @@ async fn serve(
             succeeded,
             failed = total - succeeded,
             "auto-start: finished executing auto-start entries"
+        );
+    });
+
+    // Auto-start hook（内网穿透 · 手动隧道）：延时执行所有勾选了"自动启动"的
+    // 手动隧道。复用同一个 auto_start_delay_secs，不新增独立配置项。独立
+    // tokio::spawn 块（不复用上面 action 自启动的 block）：目标类型不同，
+    // 混在一起会让函数更难读。
+    let intranet_auto_start_state = state.clone();
+    tokio::spawn(async move {
+        let (delay_secs, entries) = {
+            let cfg = intranet_auto_start_state.inner.config.read().await;
+            let delay = cfg.settings.auto_start_delay_secs;
+            match intranet_auto_start_state
+                .inner
+                .db
+                .list_auto_start_intranet_tunnels()
+            {
+                Ok(entries) => (delay, entries),
+                Err(err) => {
+                    tracing::warn!(error = %err, "auto-start intranet tunnels: list entries failed");
+                    return;
+                }
+            }
+        };
+        if entries.is_empty() {
+            tracing::debug!(
+                delay_secs,
+                "auto-start intranet tunnels: no enabled entries, skipping"
+            );
+            return;
+        }
+        tracing::info!(
+            count = entries.len(),
+            delay_secs,
+            "auto-start intranet tunnels: scheduled, waiting before kick-off"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+        tracing::info!(
+            count = entries.len(),
+            "auto-start intranet tunnels: delay elapsed, executing"
+        );
+        let mut handles = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let state = intranet_auto_start_state.clone();
+            handles.push(tokio::spawn(async move {
+                // 复用同一个 binding_key：重启后的自启动是同一条配置的延续，
+                // 按"新增一行历史"处理，与手动点"启动"走同一路径。
+                let binding_key = entry.binding_key.clone();
+                let result = state
+                    .inner
+                    .intranet_tunnels
+                    .start_manual(
+                        &binding_key,
+                        &entry.provider,
+                        &entry.name,
+                        &entry.forward_host,
+                        entry.port,
+                        entry.subdomain.as_deref(),
+                        entry.auto_start,
+                    )
+                    .await;
+                match result {
+                    Ok(_) => {
+                        tracing::info!(binding_key = %binding_key, "auto-start intranet tunnel: launched");
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            binding_key = %binding_key,
+                            error = %err,
+                            "auto-start intranet tunnel: failed to launch"
+                        );
+                        false
+                    }
+                }
+            }));
+        }
+        let total = handles.len();
+        let results = futures_util::future::join_all(handles).await;
+        let succeeded = results.iter().filter(|r| matches!(r, Ok(true))).count();
+        tracing::info!(
+            total,
+            succeeded,
+            failed = total - succeeded,
+            "auto-start intranet tunnels: finished executing"
         );
     });
 

@@ -1,4 +1,4 @@
-import { useRef, type MutableRefObject, type ReactNode } from 'react'
+import { useEffect, useRef, type MutableRefObject, type ReactNode } from 'react'
 import FilterX from 'lucide-react/dist/esm/icons/filter-x'
 import LayoutGrid from 'lucide-react/dist/esm/icons/layout-grid'
 import List from 'lucide-react/dist/esm/icons/list'
@@ -21,6 +21,7 @@ import { statusLabel, useI18n } from '../../i18n'
 export function ActionsPanel({
   actions,
   visibleActions,
+  statusCountActions,
   groups,
   selectedGroups,
   selectedStatuses,
@@ -57,9 +58,12 @@ export function ActionsPanel({
   searchPosition,
   beforeGroups,
   hidePanelHeader = false,
+  highlightedActionId = null,
 }: {
   actions: ActionDefinition[]
   visibleActions: ActionDefinition[]
+  /** 用于计算"运行状态"徽标数字的基准列表：按分组 + 名称搜索过滤，但不按状态过滤。省略时退化为 `actions`（不随筛选变化）。 */
+  statusCountActions?: ActionDefinition[]
   groups: string[]
   selectedGroups: string[]
   selectedStatuses: ActionStatusFilter[]
@@ -97,6 +101,8 @@ export function ActionsPanel({
   searchPosition?: 'before' | 'after' | 'before-tabs'
   beforeGroups?: ReactNode
   hidePanelHeader?: boolean
+  /** 从别处跳转过来时要高亮 + 滚动到可视区域的 action id；命中后由调用方在展示一段时间后清空。 */
+  highlightedActionId?: string | null
 }) {
   const { t } = useI18n()
   const { viewMode, setViewMode } = useViewMode()
@@ -106,8 +112,10 @@ export function ActionsPanel({
   ]
   const clearGroupsActive = selectedGroups.length > 0
   const clearStatusesActive = selectedStatuses.length > 0
-  // 各运行状态下的卡片数量，与是否被选中过滤无关——始终反映 `actions` 全量。
-  const statusCounts = actions.reduce<Partial<Record<ActionStatusFilter, number>>>((acc, action) => {
+  // 各运行状态下的卡片数量：随分组勾选 / 名称搜索实时变化，但故意不受状态
+  // 勾选本身影响——否则选中某个状态后，其它未选中状态的数字会被自身过滤
+  // 掉而失真，用户也就看不出切换到其它状态会命中多少条了。
+  const statusCounts = (statusCountActions ?? actions).reduce<Partial<Record<ActionStatusFilter, number>>>((acc, action) => {
     const status = (latestRun(action.id)?.status ?? 'not_run') as ActionStatusFilter
     acc[status] = (acc[status] ?? 0) + 1
     return acc
@@ -174,6 +182,18 @@ export function ActionsPanel({
     },
   })
   const shortcutActive = selectedIndex !== null
+
+  // 从其它面板跳转过来时，一旦目标卡片出现在当前渲染结果里就滚动到可视
+  // 区域。依赖 visibleActions 而不只是 highlightedActionId 本身，是因为
+  // 面板刚切换过来时数据可能还没加载完——数据到位后 visibleActions 引用
+  // 变化会重新触发这个 effect，再试一次查找目标卡片。
+  useEffect(() => {
+    if (!highlightedActionId) return
+    const target = document.querySelector(
+      `[data-card-id="${highlightedActionId}"]`,
+    )
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [highlightedActionId, visibleActions])
 
   return (
     <section className="space-y-4 pb-5">
@@ -323,6 +343,7 @@ export function ActionsPanel({
             shortcutSelected: selectedIndex === index,
             shortcutReady: selectedIndex === index ? shortcutReady : true,
             shortcutDimmed: shortcutActive && selectedIndex !== index,
+            highlighted: highlightedActionId === action.id,
           }
           return viewMode === 'grid' ? (
             <ActionCard

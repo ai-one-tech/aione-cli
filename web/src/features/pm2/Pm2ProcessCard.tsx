@@ -41,6 +41,8 @@ export function Pm2ProcessCard({
   shortcutReady = true,
   /** 全局「等待操作」状态下，非选中的其他进程是否应该灰显以突出焦点。 */
   shortcutDimmed = false,
+  /** 从其它面板跳转过来时短暂高亮该卡片。 */
+  highlighted = false,
 }: {
   process: Pm2Process
   logs: Pm2LogEvent[]
@@ -58,6 +60,7 @@ export function Pm2ProcessCard({
   shortcutSelected?: boolean
   shortcutReady?: boolean
   shortcutDimmed?: boolean
+  highlighted?: boolean
 }) {
   const { t } = useI18n()
   const isOnline = process.status === 'online'
@@ -96,10 +99,12 @@ export function Pm2ProcessCard({
 
   return (
     <Card
+      data-card-id={process.name}
       className={cn(
         'relative flex h-[400px] min-w-0 flex-col gap-3 transition-all duration-150',
         shortcutSelected && 'ring-2 ring-primary shadow-md',
         shortcutDimmed && 'opacity-50',
+        highlighted && 'ring-2 ring-amber-400 shadow-md',
       )}
     >
       <div className="flex items-start justify-between gap-3">
@@ -132,7 +137,7 @@ export function Pm2ProcessCard({
           <PortsBar targetKind="pm2" targetId={process.name} />
           <Button
             variant="ghost"
-            className="h-8 w-8 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+            className="h-6 w-6 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
             onClick={() => onDelete(process)}
             aria-label={t('pm2.deleteProcess')}
             title={t('pm2.deleteProcess')}

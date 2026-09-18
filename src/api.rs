@@ -15,7 +15,7 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,10 @@ pub struct AppStateInner {
     /// 端口探测 + localtunnel 动态域名管理。周期扫描运行中目标监听的端口，
     /// 命中 `port_tunnels` 配置的自动拉起 `lt`。见 [`crate::tunnel::PortManager`]。
     pub ports: crate::tunnel::PortManager,
+    /// 「内网穿透」工具的手动隧道管理（`source = 'manual'`）；action/pm2 来源
+    /// 仍由 `ports` 持有，这里只是统一面板的历史/生命周期入口。见
+    /// [`crate::tools::intranet_tunnel::IntranetTunnelManager`]。
+    pub intranet_tunnels: crate::tools::intranet_tunnel::IntranetTunnelManager,
     pub auth: AuthSettings,
     /// Centralized per-task heartbeat registry used by
     /// `GET /api/diagnostics/background`. See `diagnostics::Heartbeats`.
@@ -360,6 +364,8 @@ impl AppState {
             pm2.clone(),
         );
         ports.spawn_probe_loop(port_probe_interval);
+        let intranet_tunnels =
+            crate::tools::intranet_tunnel::IntranetTunnelManager::new(Arc::clone(&config_lock), db.clone());
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 paths,
@@ -372,6 +378,7 @@ impl AppState {
                 term_grid,
                 runs,
                 ports,
+                intranet_tunnels,
                 auth,
                 heartbeats,
                 http_client,
@@ -396,6 +403,7 @@ impl AppState {
         // 的服务），必须随 aione 一起关掉，否则会遗留孤儿进程占用子域名、
         // 重启后重复分配。Linux 下已额外挂了 PR_SET_PDEATHSIG 兜底硬崩溃。
         self.inner.ports.shutdown().await;
+        self.inner.intranet_tunnels.shutdown().await;
     }
 }
 
@@ -503,6 +511,22 @@ pub fn router(state: AppState) -> Router {
             post(stop_local_process_handler),
         )
         .route("/api/tools/sql-query", post(run_sql_query_handler))
+        .route(
+            "/api/tools/intranet-tunnel/tunnels",
+            get(list_intranet_tunnels).post(create_intranet_tunnel),
+        )
+        .route(
+            "/api/tools/intranet-tunnel/tunnels/:id/start",
+            post(start_intranet_tunnel),
+        )
+        .route(
+            "/api/tools/intranet-tunnel/tunnels/:id/stop",
+            post(stop_intranet_tunnel),
+        )
+        .route(
+            "/api/tools/intranet-tunnel/tunnels/:id",
+            put(update_intranet_tunnel).delete(delete_intranet_tunnel),
+        )
         .merge(crate::agent_provider::api::router())
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
@@ -2193,4 +2217,302 @@ async fn run_sql_query_handler(
         Ok(result) => Ok(Json(result)),
         Err(err) => Err(err.into()),
     }
+}
+
+/// 「内网穿透」创建请求。`provider` 目前只接受 `localtunnel`（白名单校验见
+/// `validate_intranet_tunnel_provider`），预留字段是为了未来 ngrok/frp 等
+/// 扩展时前端只需多传一个值，不需要改请求结构。
+#[derive(Debug, Deserialize)]
+struct CreateIntranetTunnelRequest {
+    name: String,
+    #[serde(default = "default_intranet_tunnel_provider")]
+    provider: String,
+    forward_host: String,
+    port: u16,
+    #[serde(default)]
+    subdomain: Option<String>,
+    #[serde(default)]
+    auto_start: bool,
+}
+
+fn default_intranet_tunnel_provider() -> String {
+    "localtunnel".to_string()
+}
+
+/// 当前支持的内网穿透实现方式白名单。新增方式时只改这一处 + `IntranetTunnelManager`
+/// 里的 match 分支，不需要动表结构（`provider` 是自由文本列）。
+const INTRANET_TUNNEL_PROVIDERS: &[&str] = &["localtunnel"];
+
+fn validate_intranet_tunnel_provider(provider: &str) -> Result<(), ApiError> {
+    if INTRANET_TUNNEL_PROVIDERS.contains(&provider) {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(&format!(
+            "不支持的内网穿透方式：{provider}，目前仅支持：{}",
+            INTRANET_TUNNEL_PROVIDERS.join(", ")
+        )))
+    }
+}
+
+async fn list_intranet_tunnels(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::db::IntranetTunnelRecord>>, ApiError> {
+    let db = state.inner.db.clone();
+    let entries = tokio::task::spawn_blocking(move || db.list_intranet_tunnels()).await??;
+    Ok(Json(entries))
+}
+
+async fn create_intranet_tunnel(
+    State(state): State<AppState>,
+    Json(req): Json<CreateIntranetTunnelRequest>,
+) -> Result<Json<crate::db::IntranetTunnelRecord>, ApiError> {
+    validate_intranet_tunnel_provider(&req.provider)?;
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("名称不能为空"));
+    }
+    if req.forward_host.trim().is_empty() {
+        return Err(ApiError::bad_request("转发 IP 不能为空"));
+    }
+    // 手动隧道首次创建：binding_key 由后端生成，"启动"续绑定时复用同一个 key。
+    let binding_key = Uuid::new_v4().to_string();
+    let record = state
+        .inner
+        .intranet_tunnels
+        .start_manual(
+            &binding_key,
+            &req.provider,
+            req.name.trim(),
+            req.forward_host.trim(),
+            req.port,
+            req.subdomain.as_deref(),
+            req.auto_start,
+        )
+        .await?;
+    Ok(Json(record))
+}
+
+/// 「内网穿透」编辑请求。不含 `provider`——编辑不允许更换实现方式，字段和
+/// 校验规则与 `CreateIntranetTunnelRequest` 保持一致。
+#[derive(Debug, Deserialize)]
+struct UpdateIntranetTunnelRequest {
+    name: String,
+    forward_host: String,
+    port: u16,
+    #[serde(default)]
+    subdomain: Option<String>,
+    #[serde(default)]
+    auto_start: bool,
+}
+
+/// 只允许编辑 `source = manual` 且当前处于 `stopped`/`error`（即"可以点启动"）
+/// 的记录：`forward_host`/`port`/`subdomain` 不会推送给一个正在跑的 lt 子
+/// 进程，运行中/启动中允许编辑会让卡片展示的配置和进程实际转发目标不一致。
+async fn update_intranet_tunnel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateIntranetTunnelRequest>,
+) -> Result<Json<crate::db::IntranetTunnelRecord>, ApiError> {
+    let db = state.inner.db.clone();
+    let lookup_id = id.clone();
+    let row = tokio::task::spawn_blocking(move || db.get_intranet_tunnel(&lookup_id))
+        .await??
+        .ok_or_else(|| ApiError::not_found("intranet tunnel not found"))?;
+
+    if row.source != "manual" {
+        return Err(ApiError::bad_request("仅手动创建的记录支持编辑"));
+    }
+    if !matches!(
+        row.status,
+        crate::db::IntranetTunnelStatus::Stopped | crate::db::IntranetTunnelStatus::Error
+    ) {
+        return Err(ApiError::bad_request(
+            "运行中/启动中时不可编辑，请先停止后再编辑",
+        ));
+    }
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("名称不能为空"));
+    }
+    if req.forward_host.trim().is_empty() {
+        return Err(ApiError::bad_request("转发 IP 不能为空"));
+    }
+
+    let db = state.inner.db.clone();
+    let (name, forward_host, port, subdomain, auto_start) = (
+        req.name.trim().to_string(),
+        req.forward_host.trim().to_string(),
+        req.port,
+        req.subdomain.clone(),
+        req.auto_start,
+    );
+    let update_id = id.clone();
+    tokio::task::spawn_blocking(move || {
+        db.update_intranet_tunnel_fields(
+            &update_id,
+            &name,
+            &forward_host,
+            port,
+            subdomain.as_deref(),
+            auto_start,
+        )
+    })
+    .await??;
+
+    let db = state.inner.db.clone();
+    let updated = tokio::task::spawn_blocking(move || db.get_intranet_tunnel(&id))
+        .await??
+        .ok_or_else(|| ApiError::not_found("intranet tunnel not found"))?;
+    Ok(Json(updated))
+}
+
+/// 该 binding_key 当前最新一行（`created_at` 最大者）。action/pm2 来源"启动"
+/// 会新增一行历史（`open_intranet_tunnel_attempt` 的续绑定语义），原 `id`
+/// 对应的行不会被更新，所以这里按 binding_key 重新定位最新状态，而不是直接
+/// 用调用方传入的旧 `id` 重新查询。
+async fn latest_intranet_tunnel_by_binding_key(
+    state: &AppState,
+    binding_key: &str,
+) -> Result<crate::db::IntranetTunnelRecord, ApiError> {
+    let db = state.inner.db.clone();
+    let entries = tokio::task::spawn_blocking(move || db.list_intranet_tunnels()).await??;
+    entries
+        .into_iter()
+        .filter(|r| r.binding_key == binding_key)
+        .max_by(|a, b| a.created_at.cmp(&b.created_at))
+        .ok_or_else(|| ApiError::not_found("intranet tunnel not found"))
+}
+
+async fn start_intranet_tunnel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::db::IntranetTunnelRecord>, ApiError> {
+    let db = state.inner.db.clone();
+    let lookup_id = id.clone();
+    let row = tokio::task::spawn_blocking(move || db.get_intranet_tunnel(&lookup_id))
+        .await??
+        .ok_or_else(|| ApiError::not_found("intranet tunnel not found"))?;
+
+    match row.source.as_str() {
+        "manual" => {
+            let record = state
+                .inner
+                .intranet_tunnels
+                .start_manual(
+                    &row.binding_key,
+                    &row.provider,
+                    &row.name,
+                    &row.forward_host,
+                    row.port,
+                    row.subdomain.as_deref(),
+                    row.auto_start,
+                )
+                .await?;
+            Ok(Json(record))
+        }
+        "action" | "pm2" => {
+            let target_kind = row
+                .target_kind
+                .clone()
+                .ok_or_else(|| ApiError::bad_request("记录缺少 target_kind"))?;
+            let target_id = row
+                .target_id
+                .clone()
+                .ok_or_else(|| ApiError::bad_request("记录缺少 target_id"))?;
+            // 与旧 Ports 面板 `PUT /api/port-tunnels/...` 走同一个函数，两个入口
+            // 永远操作同一份 port_tunnels / active 状态，不会出现状态分裂。
+            let info = state
+                .inner
+                .ports
+                .set_tunnel_wait(&target_kind, &target_id, row.port, row.subdomain.clone())
+                .await?;
+            if info.status == crate::tunnel::TunnelStatus::Error {
+                return Err(ApiError::bad_request(
+                    info.error.as_deref().unwrap_or("分配动态域名失败"),
+                ));
+            }
+            let updated = latest_intranet_tunnel_by_binding_key(&state, &row.binding_key).await?;
+            Ok(Json(updated))
+        }
+        other => Err(ApiError::bad_request(&format!("未知的来源：{other}"))),
+    }
+}
+
+async fn stop_intranet_tunnel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::db::IntranetTunnelRecord>, ApiError> {
+    let db = state.inner.db.clone();
+    let lookup_id = id.clone();
+    let row = tokio::task::spawn_blocking(move || db.get_intranet_tunnel(&lookup_id))
+        .await??
+        .ok_or_else(|| ApiError::not_found("intranet tunnel not found"))?;
+
+    match row.source.as_str() {
+        "manual" => {
+            state.inner.intranet_tunnels.stop_manual(&row.binding_key).await?;
+        }
+        "action" | "pm2" => {
+            let target_kind = row
+                .target_kind
+                .clone()
+                .ok_or_else(|| ApiError::bad_request("记录缺少 target_kind"))?;
+            let target_id = row
+                .target_id
+                .clone()
+                .ok_or_else(|| ApiError::bad_request("记录缺少 target_id"))?;
+            // 项目现状没有更细粒度的 disable 路径，"停止"在语义上等于"删配置"，
+            // 与旧 Ports 面板的"移除隧道"是同一个操作。
+            state
+                .inner
+                .ports
+                .remove_tunnel(&target_kind, &target_id, row.port)
+                .await?;
+        }
+        other => return Err(ApiError::bad_request(&format!("未知的来源：{other}"))),
+    }
+
+    let db = state.inner.db.clone();
+    let updated = tokio::task::spawn_blocking(move || db.get_intranet_tunnel(&id))
+        .await??
+        .ok_or_else(|| ApiError::not_found("intranet tunnel not found"))?;
+    Ok(Json(updated))
+}
+
+async fn delete_intranet_tunnel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let db = state.inner.db.clone();
+    let lookup_id = id.clone();
+    let row = tokio::task::spawn_blocking(move || db.get_intranet_tunnel(&lookup_id))
+        .await??
+        .ok_or_else(|| ApiError::not_found("intranet tunnel not found"))?;
+
+    // 若这行恰好是该 binding_key 当前 starting/running 的那行，删除前先执行
+    // 等价于"停止"的动作，避免出现"面板看不到了但 lt 进程还活着"的悬空态。
+    if matches!(
+        row.status,
+        crate::db::IntranetTunnelStatus::Starting | crate::db::IntranetTunnelStatus::Running
+    ) {
+        match row.source.as_str() {
+            "manual" => {
+                state.inner.intranet_tunnels.stop_manual(&row.binding_key).await?;
+            }
+            "action" | "pm2" => {
+                if let (Some(target_kind), Some(target_id)) =
+                    (row.target_kind.clone(), row.target_id.clone())
+                {
+                    state
+                        .inner
+                        .ports
+                        .remove_tunnel(&target_kind, &target_id, row.port)
+                        .await?;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let db = state.inner.db.clone();
+    tokio::task::spawn_blocking(move || db.delete_intranet_tunnel(&id)).await??;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }

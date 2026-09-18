@@ -461,7 +461,11 @@
       },
       "sql-query": {
         "name": "SQL 执行",
-        "description": "在 aione 数据库上执行只读 SELECT 查询"
+        "description": "执行AiOne Cli数据库的只读 SELECT 查询"
+      },
+      "intranet-tunnel": {
+        "name": "内网穿透",
+        "description": "管理内网转发产生记录"
       }
     },
     "sql": {
@@ -476,6 +480,92 @@
       "truncated": "结果已截断（超过 {limit} 行上限）",
       "unnamedColumn": "列 {index}",
       "noRows": "无结果"
+    },
+    "intranetTunnel": {
+      "title": "内网穿透",
+      "description": "统一管理手动创建和 Action / PM2 转发产生的 localtunnel 内网穿透绑定历史",
+      "create": "新建",
+      "refresh": "刷新",
+      "loading": "加载中…",
+      "empty": "当前没有匹配的内网穿透记录。",
+      "loadFailed": "内网穿透列表加载失败。",
+      "col": {
+        "name": "名称",
+        "provider": "类型",
+        "source": "来源",
+        "forward": "转发地址:端口",
+        "subdomain": "子域名",
+        "publicUrl": "公网地址",
+        "status": "状态",
+        "autoStart": "自动启动",
+        "actions": "操作"
+      },
+      "status": {
+        "starting": "启动中",
+        "running": "运行中",
+        "stopped": "已停止",
+        "error": "错误"
+      },
+      "source": {
+        "manual": "手动",
+        "pm2": "PM2"
+      },
+      "provider": {
+        "localtunnel": "LocalTunnel"
+      },
+      "start": "启动",
+      "stop": "停止",
+      "edit": "编辑",
+      "delete": "删除",
+      "autoStartYes": "是",
+      "autoStartNo": "否",
+      "noSubdomain": "—",
+      "noUrl": "—",
+      "copyUrl": "复制链接",
+      "urlCopied": "已复制链接",
+      "jumpToCard": "跳转到关联记录",
+      "jumpNotFound": "关联记录已不存在，无法跳转",
+      "createSuccess": "已创建内网穿透 {name}",
+      "createFailedGeneric": "创建内网穿透失败",
+      "startSuccess": "已启动 {name}",
+      "startFailedGeneric": "启动失败",
+      "stopSuccess": "已停止 {name}",
+      "stopFailedGeneric": "停止失败",
+      "updateSuccess": "已更新 {name}",
+      "updateFailedGeneric": "更新失败",
+      "deleteConfirmTitle": "确认删除内网穿透记录",
+      "deleteConfirmBody": "即将删除「{name}」的这条历史记录；若仍在运行会先停止对应隧道。",
+      "deleteConfirmButton": "确认删除",
+      "deleteSuccess": "已删除 {name}",
+      "deleteFailedGeneric": "删除失败",
+      "filterTabAll": "全部",
+      "filterNamePlaceholder": "按名称筛选",
+      "filterPortPlaceholder": "按端口筛选",
+      "filterDomainPlaceholder": "按子域名或公网地址筛选",
+      "filterStatusAll": "全部状态",
+      "form": {
+        "title": "新建内网穿透",
+        "editTitle": "编辑内网穿透",
+        "editDisabledHint": "运行中/启动中时不可编辑，请先停止后再编辑",
+        "providerLabel": "类型",
+        "nameLabel": "名称",
+        "namePlaceholder": "例如：本地调试服务",
+        "nameRequired": "请输入名称",
+        "subdomainLabel": "自定义域名前缀",
+        "subdomainPlaceholder": "留空 = 随机分配",
+        "subdomainHint": "自定义子域名标签；留空则由服务器随机分配。",
+        "forwardHostLabel": "转发 IP",
+        "forwardHostPlaceholder": "127.0.0.1",
+        "forwardHostRequired": "请输入转发 IP",
+        "portLabel": "端口",
+        "portPlaceholder": "1-65535",
+        "portRequired": "请输入端口",
+        "portInvalid": "端口必须是 1-65535 之间的整数",
+        "autoStartLabel": "自动启动",
+        "autoStartHint": "服务重启后自动重新拉起该隧道。",
+        "save": "保存",
+        "saveFailedGeneric": "保存失败"
+      }
     }
   },
   "pagination": {

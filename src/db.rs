@@ -6,8 +6,9 @@ use chrono::{DateTime, Utc};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::command::RunResponse;
 
@@ -170,6 +171,42 @@ create table if not exists port_tunnels (
     updated_at  text not null,
     primary key (target_kind, target_id, port)
 );
+
+-- ----------------------------------------------------------------------------
+-- 内网穿透（LocalTunnel 等）绑定历史：独立于 port_tunnels 的追加式历史表
+-- ----------------------------------------------------------------------------
+-- port_tunnels 是 "当前配置态"（同 target_kind/target_id/port 覆盖式 upsert），
+-- 这张表是 "历史/审计态"：每次绑定尝试新增一行，通过 binding_key 与
+-- port_tunnels 弱关联（无外键）。action/pm2 来源的 binding_key 与 port_tunnels
+-- 主键同构（"<target_kind>:<target_id>:<port>"）；manual 来源的 binding_key
+-- 是创建时生成的 uuid，"启动" 续绑定时复用同一个 binding_key。
+create table if not exists intranet_tunnels (
+    id           text primary key,               -- uuid
+    binding_key  text not null,                   -- action/pm2: "<target_kind>:<target_id>:<port>"
+                                                    -- manual: 首次创建时生成的 uuid，"启动"续绑定时复用
+    source       text not null,                   -- 'manual' | 'action' | 'pm2'（创建入口：谁触发了这次绑定）
+    provider     text not null default 'localtunnel', -- 内网穿透实现方式：目前只有 'localtunnel'，
+                                                    -- 预留给未来 ngrok/frp 等扩展；自由文本而非 CHECK
+                                                    -- 约束，新增方式不需要改表结构，只需后端白名单+
+                                                    -- 前端 i18n 各加一项
+    target_kind  text,                             -- action/pm2 来源必填；manual 为 null
+    target_id    text,                             -- action/pm2 来源必填；manual 为 null
+    name         text not null default '',         -- 用户填写的展示名；action/pm2 来源留空，前端回退显示 target_id
+    forward_host text not null default '127.0.0.1',
+    port         integer not null,
+    subdomain    text,
+    lt_host      text,                             -- 创建时快照的 settings.lt_host
+    auto_start   integer not null default 0,       -- 仅 manual 有意义；action/pm2 固定 0（自启仍由 port_tunnels.enabled 驱动）
+    status       text not null default 'starting',-- 'starting' | 'running' | 'stopped' | 'error'
+    last_url     text,
+    error        text,
+    created_at   text not null,
+    updated_at   text not null
+);
+create index if not exists idx_intranet_tunnels_binding_key on intranet_tunnels(binding_key, created_at desc);
+create index if not exists idx_intranet_tunnels_status on intranet_tunnels(status);
+create index if not exists idx_intranet_tunnels_provider on intranet_tunnels(provider);
+create index if not exists idx_intranet_tunnels_created on intranet_tunnels(created_at desc);
 
 -- ----------------------------------------------------------------------------
 -- 日志拆分存储 (PR 1 / 方案 B)
@@ -2370,6 +2407,348 @@ impl Database {
             params![target_kind, target_id, port as i64],
         )?;
         Ok(())
+    }
+}
+
+// -----------------------------------------------------------------------
+// intranet_tunnels：内网穿透绑定历史（追加式，与 port_tunnels 弱关联）
+// -----------------------------------------------------------------------
+
+/// 绑定尝试的运行状态。落库为 snake_case 文本，供前端直接按值渲染徽章。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntranetTunnelStatus {
+    /// lt 已 spawn，尚未解析到分配的 URL。
+    Starting,
+    /// 已拿到公网 URL，隧道可用。
+    Running,
+    /// 用户主动停止 / 目标消失 / lt 进程异常退出。
+    Stopped,
+    /// lt 未安装 / spawn 失败等。
+    Error,
+}
+
+impl IntranetTunnelStatus {
+    /// 未识别的旧值兜底为 `Starting`（与建表 `default 'starting'` 保持一致），
+    /// 不应该发生，但避免因为脏数据 panic。
+    fn from_db_str(value: &str) -> Self {
+        match value {
+            "running" => IntranetTunnelStatus::Running,
+            "stopped" => IntranetTunnelStatus::Stopped,
+            "error" => IntranetTunnelStatus::Error,
+            _ => IntranetTunnelStatus::Starting,
+        }
+    }
+}
+
+/// 一条内网穿透绑定历史行。
+#[derive(Debug, Clone, Serialize)]
+pub struct IntranetTunnelRecord {
+    pub id: String,
+    pub binding_key: String,
+    pub source: String,
+    pub provider: String,
+    pub target_kind: Option<String>,
+    pub target_id: Option<String>,
+    pub name: String,
+    pub forward_host: String,
+    pub port: u16,
+    pub subdomain: Option<String>,
+    pub lt_host: Option<String>,
+    pub auto_start: bool,
+    pub status: IntranetTunnelStatus,
+    pub last_url: Option<String>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// `open_intranet_tunnel_attempt` 的输入。不含 `id`：主键由该方法内部生成，
+/// 因为"是否真的要新增一行"要等查完最新一行的状态才能决定，调用方拿不到
+/// 提前分配 id 的意义。
+pub struct NewIntranetTunnel<'a> {
+    pub source: &'a str,
+    pub provider: &'a str,
+    pub target_kind: Option<&'a str>,
+    pub target_id: Option<&'a str>,
+    pub name: &'a str,
+    pub forward_host: &'a str,
+    pub port: u16,
+    pub subdomain: Option<&'a str>,
+    pub lt_host: Option<&'a str>,
+    pub auto_start: bool,
+    pub binding_key: &'a str,
+}
+
+impl Database {
+    fn map_intranet_tunnel(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntranetTunnelRecord> {
+        let status: String = row.get(12)?;
+        let created_at_str: String = row.get(15)?;
+        let updated_at_str: String = row.get(16)?;
+        Ok(IntranetTunnelRecord {
+            id: row.get(0)?,
+            binding_key: row.get(1)?,
+            source: row.get(2)?,
+            provider: row.get(3)?,
+            target_kind: row.get(4)?,
+            target_id: row.get(5)?,
+            name: row.get(6)?,
+            forward_host: row.get(7)?,
+            port: row.get::<_, i64>(8)? as u16,
+            subdomain: row.get(9)?,
+            lt_host: row.get(10)?,
+            auto_start: row.get::<_, i64>(11)? != 0,
+            status: IntranetTunnelStatus::from_db_str(&status),
+            last_url: row.get(13)?,
+            error: row.get(14)?,
+            created_at: parse_datetime(&created_at_str),
+            updated_at: parse_datetime(&updated_at_str),
+        })
+    }
+
+    /// 全部历史行，供「内网穿透」面板列表使用；前端自行做 Tab/字段筛选。
+    pub fn list_intranet_tunnels(&self) -> anyhow::Result<Vec<IntranetTunnelRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select id, binding_key, source, provider, target_kind, target_id, name, \
+             forward_host, port, subdomain, lt_host, auto_start, status, last_url, error, \
+             created_at, updated_at \
+             from intranet_tunnels order by created_at desc",
+        )?;
+        let rows = stmt.query_map([], Self::map_intranet_tunnel)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_intranet_tunnel(&self, id: &str) -> anyhow::Result<Option<IntranetTunnelRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select id, binding_key, source, provider, target_kind, target_id, name, \
+             forward_host, port, subdomain, lt_host, auto_start, status, last_url, error, \
+             created_at, updated_at \
+             from intranet_tunnels where id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], Self::map_intranet_tunnel)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 若该 binding_key 最新一行仍处于非终态（starting/running/error）则视为
+    /// 同一次绑定尝试的延续，直接返回该行（不新增行）；只有最新行是 'stopped'
+    /// 或该 binding_key 尚无记录时才真正 INSERT 新行。避免探测循环的自愈重试
+    /// （lt 未安装时每 tick 都会重新尝试 spawn）刷屏历史表。
+    pub fn open_intranet_tunnel_attempt(
+        &self,
+        new: NewIntranetTunnel<'_>,
+    ) -> anyhow::Result<IntranetTunnelRecord> {
+        let conn = self.conn()?;
+        {
+            let mut stmt = conn.prepare(
+                "select id, binding_key, source, provider, target_kind, target_id, name, \
+                 forward_host, port, subdomain, lt_host, auto_start, status, last_url, error, \
+                 created_at, updated_at \
+                 from intranet_tunnels where binding_key = ?1 order by created_at desc limit 1",
+            )?;
+            let mut rows = stmt.query_map(params![new.binding_key], Self::map_intranet_tunnel)?;
+            if let Some(row) = rows.next() {
+                let existing = row?;
+                if existing.status != IntranetTunnelStatus::Stopped {
+                    return Ok(existing);
+                }
+            }
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "insert into intranet_tunnels \
+                (id, binding_key, source, provider, target_kind, target_id, name, \
+                 forward_host, port, subdomain, lt_host, auto_start, status, last_url, error, \
+                 created_at, updated_at) \
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'starting', null, null, ?13, ?13)",
+            params![
+                id,
+                new.binding_key,
+                new.source,
+                new.provider,
+                new.target_kind,
+                new.target_id,
+                new.name,
+                new.forward_host,
+                new.port as i64,
+                new.subdomain,
+                new.lt_host,
+                new.auto_start as i64,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.get_intranet_tunnel(&id)?
+            .ok_or_else(|| anyhow::anyhow!("intranet_tunnels row missing right after insert"))
+    }
+
+    // 按 binding_key 更新"该 binding_key 最新一行"，供 PortManager 的 hook 使用
+    // （PortManager 内部按 target_kind/target_id/port 寻址，不持有历史行 id）。
+
+    pub fn mark_intranet_tunnel_active_by_key(
+        &self,
+        binding_key: &str,
+        url: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'running', last_url = ?2, error = null, \
+             updated_at = ?3 \
+             where id = (select id from intranet_tunnels where binding_key = ?1 \
+                         order by created_at desc limit 1)",
+            params![binding_key, url, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_intranet_tunnel_error_by_key(
+        &self,
+        binding_key: &str,
+        error: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'error', error = ?2, updated_at = ?3 \
+             where id = (select id from intranet_tunnels where binding_key = ?1 \
+                         order by created_at desc limit 1)",
+            params![binding_key, error, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_intranet_tunnel_stopped_by_key(&self, binding_key: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'stopped', updated_at = ?2 \
+             where id = (select id from intranet_tunnels where binding_key = ?1 \
+                         order by created_at desc limit 1)",
+            params![binding_key, now],
+        )?;
+        Ok(())
+    }
+
+    // 手动来源专用：manager 直接持有 row id，不需要按 binding_key 反查最新行。
+
+    pub fn mark_intranet_tunnel_active(&self, id: &str, url: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'running', last_url = ?2, error = null, \
+             updated_at = ?3 where id = ?1",
+            params![id, url, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_intranet_tunnel_error(&self, id: &str, error: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'error', error = ?2, updated_at = ?3 \
+             where id = ?1",
+            params![id, error, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_intranet_tunnel_stopped(&self, id: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'stopped', updated_at = ?2 where id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    /// 编辑手动隧道的静态字段（名称/转发地址/端口/子域名前缀/自动启动）。
+    /// 只订正这一行的展示配置，不触碰 `status`/`last_url`——不会影响正在跑的
+    /// lt 子进程，调用方（`update_intranet_tunnel` handler）已经把「运行中/
+    /// 启动中禁止编辑」的限制挡在前面了。
+    pub fn update_intranet_tunnel_fields(
+        &self,
+        id: &str,
+        name: &str,
+        forward_host: &str,
+        port: u16,
+        subdomain: Option<&str>,
+        auto_start: bool,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set name = ?2, forward_host = ?3, port = ?4, \
+             subdomain = ?5, auto_start = ?6, updated_at = ?7 where id = ?1",
+            params![
+                id,
+                name,
+                forward_host,
+                port as i64,
+                subdomain,
+                auto_start as i64,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_intranet_tunnel(&self, id: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        conn.execute("delete from intranet_tunnels where id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 启动期调用：把所有仍是 'starting'/'running' 的历史行清成 'stopped'
+    /// （重启后旧 lt 子进程必然已退出）。与 `runs` 表的 `reconcile_running_runs`
+    /// 同一模式：进程重启即视为旧任务失联，直接判定终态，不做存活探测。
+    pub fn reconcile_stale_intranet_tunnels(&self) -> anyhow::Result<usize> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        let updated = conn.execute(
+            "update intranet_tunnels set status = 'stopped', updated_at = ?1 \
+             where status in ('starting', 'running')",
+            params![now],
+        )?;
+        Ok(updated)
+    }
+
+    /// 取 source='manual' 且 auto_start=1 的每个 binding_key 最新一行
+    /// （GROUP BY binding_key HAVING max(created_at)，避免同一逻辑隧道的
+    /// 历史行被重复拉起）。
+    pub fn list_auto_start_intranet_tunnels(&self) -> anyhow::Result<Vec<IntranetTunnelRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select t.id, t.binding_key, t.source, t.provider, t.target_kind, t.target_id, \
+             t.name, t.forward_host, t.port, t.subdomain, t.lt_host, t.auto_start, t.status, \
+             t.last_url, t.error, t.created_at, t.updated_at \
+             from intranet_tunnels t \
+             inner join ( \
+                 select binding_key, max(created_at) as max_created_at \
+                 from intranet_tunnels \
+                 where source = 'manual' and auto_start = 1 \
+                 group by binding_key \
+             ) latest on latest.binding_key = t.binding_key \
+                       and latest.max_created_at = t.created_at \
+             where t.source = 'manual' and t.auto_start = 1",
+        )?;
+        let rows = stmt.query_map([], Self::map_intranet_tunnel)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }
 

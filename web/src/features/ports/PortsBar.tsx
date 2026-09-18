@@ -34,7 +34,7 @@ export function PortsBar({
         type="button"
         variant="ghost"
         className={cn(
-          'h-8 w-8 px-0',
+          'h-6 w-6 px-0',
           hasPorts
             ? 'text-emerald-600 hover:text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400'
             : 'text-muted-foreground hover:text-muted-foreground hover:bg-muted/50',

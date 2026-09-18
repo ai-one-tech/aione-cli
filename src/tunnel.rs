@@ -21,6 +21,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
 
 use crate::action::{ActionRunManager, ActionRunStatus, LogInclusion};
@@ -465,29 +466,15 @@ impl PortManager {
         }
         let lt_host = self.config.read().await.settings.lt_host.trim().to_string();
 
-        let mut cmd = Command::new("lt");
-        cmd.arg("--port").arg(port.to_string());
-        if !lt_host.is_empty() {
-            cmd.arg("--host").arg(&lt_host);
-        }
-        if let Some(sub) = subdomain.as_deref() {
-            if !sub.is_empty() {
-                cmd.arg("--subdomain").arg(sub);
-            }
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // Linux：让 lt 随 aione 一起退出，避免硬崩溃后遗留孤儿隧道进程。
-        #[cfg(target_os = "linux")]
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        // 历史表记一次绑定尝试：binding_key 与 (kind, id, port) 主键同构，
+        // 与 port_tunnels 弱关联（无外键）；source 直接复用 kind（"action" | "pm2"）。
+        let binding_key = format!("{kind}:{id}:{port}");
+        self.record_intranet_tunnel_attempt(kind, id, port, subdomain.as_deref(), &lt_host, &binding_key)
+            .await;
+
+        // action/pm2 路径始终转发到隐式 127.0.0.1（local_host = None），现状不变；
+        // "转发 IP" 是手动隧道（`tools::intranet_tunnel`）才有的需求。
+        let mut cmd = build_lt_command(port, None, subdomain.as_deref(), &lt_host);
 
         let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
         match cmd.spawn() {
@@ -515,12 +502,7 @@ impl PortManager {
                 None
             }
             Err(err) => {
-                let msg = if err.kind() == std::io::ErrorKind::NotFound {
-                    "不存在 localtunnel，请安装后再试，执行 `npm install -g localtunnel` 进行安装"
-                        .to_string()
-                } else {
-                    format!("启动 lt 失败: {err}")
-                };
+                let msg = spawn_lt_error_message(&err);
                 tracing::warn!(kind, id, port, error = %err, "spawn lt failed");
                 {
                     let mut active = self.active.lock().await;
@@ -536,60 +518,112 @@ impl PortManager {
                         },
                     );
                 }
+                let db = self.db.clone();
+                let (bk, m) = (binding_key.clone(), msg.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    db.mark_intranet_tunnel_error_by_key(&bk, &m)
+                })
+                .await;
                 Some(msg)
             }
         }
     }
 
-    /// 读取 lt stdout 解析 URL；select! 同时监听 child 退出与 stop 通知。
-    /// 退出时只移除仍属于本任务（gen 匹配）的条目，避免误删同 key 的新隧道。
+    /// 写 `intranet_tunnels` 历史表一次绑定尝试（action/pm2 来源）。失败只记
+    /// 警告日志，不影响隧道本身的 spawn 流程——历史表是审计态，不是隧道能否
+    /// 工作的前提。见 `db::Database::open_intranet_tunnel_attempt`。
+    async fn record_intranet_tunnel_attempt(
+        &self,
+        kind: &str,
+        id: &str,
+        port: u16,
+        subdomain: Option<&str>,
+        lt_host: &str,
+        binding_key: &str,
+    ) {
+        let db = self.db.clone();
+        let source = kind.to_string();
+        let target_kind = kind.to_string();
+        let target_id = id.to_string();
+        let subdomain = subdomain.map(|s| s.to_string());
+        let lt_host = if lt_host.is_empty() {
+            None
+        } else {
+            Some(lt_host.to_string())
+        };
+        let bk = binding_key.to_string();
+        let result = tokio::task::spawn_blocking(move || {
+            db.open_intranet_tunnel_attempt(crate::db::NewIntranetTunnel {
+                source: &source,
+                provider: "localtunnel",
+                target_kind: Some(&target_kind),
+                target_id: Some(&target_id),
+                name: "",
+                forward_host: "127.0.0.1",
+                port,
+                subdomain: subdomain.as_deref(),
+                lt_host: lt_host.as_deref(),
+                auto_start: false,
+                binding_key: &bk,
+            })
+        })
+        .await;
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(kind, id, port, error = %err, "record intranet tunnel attempt failed")
+            }
+            Err(err) => {
+                tracing::warn!(kind, id, port, error = %err, "record intranet tunnel attempt task join failed")
+            }
+        }
+    }
+
+    /// 读取 lt stdout 解析 URL（委托给共享的 `run_lt_reader`）；函数返回即代表
+    /// 该 lt 子进程生命周期结束（正常退出 / 异常退出 / 收到 stop 通知）。
+    /// 退出时只移除仍属于本任务（gen 匹配）的条目，避免误删同 key 的新隧道；
+    /// 历史表落 `stopped` 同理只在"未被更新的 gen 取代"时写，否则会把新一次
+    /// 绑定尝试的历史行错误地标记成已停止。
     async fn run_tunnel_task(
         &self,
         key: TunnelKey,
         gen: u64,
-        mut child: tokio::process::Child,
+        child: tokio::process::Child,
         stdout: Option<tokio::process::ChildStdout>,
         stop: Arc<Notify>,
     ) {
         let (kind, id, port) = key.clone();
-        let mut lines = stdout.map(|out| BufReader::new(out).lines());
-
-        loop {
-            tokio::select! {
-                maybe_line = async {
-                    match lines.as_mut() {
-                        Some(l) => l.next_line().await,
-                        None => Ok(None),
-                    }
-                } => {
-                    match maybe_line {
-                        Ok(Some(line)) => {
-                            if let Some(url) = extract_url(&line) {
-                                self.mark_tunnel_url(&key, gen, url).await;
-                            }
-                        }
-                        // stdout EOF 或读错误：不立即退出，等 child.wait 收尾。
-                        Ok(None) | Err(_) => {
-                            lines = None;
-                        }
-                    }
-                }
-                status = child.wait() => {
-                    tracing::debug!(kind = %kind, id = %id, port, ?status, "lt process exited");
-                    break;
-                }
-                _ = stop.notified() => {
-                    let _ = child.kill().await;
-                    break;
-                }
-            }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let reader = tokio::spawn(run_lt_reader(child, stdout, stop, tx));
+        while let Some(LtEvent::Url(url)) = rx.recv().await {
+            self.mark_tunnel_url(&key, gen, url).await;
         }
+        // `rx` 只在 `run_lt_reader` 退出（丢弃 `events` sender）时收到 None，
+        // 即该 lt 子进程的生命周期已结束；等它彻底 join 完避免遗留任务。
+        let _ = reader.await;
 
-        {
+        let should_mark_stopped = {
             let mut active = self.active.lock().await;
-            if active.get(&key).map(|t| t.gen == gen).unwrap_or(false) {
-                active.remove(&key);
+            match active.get(&key) {
+                Some(t) if t.gen == gen => {
+                    active.remove(&key);
+                    true
+                }
+                // 已被 stop_tunnel_process 提前摘除（用户主动停止 / 目标消失）：
+                // 仍应写 stopped。
+                None => true,
+                // 已被更新的 gen 取代（如改子域名重启）：这次退出属于旧任务，
+                // 不动 active，也不要用 binding_key 误写覆盖新任务的历史行。
+                Some(_) => false,
             }
+        };
+        if should_mark_stopped {
+            let db = self.db.clone();
+            let binding_key = format!("{kind}:{id}:{port}");
+            let _ = tokio::task::spawn_blocking(move || {
+                db.mark_intranet_tunnel_stopped_by_key(&binding_key)
+            })
+            .await;
         }
         self.emit_target(&kind, &id).await;
     }
@@ -616,6 +650,12 @@ impl PortManager {
         let (k, i, u) = (kind.clone(), id.clone(), url.clone());
         let _ = tokio::task::spawn_blocking(move || db.update_port_tunnel_url(&k, &i, port, &u))
             .await;
+        let db2 = self.db.clone();
+        let (binding_key, u2) = (format!("{kind}:{id}:{port}"), url.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            db2.mark_intranet_tunnel_active_by_key(&binding_key, &u2)
+        })
+        .await;
         self.emit_target(&kind, &id).await;
     }
 
@@ -729,6 +769,109 @@ impl PortManager {
     async fn emit_target(&self, kind: &str, id: &str) {
         let event = self.build_event(kind, id).await;
         let _ = self.sender.send(event);
+    }
+}
+
+/// 构建拉起 `lt` 的命令。`local_host` 是"转发 IP"需求的落地点（`lt --local-host`，
+/// 依据 localtunnel 官方 README 的参数命名；未验证过本机是否装有支持该参数的
+/// 版本，若实测参数名不对需要回来改这一处）：`PortManager::ensure_tunnel`
+/// （action/pm2 路径）恒传 `None`，隐式转发到 127.0.0.1，行为与现状完全一致；
+/// `tools::intranet_tunnel`（手动路径）总是传 `Some(forward_host)`。
+pub(crate) fn build_lt_command(
+    port: u16,
+    local_host: Option<&str>,
+    subdomain: Option<&str>,
+    lt_host: &str,
+) -> Command {
+    let mut cmd = Command::new("lt");
+    cmd.arg("--port").arg(port.to_string());
+    if !lt_host.is_empty() {
+        cmd.arg("--host").arg(lt_host);
+    }
+    if let Some(host) = local_host {
+        if !host.is_empty() {
+            cmd.arg("--local-host").arg(host);
+        }
+    }
+    if let Some(sub) = subdomain {
+        if !sub.is_empty() {
+            cmd.arg("--subdomain").arg(sub);
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Linux：让 lt 随 aione 一起退出，避免硬崩溃后遗留孤儿隧道进程。
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd
+}
+
+/// `Command::spawn()` 失败时的用户可读说明；未安装 lt（ENOENT）给出安装指引，
+/// 其余错误原样带出。action/pm2 与手动路径共用同一份文案。
+pub(crate) fn spawn_lt_error_message(err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        "不存在 localtunnel，请安装后再试，执行 `npm install -g localtunnel` 进行安装".to_string()
+    } else {
+        format!("启动 lt 失败: {err}")
+    }
+}
+
+/// `run_lt_reader` 向调用方转发的事件。目前只有拿到公网 URL 这一种；子进程
+/// 退出本身不通过事件表达——调用方通过 `run_lt_reader` 这个 future 的完成
+/// （即 `events` sender 被丢弃、接收端 `recv()` 拿到 `None`）来感知生命周期结束。
+pub(crate) enum LtEvent {
+    Url(String),
+}
+
+/// 读取 lt stdout 解析 URL 并通过 `events` 转发；`select!` 同时监听 child 退出
+/// 与 `stop` 通知。函数返回即代表该 lt 子进程的生命周期已结束（正常/异常退出，
+/// 或收到 stop 通知后被杀）。`ensure_tunnel`（action/pm2）与 `IntranetTunnelManager`
+/// （手动）共用这一份读取/收尾逻辑。
+pub(crate) async fn run_lt_reader(
+    mut child: tokio::process::Child,
+    stdout: Option<tokio::process::ChildStdout>,
+    stop: Arc<Notify>,
+    events: UnboundedSender<LtEvent>,
+) {
+    let mut lines = stdout.map(|out| BufReader::new(out).lines());
+
+    loop {
+        tokio::select! {
+            maybe_line = async {
+                match lines.as_mut() {
+                    Some(l) => l.next_line().await,
+                    None => Ok(None),
+                }
+            } => {
+                match maybe_line {
+                    Ok(Some(line)) => {
+                        if let Some(url) = extract_url(&line) {
+                            let _ = events.send(LtEvent::Url(url));
+                        }
+                    }
+                    // stdout EOF 或读错误：不立即退出，等 child.wait 收尾。
+                    Ok(None) | Err(_) => {
+                        lines = None;
+                    }
+                }
+            }
+            status = child.wait() => {
+                tracing::debug!(?status, "lt process exited");
+                break;
+            }
+            _ = stop.notified() => {
+                let _ = child.kill().await;
+                break;
+            }
+        }
     }
 }
 

@@ -24,6 +24,8 @@ use tokio::process::Command;
 
 use crate::shell;
 
+pub mod intranet_tunnel;
+
 /// 工具元数据，前端用它在「本地工具」页的左侧列出工具。
 ///
 /// `name` / `description` 是固定中文，只作为旧前端 / 非 Web 调用方
@@ -53,6 +55,11 @@ pub fn list_tools() -> Vec<ToolDescriptor> {
             id: "sql-query".to_string(),
             name: "SQL 执行".to_string(),
             description: "在 aione 数据库上执行只读 SELECT 查询".to_string(),
+        },
+        ToolDescriptor {
+            id: "intranet-tunnel".to_string(),
+            name: "内网穿透".to_string(),
+            description: "统一管理手动 / Action 转发创建的 localtunnel 内网穿透绑定".to_string(),
         },
     ]
 }
