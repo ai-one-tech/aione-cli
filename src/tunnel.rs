@@ -5,7 +5,7 @@
 // - 一个周期性探测循环（间隔取 settings.port_probe_interval_secs）：每轮收集
 //   运行中目标及其 root pid，用 `port_probe::PortScan` 算出各目标监听的端口，
 //   diff 后按 target 广播 `PortsEvent`；这就是"卡片启动后挂的钩子"——探测到端口
-//   即查 `port_tunnels`，命中且 enabled 的端口自动拉起 `lt`。
+//   即查 `port_tunnels`，命中且 auto_start 的端口自动拉起 `lt`。
 // - lt 子进程管理：`(target_kind, target_id, port)` 唯一。解析 lt stdout 的 URL
 //   写回 DB + 广播。lt 子进程绑定 aione 生命周期（Linux 下 PR_SET_PDEATHSIG，
 //   aione 退出即随之退出；正常关停走 shutdown()），重启后由探测循环自动重连。
@@ -61,6 +61,8 @@ pub struct TunnelInfo {
     /// 错误态下的说明（如"未安装 localtunnel"）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 是否随目标（action run / pm2 进程）重新出现而自动拉起隧道。
+    pub auto_start: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,14 +167,18 @@ impl PortManager {
     // REST 入口
     // ------------------------------------------------------------------
 
-    /// 存库 + 立即（重新）拉起 lt。`subdomain` 为空 = 随机。返回 lt **立即** spawn
-    /// 失败时的错误说明（如未安装 lt）；spawn 成功（URL 稍后异步解析）时返回 None。
+    /// 存库 + 立即（重新）拉起 lt。`subdomain` 为空 = 随机。`auto_start` 是用户
+    /// 在编辑弹窗里勾选的"随目标启动自动拉起"开关，随配置一起落库，但**不影响
+    /// 本次的立即起隧道**——点保存永远马上起一次，方便预览分配到的域名。
+    /// 返回 lt **立即** spawn 失败时的错误说明（如未安装 lt）；spawn 成功（URL
+    /// 稍后异步解析）时返回 None。
     async fn apply_tunnel(
         &self,
         target_kind: &str,
         target_id: &str,
         port: u16,
         subdomain: Option<String>,
+        auto_start: bool,
     ) -> anyhow::Result<Option<String>> {
         let sub = subdomain
             .map(|s| s.trim().to_string())
@@ -184,12 +190,14 @@ impl PortManager {
             sub.clone(),
         );
         tokio::task::spawn_blocking(move || {
-            db.upsert_port_tunnel(&k, &i, port, s.as_deref())
+            db.upsert_port_tunnel(&k, &i, port, s.as_deref(), auto_start)
         })
         .await??;
         // 立即（重新）拉起隧道以应用新子域名：先停旧的，再按新配置起。
         self.stop_tunnel_process(target_kind, target_id, port).await;
-        let spawn_err = self.ensure_tunnel(target_kind, target_id, port, sub).await;
+        let spawn_err = self
+            .ensure_tunnel(target_kind, target_id, port, sub, auto_start)
+            .await;
         self.emit_target(target_kind, target_id).await;
         Ok(spawn_err)
     }
@@ -208,6 +216,7 @@ impl PortManager {
         target_id: &str,
         port: u16,
         subdomain: Option<String>,
+        auto_start: bool,
     ) -> anyhow::Result<TunnelInfo> {
         let sub = subdomain
             .as_ref()
@@ -216,7 +225,7 @@ impl PortManager {
 
         // 立即 spawn 失败（如未安装 lt）：直接把错误带回，不进等待循环。
         if let Some(err) = self
-            .apply_tunnel(target_kind, target_id, port, subdomain)
+            .apply_tunnel(target_kind, target_id, port, subdomain, auto_start)
             .await?
         {
             return Ok(TunnelInfo {
@@ -225,6 +234,7 @@ impl PortManager {
                 url: None,
                 status: TunnelStatus::Error,
                 error: Some(err),
+                auto_start,
             });
         }
 
@@ -243,6 +253,7 @@ impl PortManager {
                                 url: t.url.clone(),
                                 status: TunnelStatus::Active,
                                 error: None,
+                                auto_start,
                             });
                         }
                         TunnelStatus::Error => {
@@ -252,6 +263,7 @@ impl PortManager {
                                 url: None,
                                 status: TunnelStatus::Error,
                                 error: t.error.clone(),
+                                auto_start,
                             });
                         }
                         // Starting / Stopped：URL 尚未解析出来，继续等。
@@ -267,6 +279,7 @@ impl PortManager {
                             error: Some(
                                 "localtunnel 隧道进程已退出，未能分配域名，请重试".to_string(),
                             ),
+                            auto_start,
                         });
                     }
                 }
@@ -280,6 +293,7 @@ impl PortManager {
                     error: Some(
                         "等待分配动态域名超时，请稍后在端口列表查看隧道状态".to_string(),
                     ),
+                    auto_start,
                 });
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -392,9 +406,11 @@ impl PortManager {
         }
     }
 
-    /// 对齐某目标的隧道：为配置了域名的端口拉起 lt，为已消失端口停 lt。
+    /// 对齐某目标的隧道：为开启了自动启动的端口拉起 lt，为已消失端口停 lt。
     async fn reconcile_target_tunnels(&self, kind: &str, id: &str, ports: &[u16]) {
-        // 起：命中 enabled 配置且端口在监听。
+        // 起：命中 auto_start 配置且端口在监听。仅"已配置域名"（`enabled`）
+        // 不再足以触发自动拉起——那是移除掉的旧隐式行为，现在必须显式勾选
+        // `auto_start` 才会随目标重新出现而自动起隧道。
         for &port in ports {
             let db = self.db.clone();
             let (k, i) = (kind.to_string(), id.to_string());
@@ -404,13 +420,13 @@ impl PortManager {
                 .and_then(Result::ok)
                 .flatten();
             if let Some(cfg) = cfg {
-                if cfg.enabled {
+                if cfg.auto_start {
                     let already = {
                         let active = self.active.lock().await;
                         active.contains_key(&(kind.to_string(), id.to_string(), port))
                     };
                     if !already {
-                        self.ensure_tunnel(kind, id, port, cfg.subdomain).await;
+                        self.ensure_tunnel(kind, id, port, cfg.subdomain, true).await;
                     }
                 }
             }
@@ -456,6 +472,7 @@ impl PortManager {
         id: &str,
         port: u16,
         subdomain: Option<String>,
+        auto_start: bool,
     ) -> Option<String> {
         let key: TunnelKey = (kind.to_string(), id.to_string(), port);
         {
@@ -469,8 +486,16 @@ impl PortManager {
         // 历史表记一次绑定尝试：binding_key 与 (kind, id, port) 主键同构，
         // 与 port_tunnels 弱关联（无外键）；source 直接复用 kind（"action" | "pm2"）。
         let binding_key = format!("{kind}:{id}:{port}");
-        self.record_intranet_tunnel_attempt(kind, id, port, subdomain.as_deref(), &lt_host, &binding_key)
-            .await;
+        self.record_intranet_tunnel_attempt(
+            kind,
+            id,
+            port,
+            subdomain.as_deref(),
+            &lt_host,
+            &binding_key,
+            auto_start,
+        )
+        .await;
 
         // action/pm2 路径始终转发到隐式 127.0.0.1（local_host = None），现状不变；
         // "转发 IP" 是手动隧道（`tools::intranet_tunnel`）才有的需求。
@@ -540,6 +565,7 @@ impl PortManager {
         subdomain: Option<&str>,
         lt_host: &str,
         binding_key: &str,
+        auto_start: bool,
     ) {
         let db = self.db.clone();
         let source = kind.to_string();
@@ -563,7 +589,7 @@ impl PortManager {
                 port,
                 subdomain: subdomain.as_deref(),
                 lt_host: lt_host.as_deref(),
-                auto_start: false,
+                auto_start,
                 binding_key: &bk,
             })
         })
@@ -751,6 +777,7 @@ impl PortManager {
                             .or_else(|| cfg.and_then(|c| c.last_url.clone())),
                         status: act.map(|a| a.status).unwrap_or(TunnelStatus::Stopped),
                         error: act.and_then(|a| a.error.clone()),
+                        auto_start: cfg.map(|c| c.auto_start).unwrap_or(false),
                     })
                 } else {
                     None

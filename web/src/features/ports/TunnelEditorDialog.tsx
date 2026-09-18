@@ -5,6 +5,7 @@ import Copy from 'lucide-react/dist/esm/icons/copy'
 import ExternalLink from 'lucide-react/dist/esm/icons/external-link'
 
 import { Button } from '../../components/ui/button'
+import { Checkbox } from '../../components/ui/checkbox'
 import { Dialog } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
 import { api } from '../../lib/api'
@@ -34,13 +35,15 @@ export function TunnelEditorDialog({
   const { t } = useI18n()
   const tunnel = entry.tunnel
   const [subdomain, setSubdomain] = useState(tunnel?.subdomain ?? '')
+  const [autoStart, setAutoStart] = useState(tunnel?.auto_start ?? false)
   const [saving, setSaving] = useState(false)
   const [removing, setRemoving] = useState(false)
 
   // 编辑其它端口时组件复用，重挂 entry 后同步一次输入框初值。
   useEffect(() => {
     setSubdomain(entry.tunnel?.subdomain ?? '')
-  }, [entry.port, entry.tunnel?.subdomain])
+    setAutoStart(entry.tunnel?.auto_start ?? false)
+  }, [entry.port, entry.tunnel?.subdomain, entry.tunnel?.auto_start])
 
   const settingsQuery = useQuery({
     queryKey: ['settings'],
@@ -65,6 +68,7 @@ export function TunnelEditorDialog({
         targetId,
         entry.port,
         trimmedSubdomain || undefined,
+        autoStart,
       )
       portsStore.applyTunnelUpdate(targetKind, targetId, entry.port, info)
       pushToast('success', t('ports.tunnelSaved'))
@@ -150,6 +154,17 @@ export function TunnelEditorDialog({
             </p>
           )}
         </div>
+
+        <label className="flex cursor-pointer items-center gap-2 rounded-md border bg-card px-3 py-2">
+          <Checkbox
+            checked={autoStart}
+            onChange={(event) => setAutoStart(event.target.checked)}
+          />
+          <div className="space-y-0.5">
+            <span className="text-sm font-medium">{t('ports.autoStartLabel')}</span>
+            <p className="text-xs text-muted-foreground">{t('ports.autoStartHint')}</p>
+          </div>
+        </label>
 
         {tunnel != null && (
           <div className="space-y-2 rounded-md border border-border/60 bg-muted/30 p-3">

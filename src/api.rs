@@ -1200,6 +1200,9 @@ struct SetPortTunnelRequest {
     /// 子域名标签；留空 / 省略 = 由 lt 服务器随机分配。
     #[serde(default)]
     subdomain: Option<String>,
+    /// 是否随目标（action run / pm2 进程）重新出现而自动拉起隧道；省略 = 关闭。
+    #[serde(default)]
+    auto_start: bool,
 }
 
 /// 校验 target_kind：仅 "action"（含 term-grid）/ "pm2" 两类。
@@ -1223,7 +1226,7 @@ async fn set_port_tunnel(
     let info = state
         .inner
         .ports
-        .set_tunnel_wait(&target_kind, &target_id, port, req.subdomain)
+        .set_tunnel_wait(&target_kind, &target_id, port, req.subdomain, req.auto_start)
         .await?;
     // lt 未安装 / spawn 失败 / 超时：回 4xx 让前端 toast 出明确原因（含安装指引）。
     if info.status == crate::tunnel::TunnelStatus::Error {
@@ -2419,10 +2422,18 @@ async fn start_intranet_tunnel(
                 .ok_or_else(|| ApiError::bad_request("记录缺少 target_id"))?;
             // 与旧 Ports 面板 `PUT /api/port-tunnels/...` 走同一个函数，两个入口
             // 永远操作同一份 port_tunnels / active 状态，不会出现状态分裂。
+            // `auto_start` 沿用历史记录里最近一次落库的值，避免"从内网穿透列表
+            // 手动点启动"这个动作意外把端口设置里的自动启动开关悄悄改掉。
             let info = state
                 .inner
                 .ports
-                .set_tunnel_wait(&target_kind, &target_id, row.port, row.subdomain.clone())
+                .set_tunnel_wait(
+                    &target_kind,
+                    &target_id,
+                    row.port,
+                    row.subdomain.clone(),
+                    row.auto_start,
+                )
                 .await?;
             if info.status == crate::tunnel::TunnelStatus::Error {
                 return Err(ApiError::bad_request(

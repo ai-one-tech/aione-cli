@@ -64,6 +64,8 @@ export type PortTunnelInfo = {
   status: PortTunnelStatus
   /** 错误态说明（如未安装 lt）。 */
   error?: string | null
+  /** 是否随目标（action run / pm2 进程）重新出现而自动拉起隧道。 */
+  auto_start: boolean
 }
 
 export type PortEntry = {

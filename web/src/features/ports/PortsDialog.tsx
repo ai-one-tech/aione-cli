@@ -39,7 +39,7 @@ export function PortsDialog({
       open
       title={t('ports.dialogTitle', { target: targetId })}
       onClose={onClose}
-      className="max-w-xl"
+      className="max-w-2xl"
     >
       {ports.length === 0 ? (
         <div className="flex flex-col items-center gap-2 py-10 text-muted-foreground">
@@ -52,6 +52,7 @@ export function PortsDialog({
             <TableRow>
               <TableHead className="w-24">{t('ports.colPort')}</TableHead>
               <TableHead>{t('ports.colDomain')}</TableHead>
+              <TableHead className="w-20">{t('ports.colAutoStart')}</TableHead>
               <TableHead className="w-12" aria-label={t('ports.colAction')} />
             </TableRow>
           </TableHeader>
@@ -107,6 +108,21 @@ function PortRow({
           </span>
         ) : (
           <span className="text-sm text-muted-foreground">{t('ports.dialogNoDomain')}</span>
+        )}
+      </TableCell>
+      <TableCell>
+        {tunnel ? (
+          <span
+            className={
+              tunnel.auto_start
+                ? 'text-sm text-emerald-600 dark:text-emerald-400'
+                : 'text-sm text-muted-foreground'
+            }
+          >
+            {tunnel.auto_start ? t('ports.autoStartOn') : t('ports.autoStartOff')}
+          </span>
+        ) : (
+          <span className="text-sm text-muted-foreground">—</span>
         )}
       </TableCell>
       <TableCell>

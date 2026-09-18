@@ -86,6 +86,8 @@ pub struct PortTunnel {
     pub subdomain: Option<String>,
     pub last_url: Option<String>,
     pub enabled: bool,
+    /// 是否随目标重新出现而自动拉起隧道。见 `MIGRATION_SQL` 里 `port_tunnels.auto_start` 的注释。
+    pub auto_start: bool,
 }
 
 /// Single source of truth for the database schema. Both the initial
@@ -167,6 +169,10 @@ create table if not exists port_tunnels (
     subdomain   text,
     last_url    text,
     enabled     integer not null default 1,
+    -- 是否随目标（action run / pm2 进程）重新出现而自动拉起隧道；默认关闭。
+    -- 与 `enabled`（"是否已配置域名"）是两回事：`enabled` 决定前端能不能看到
+    -- /移除隧道，`auto_start` 才是探测循环里"要不要自动 ensure_tunnel"的开关。
+    auto_start  integer not null default 0,
     created_at  text not null,
     updated_at  text not null,
     primary key (target_kind, target_id, port)
@@ -196,7 +202,9 @@ create table if not exists intranet_tunnels (
     port         integer not null,
     subdomain    text,
     lt_host      text,                             -- 创建时快照的 settings.lt_host
-    auto_start   integer not null default 0,       -- 仅 manual 有意义；action/pm2 固定 0（自启仍由 port_tunnels.enabled 驱动）
+    auto_start   integer not null default 0,       -- manual 来源由用户在编辑框里勾选；action/pm2 来源同步
+                                                    -- 写入对应 port_tunnels.auto_start 的真实值（自启开关本身
+                                                    -- 仍由 port_tunnels.auto_start 驱动，这里只是审计留痕）
     status       text not null default 'starting',-- 'starting' | 'running' | 'stopped' | 'error'
     last_url     text,
     error        text,
@@ -639,6 +647,9 @@ impl Database {
         // `ap_agent_provider_bindings.default_model_1m`：默认模型的 1M 上下文开关。
         // 老库走 ALTER + default 0 平滑升级；缺列时按 false 处理。
         self.ensure_ap_bindings_default_model_1m_column(&conn)?;
+        // `port_tunnels.auto_start`：端口自动拉起隧道开关，取代原来复用 `enabled`
+        // 的隐式行为。老库走 ALTER + default 0 平滑升级。
+        self.ensure_port_tunnels_auto_start_column(&conn)?;
         // ap_agents 版本探测五件套（installed_version / latest_version /
         // latest_version_checked_at / latest_version_error / upgrade_available）。
         // 老库走 ALTER + DEFAULT 0 平滑升级；老行 upgrade_available 由 default 0 回填。
@@ -959,6 +970,31 @@ impl Database {
                 error = %err,
                 "ALTER TABLE ap_agent_provider_bindings ADD COLUMN default_model_1m \
                  failed; legacy databases will treat the default-model 1M toggle as off"
+            );
+        }
+        Ok(())
+    }
+
+    /// `port_tunnels.auto_start`：端口"随目标启动自动拉起隧道"开关，取代之前
+    /// "只要配置过域名就自动拉起"的隐式行为（原来复用 `enabled` 列驱动）。
+    /// 老库走 ALTER + DEFAULT 0 平滑升级：升级前已配置的端口默认视为"不自动
+    /// 启动"，需要用户显式在编辑弹窗里勾选，行为收紧但不会有安全影响。
+    fn ensure_port_tunnels_auto_start_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(port_tunnels)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "auto_start" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table port_tunnels add column auto_start integer not null default 0",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE port_tunnels ADD COLUMN auto_start failed; legacy databases \
+                 will keep treating every configured port tunnel as non-auto-start"
             );
         }
         Ok(())
@@ -2295,6 +2331,7 @@ impl Database {
             subdomain: row.get(3)?,
             last_url: row.get(4)?,
             enabled: row.get::<_, i64>(5)? != 0,
+            auto_start: row.get::<_, i64>(6)? != 0,
         })
     }
 
@@ -2302,7 +2339,7 @@ impl Database {
     pub fn list_all_port_tunnels(&self) -> anyhow::Result<Vec<PortTunnel>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "select target_kind, target_id, port, subdomain, last_url, enabled \
+            "select target_kind, target_id, port, subdomain, last_url, enabled, auto_start \
              from port_tunnels order by target_kind, target_id, port",
         )?;
         let rows = stmt.query_map([], Self::map_port_tunnel)?;
@@ -2321,7 +2358,7 @@ impl Database {
     ) -> anyhow::Result<Vec<PortTunnel>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "select target_kind, target_id, port, subdomain, last_url, enabled \
+            "select target_kind, target_id, port, subdomain, last_url, enabled, auto_start \
              from port_tunnels where target_kind = ?1 and target_id = ?2 order by port",
         )?;
         let rows = stmt.query_map(params![target_kind, target_id], Self::map_port_tunnel)?;
@@ -2340,7 +2377,7 @@ impl Database {
     ) -> anyhow::Result<Option<PortTunnel>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "select target_kind, target_id, port, subdomain, last_url, enabled \
+            "select target_kind, target_id, port, subdomain, last_url, enabled, auto_start \
              from port_tunnels where target_kind = ?1 and target_id = ?2 and port = ?3",
         )?;
         let mut rows = stmt.query_map(
@@ -2354,25 +2391,29 @@ impl Database {
     }
 
     /// 新增/更新一条端口映射。落库即视为 `enabled = 1`（用户显式配置了域名）。
-    /// `subdomain = None` 表示随机分配。写入不覆盖 `last_url`（由隧道分配后单独更新）。
+    /// `subdomain = None` 表示随机分配。`auto_start` 是独立的"随目标启动自动拉起
+    /// 隧道"开关，由调用方（编辑弹窗里的勾选框）显式传入。写入不覆盖 `last_url`
+    /// （由隧道分配后单独更新）。
     pub fn upsert_port_tunnel(
         &self,
         target_kind: &str,
         target_id: &str,
         port: u16,
         subdomain: Option<&str>,
+        auto_start: bool,
     ) -> anyhow::Result<()> {
         let conn = self.conn()?;
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "insert into port_tunnels \
-                (target_kind, target_id, port, subdomain, last_url, enabled, created_at, updated_at) \
-             values (?1, ?2, ?3, ?4, null, 1, ?5, ?5) \
+                (target_kind, target_id, port, subdomain, last_url, enabled, auto_start, created_at, updated_at) \
+             values (?1, ?2, ?3, ?4, null, 1, ?5, ?6, ?6) \
              on conflict(target_kind, target_id, port) do update set \
                 subdomain = excluded.subdomain, \
                 enabled = 1, \
+                auto_start = excluded.auto_start, \
                 updated_at = excluded.updated_at",
-            params![target_kind, target_id, port as i64, subdomain, now],
+            params![target_kind, target_id, port as i64, subdomain, auto_start as i64, now],
         )?;
         Ok(())
     }
