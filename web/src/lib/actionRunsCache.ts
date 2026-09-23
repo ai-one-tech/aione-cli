@@ -233,7 +233,11 @@ export function upsertRunByIdInCache(
     const idx = list.findIndex((run) => run.id === next.id)
     if (idx === -1) return [...list, next]
     const copy = list.slice()
-    copy[idx] = next
+    // logsClearedAt 是纯前端本地标记 (后端响应从不携带), 这里全量替换
+    // 成服务端返回的 `next` 时保留旧值——否则会被悄悄重置为
+    // undefined, 下一次真正清空日志时 (run.logsClearedAt ?? 0) + 1
+    // 可能与 ActionCard 之前记过的旧值重合, 让清空信号被漏判。
+    copy[idx] = { ...next, logsClearedAt: copy[idx].logsClearedAt }
     return copy
   }
   queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, (prev) =>

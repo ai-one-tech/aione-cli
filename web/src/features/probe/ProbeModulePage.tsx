@@ -30,11 +30,14 @@ export function ProbeModulePage({
   searchQuery,
   onSearchChange,
   onOpenIntegrate,
+  onJumpToLinkedRecord,
   ...probePanelProps
 }: {
   searchQuery: string
   onSearchChange: (value: string) => void
   onOpenIntegrate: () => void
+  /** 透传给「本地工具 → 内网穿透」，点击自动创建记录标题旁的跳转图标时触发。 */
+  onJumpToLinkedRecord?: (source: 'action' | 'pm2', targetId: string) => void
 } & Omit<ComponentProps<typeof ProbePanel>, 'sortOrder' | 'onToggleSortOrder'>) {
   const { t } = useI18n()
   const [activeSubPage, setActiveSubPage] = useState<ToolSubPage>(savedProbeActiveSubPage)
@@ -119,7 +122,9 @@ export function ProbeModulePage({
         />
       )}
 
-      {activeSubPage === 'local-tools' && <LocalToolsPanel />}
+      {activeSubPage === 'local-tools' && (
+        <LocalToolsPanel onJumpToLinkedRecord={onJumpToLinkedRecord} />
+      )}
 
       {activeSubPage === 'network' && (
         <div className="flex items-center justify-center py-12">

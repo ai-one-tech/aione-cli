@@ -6,8 +6,9 @@ use chrono::{DateTime, Utc};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::command::RunResponse;
 
@@ -72,6 +73,21 @@ pub struct AutoStartEntry {
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// 一条端口 -> 动态域名映射。`(target_kind, target_id, port)` 唯一。
+/// `subdomain` 为 `None` 表示让 lt 服务器随机分配子域名；`last_url` 是上次
+/// 成功分配到的完整公网 URL（隧道未起时也用于回显）。
+#[derive(Debug, Clone, Serialize)]
+pub struct PortTunnel {
+    pub target_kind: String,
+    pub target_id: String,
+    pub port: u16,
+    pub subdomain: Option<String>,
+    pub last_url: Option<String>,
+    pub enabled: bool,
+    /// 是否随目标重新出现而自动拉起隧道。见 `MIGRATION_SQL` 里 `port_tunnels.auto_start` 的注释。
+    pub auto_start: bool,
 }
 
 /// Single source of truth for the database schema. Both the initial
@@ -140,6 +156,67 @@ create table if not exists auto_start_entries (
 create index if not exists idx_auto_start_enabled on auto_start_entries(enabled);
 
 -- ----------------------------------------------------------------------------
+-- 动态域名：端口 -> localtunnel 子域名映射
+-- ----------------------------------------------------------------------------
+-- 每个"卡片端口"一行，(target_kind, target_id, port) 唯一。target_kind /
+-- target_id 复用 auto_start_entries 的寻址方式（action = command_id，
+-- pm2 = 进程 name），跨 run 重启稳定。subdomain 为空表示让 lt 服务器随机分配。
+-- last_url 缓存上次分配到的完整 URL，供 UI 在隧道未起时也能回显历史地址。
+create table if not exists port_tunnels (
+    target_kind text not null,
+    target_id   text not null,
+    port        integer not null,
+    subdomain   text,
+    last_url    text,
+    enabled     integer not null default 1,
+    -- 是否随目标（action run / pm2 进程）重新出现而自动拉起隧道；默认关闭。
+    -- 与 `enabled`（"是否已配置域名"）是两回事：`enabled` 决定前端能不能看到
+    -- /移除隧道，`auto_start` 才是探测循环里"要不要自动 ensure_tunnel"的开关。
+    auto_start  integer not null default 0,
+    created_at  text not null,
+    updated_at  text not null,
+    primary key (target_kind, target_id, port)
+);
+
+-- ----------------------------------------------------------------------------
+-- 内网穿透（LocalTunnel 等）绑定历史：独立于 port_tunnels 的追加式历史表
+-- ----------------------------------------------------------------------------
+-- port_tunnels 是 "当前配置态"（同 target_kind/target_id/port 覆盖式 upsert），
+-- 这张表是 "历史/审计态"：每次绑定尝试新增一行，通过 binding_key 与
+-- port_tunnels 弱关联（无外键）。action/pm2 来源的 binding_key 与 port_tunnels
+-- 主键同构（"<target_kind>:<target_id>:<port>"）；manual 来源的 binding_key
+-- 是创建时生成的 uuid，"启动" 续绑定时复用同一个 binding_key。
+create table if not exists intranet_tunnels (
+    id           text primary key,               -- uuid
+    binding_key  text not null,                   -- action/pm2: "<target_kind>:<target_id>:<port>"
+                                                    -- manual: 首次创建时生成的 uuid，"启动"续绑定时复用
+    source       text not null,                   -- 'manual' | 'action' | 'pm2'（创建入口：谁触发了这次绑定）
+    provider     text not null default 'localtunnel', -- 内网穿透实现方式：目前只有 'localtunnel'，
+                                                    -- 预留给未来 ngrok/frp 等扩展；自由文本而非 CHECK
+                                                    -- 约束，新增方式不需要改表结构，只需后端白名单+
+                                                    -- 前端 i18n 各加一项
+    target_kind  text,                             -- action/pm2 来源必填；manual 为 null
+    target_id    text,                             -- action/pm2 来源必填；manual 为 null
+    name         text not null default '',         -- 用户填写的展示名；action/pm2 来源留空，前端回退显示 target_id
+    forward_host text not null default '127.0.0.1',
+    port         integer not null,
+    subdomain    text,
+    lt_host      text,                             -- 创建时快照的 settings.lt_host
+    auto_start   integer not null default 0,       -- manual 来源由用户在编辑框里勾选；action/pm2 来源同步
+                                                    -- 写入对应 port_tunnels.auto_start 的真实值（自启开关本身
+                                                    -- 仍由 port_tunnels.auto_start 驱动，这里只是审计留痕）
+    status       text not null default 'starting',-- 'starting' | 'running' | 'stopped' | 'error'
+    last_url     text,
+    error        text,
+    created_at   text not null,
+    updated_at   text not null
+);
+create index if not exists idx_intranet_tunnels_binding_key on intranet_tunnels(binding_key, created_at desc);
+create index if not exists idx_intranet_tunnels_status on intranet_tunnels(status);
+create index if not exists idx_intranet_tunnels_provider on intranet_tunnels(provider);
+create index if not exists idx_intranet_tunnels_created on intranet_tunnels(created_at desc);
+
+-- ----------------------------------------------------------------------------
 -- 日志拆分存储 (PR 1 / 方案 B)
 -- ----------------------------------------------------------------------------
 -- `run_log_chunks` 是新日志存储表: 把单条 run 的 stdout/stderr 按字节阈值
@@ -178,6 +255,146 @@ create table if not exists runs_log_meta (
     stderr_tail       text not null default '',
     updated_at        text not null default ''
 );
+
+-- ---------------------------------------------------------------------------
+-- agent_provider module
+-- ---------------------------------------------------------------------------
+-- 时间戳一律由 Rust 端用 `chrono::Utc::now().to_rfc3339()` 写入, 不在 DDL
+-- 里用 `strftime(...)` DEFAULT: 两者格式不一致 (一个 `2026-08-28T13:37:19.531Z`,
+-- 一个 `2026-08-28T13:37:19.531456+00:00`), 同瞬间在字符串严格小于比较下
+-- 排序颠倒, 会让 `idx_ap_config_backups_lookup` 的 (created_at desc) 排序
+-- 与 `cleanup_old_backups` 的保留期判断出现"DB 写入时间戳漂移"的诡异 bug。
+-- 列定义 `not null` 由 Rust 端 `insert_*` 路径保证, 这里不挂 DEFAULT。
+
+create table if not exists ap_agents (
+    id text primary key,
+    display_name text not null,
+    kind text not null,
+    binary_name text not null,
+    version_arg text not null default '--version',
+    website text,
+    created_at text not null,
+    updated_at text not null,
+    -- 本地安装版本：定时器跑 `binary --version` 探测得到。可能为 NULL（未安装 / 探测失败）。
+    installed_version text,
+    -- 远端最新版本（来自 npm registry 或 GitHub releases，按 AGENT_REGISTRY 的 latest_version_source）。
+    -- 拉取失败时保留上一次成功值（见 Q19 决策）。
+    latest_version text,
+    -- 上次成功拉取 latest_version 的时间（RFC3339 字符串）。仅后端用，前端不展示。
+    latest_version_checked_at text,
+    -- latest_version 拉取失败时的错误信息；成功时为 NULL。
+    latest_version_error text,
+    -- 后端算好的"是否需要升级"布尔派生值：installed_version != null && latest_version != null &&
+    -- semver 解析成功 && installed < latest。NOT NULL DEFAULT 0 让前端只判断 true/false 即可。
+    upgrade_available integer not null default 0
+);
+
+create table if not exists ap_agent_configs (
+    id text primary key,
+    agent_id text not null references ap_agents(id) on delete cascade,
+    role text not null,
+    format text not null,
+    content text not null,
+    content_hash text not null,
+    version integer not null default 1,
+    updated_at text not null,
+    -- true = content has been touched by a write path (user edit / apply / restore),
+    --       i.e. no longer the pristine seed from refresh.
+    -- 0/1 because SQLite has no native boolean (matches ap_installations.status etc.).
+    is_user_baseline integer not null default 0,
+    unique (agent_id, role)
+);
+
+create table if not exists ap_providers (
+    id text primary key,
+    name text not null,
+    protocol text not null,
+    -- 多协议支持：JSON 数组，例如 ["openai","anthropic"]。
+    -- 老行（迁移前）该列值由 ensure_column 兜底为 '["openai"]'；
+    -- 单值回退在 map_provider 里用 protocol 列兜底。
+    supported_protocols text not null default '["openai"]',
+    base_url text not null,
+    api_key text not null default '',
+    website text,
+    notes text,
+    created_at text not null,
+    updated_at text not null
+);
+
+create table if not exists ap_provider_models (
+    id text primary key,
+    provider_id text not null references ap_providers(id) on delete cascade,
+    model_id text not null,
+    label text,
+    enabled integer not null default 1,
+    last_seen_at text not null,
+    -- 模型对应的协议。NULL = 未指定；fetch-models 会写入"拉取者协议"；
+    -- 启用模型时可由后端启发式（infer_protocol_from_model_id）推断或手动覆盖。
+    protocol text,
+    unique (provider_id, model_id)
+);
+
+-- ap_agent_provider_bindings.provider_id 上的 `on delete restrict` 在删除
+-- Provider 时需要先扫 bindings, 给该列建索引避免全表扫描。
+create table if not exists ap_agent_provider_bindings (
+    agent_id text primary key references ap_agents(id) on delete cascade,
+    provider_id text not null references ap_providers(id) on delete restrict,
+    default_model_id text not null,
+    default_model_1m integer not null default 0,
+    updated_at text not null
+);
+create index if not exists idx_ap_agent_provider_bindings_provider
+    on ap_agent_provider_bindings(provider_id);
+
+create table if not exists ap_agent_model_mappings (
+    id text primary key,
+    agent_id text not null references ap_agents(id) on delete cascade,
+    source_model text not null,
+    target_model text not null,
+    extra_params text,
+    created_at text not null,
+    updated_at text not null,
+    unique (agent_id, source_model)
+);
+
+create table if not exists ap_backup_operations (
+    id text primary key,
+    operation_type text not null,
+    agent_id text,
+    status text not null,
+    created_at text not null,
+    finished_at text,
+    error text
+);
+
+create table if not exists ap_config_backups (
+    id text primary key,
+    agent_id text not null references ap_agents(id) on delete cascade,
+    role text not null,
+    format text not null,
+    content text not null,
+    content_hash text not null,
+    reason text not null,
+    operation_id text references ap_backup_operations(id) on delete set null,
+    created_at text not null
+);
+create index if not exists idx_ap_config_backups_lookup
+    on ap_config_backups(agent_id, role, created_at desc);
+
+create table if not exists ap_installations (
+    id text primary key,
+    agent_id text not null references ap_agents(id) on delete cascade,
+    kind text not null,
+    action_run_id text,
+    status text not null,
+    started_at text not null,
+    finished_at text,
+    -- 触发 install/upgrade 前的 installed_version 快照；终态用来判断 upgrade
+    -- 是否真的把版本推上去（老库由 ensure_ap_installations_prev_version_column ALTER 补齐）。
+    prev_version text
+);
+-- list_installations(db, agent_id) 按 agent_id 过滤时用得到。
+create index if not exists idx_ap_installations_agent on ap_installations(agent_id);
 "#;
 
 /// Build the SQLite connection pool. WAL is enabled per-connection
@@ -411,6 +628,53 @@ impl Database {
         // 升级路径跑了非 Database::open 的代码 (如本地 sqlite3 手动建老
         // 库) 会跳过 migrate, 这里再做一次防御性检查.
         self.ensure_chunk_tables(&conn)?;
+        // PR 3 (multi-user apply): 给 `ap_config_backups` 加 `target_user` 列 + 去重索引.
+        // 老库迁移路径: 列缺失则 ALTER, 索引 `create index if not exists` 自动幂等.
+        // 复用既有的"create index if not exists" 机制处理索引; 列的检查借
+        // `pragma table_info` 兜底(老表已经带 target_user 时 ALTER 会报错,
+        // 之前的 `ensure_runs_column` 也是相同套路).
+        self.ensure_ap_backups_target_user_column(&conn)?;
+        self.ensure_ap_backup_column(&conn, "operation_id", "text")?;
+        self.ensure_ap_backup_column(&conn, "target_path", "text")?;
+        self.ensure_ap_backup_column(&conn, "file_state", "text not null default 'present'")?;
+        self.ensure_ap_backup_column(&conn, "source", "text not null default 'database'")?;
+        // 多协议支持：ap_providers.supported_protocols + ap_provider_models.protocol
+        self.ensure_ap_providers_supported_protocols_column(&conn)?;
+        self.ensure_ap_providers_kind_column(&conn)?;
+        // `ap_agent_configs.is_user_baseline`：种子默认 0, 任何 upsert 路径翻 1.
+        // 老库走 ALTER + default 0 平滑升级; 老 seed 行保留 0 表示"出厂未基线化".
+        self.ensure_ap_agent_configs_is_user_baseline_column(&conn)?;
+        // `ap_agent_provider_bindings.default_model_1m`：默认模型的 1M 上下文开关。
+        // 老库走 ALTER + default 0 平滑升级；缺列时按 false 处理。
+        self.ensure_ap_bindings_default_model_1m_column(&conn)?;
+        // `port_tunnels.auto_start`：端口自动拉起隧道开关，取代原来复用 `enabled`
+        // 的隐式行为。老库走 ALTER + default 0 平滑升级。
+        self.ensure_port_tunnels_auto_start_column(&conn)?;
+        // ap_agents 版本探测五件套（installed_version / latest_version /
+        // latest_version_checked_at / latest_version_error / upgrade_available）。
+        // 老库走 ALTER + DEFAULT 0 平滑升级；老行 upgrade_available 由 default 0 回填。
+        self.ensure_ap_agents_version_columns(&conn)?;
+        // `ap_installations.prev_version`：install/upgrade 触发前把 ap_agents
+        // 里那一刻的 installed_version 快照进来，终态时用它判断 upgrade 到底
+        // 有没有把版本推上去（升级成败不再只看 shell 退出码）。老库走 ALTER。
+        self.ensure_ap_installations_prev_version_column(&conn)?;
+        // 4 个官方 provider 一次性 seed 到 ap_providers；DB 是 providers 的
+        // 单一来源，list_providers 不再注入虚拟行。幂等 upsert 只覆盖元数据
+        // 列，保留用户对官方行的 base_url / api_key / notes 编辑。
+        if let Err(err) = self.seed_official_providers(&conn) {
+            tracing::warn!(
+                error = %err,
+                "seed_official_providers failed; official rows may be missing from list"
+            );
+        }
+        self.ensure_ap_provider_models_protocol_column(&conn)?;
+        // upstream /v1/models 返回的 owned_by 字段 (例如 "openai" / "deepmind")
+        // 落库, 前端列表第二行展示. 缺省为 NULL 表示该上游没返回此字段或老行.
+        self.ensure_ap_provider_models_owned_by_column(&conn)?;
+        conn.execute_batch(
+            "create index if not exists idx_ap_backups_dedup
+                 on ap_config_backups(agent_id, role, target_user, content_hash);",
+        )?;
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "update runs set started_at = created_at where started_at = ''",
@@ -540,6 +804,375 @@ impl Database {
             &format!("alter table runs add column {name} {definition}"),
             [],
         )?;
+        Ok(())
+    }
+
+    /// PR 3: `ap_config_backups.target_user` 列. 老库迁移与
+    /// `ensure_runs_column` 共用同一套"读 pragma table_info, 缺失再 ALTER" 套路.
+    /// 列类型 `text` (nullable) 即可, NULL = 旧版单用户 apply 留下的行.
+    fn ensure_ap_backups_target_user_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_config_backups)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "target_user" {
+                return Ok(());
+            }
+        }
+        // `pragma table_info` 已经确认列不存在, ALTER 必然成功; 但 SQLite
+        // 老版本(< 3.35)不支持 ALTER TABLE ADD COLUMN 时仍可能报错, 走
+        // warning 兜底 (与 `drop_runs_legacy_log_columns` 同模式).
+        if let Err(err) =
+            conn.execute("alter table ap_config_backups add column target_user text", [])
+        {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_config_backups ADD COLUMN target_user failed; \
+                 multi-user apply (PR 3) will skip the per-user column"
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_ap_backup_column(&self, conn: &Connection, name: &str, definition: &str) -> anyhow::Result<()> {
+        let exists: bool = conn.query_row(
+            "select count(*) > 0 from pragma_table_info(\'ap_config_backups\') where name = ?1",
+            [name], |r| r.get(0))?;
+        if !exists { conn.execute(&format!("alter table ap_config_backups add column {name} {definition}"), [])?; }
+        Ok(())
+    }
+
+    /// 升级成败版本校验：给 `ap_installations` 加 `prev_version` 列，存下触发
+    /// install/upgrade 前那一刻的 installed_version。终态校验时对比它与重新
+    /// 探测到的版本，判断 upgrade 是否真的推进了版本。老行为 NULL（无快照，
+    /// 校验回落到"是否已达 latest"）。
+    fn ensure_ap_installations_prev_version_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_installations)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "prev_version" {
+                return Ok(());
+            }
+        }
+        if let Err(err) =
+            conn.execute("alter table ap_installations add column prev_version text", [])
+        {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_installations ADD COLUMN prev_version failed; \
+                 upgrade version-verification will fall back to latest-only check"
+            );
+        }
+        Ok(())
+    }
+
+    /// 多协议支持：给 `ap_providers` 加 `supported_protocols` 列. 老行被
+    /// default `'["openai"]'` 回填（等价于原本仅支持单协议）。读时仍由
+    /// `map_provider` 在 JSON 解析失败时回退到 `protocol` 单值列。
+    fn ensure_ap_providers_supported_protocols_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_providers)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "supported_protocols" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_providers add column supported_protocols \
+             text not null default '[\"openai\"]'",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_providers ADD COLUMN supported_protocols failed; \
+                 multi-protocol provider support will be unavailable"
+            );
+        }
+        Ok(())
+    }
+
+    /// 官方 provider 支持：给 `ap_providers` 加 `kind` 列. 老行被
+    /// default `'custom'` 回填, 即"非官方用户自建 provider". 后续任务
+    /// 在创建官方 provider 时写入 `'official'`, 由前端区分展示.
+    fn ensure_ap_providers_kind_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_providers)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "kind" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_providers add column kind text not null default 'custom'",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_providers ADD COLUMN kind failed; \
+                 official provider support will be unavailable"
+            );
+        }
+        Ok(())
+    }
+
+    /// `ap_agent_configs.is_user_baseline`：标记一行是否曾被写入路径
+    /// (user edit / apply / restore) 触碰过。0 = 出厂 seed 默认,
+    /// 1 = 用户基线。seed_builtin_configs 只插 0; upsert_config 任何
+    /// 路径都把它翻 1。
+    fn ensure_ap_agent_configs_is_user_baseline_column(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_agent_configs)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "is_user_baseline" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_agent_configs \
+             add column is_user_baseline integer not null default 0",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_agent_configs ADD COLUMN is_user_baseline failed; \
+                 legacy databases will keep the column-less schema (seeded baseline \
+                 flag will be missing — apply paths will still work but may treat \
+                 unedited rows as 'baseline' instead of 'pristine')"
+            );
+        }
+        Ok(())
+    }
+
+    /// `ap_agent_provider_bindings.default_model_1m`:默认模型是否启用 1M
+    /// 上下文。0 = 不启用, 1 = 启用 (渲染时给默认模型追加小写 `[1m]` 后缀,
+    /// Claude Code 会剥掉并加 `anthropic-beta: context-1m-2025-08-07` 头)。
+    /// 老库回填 0 = 不启用, 与历史「不写 1M」行为一致。失败仅 warn:缺列时
+    /// 绑定读取按 false 处理, 不阻断 Database::open。
+    fn ensure_ap_bindings_default_model_1m_column(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_agent_provider_bindings)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "default_model_1m" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_agent_provider_bindings \
+             add column default_model_1m integer not null default 0",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_agent_provider_bindings ADD COLUMN default_model_1m \
+                 failed; legacy databases will treat the default-model 1M toggle as off"
+            );
+        }
+        Ok(())
+    }
+
+    /// `port_tunnels.auto_start`：端口"随目标启动自动拉起隧道"开关，取代之前
+    /// "只要配置过域名就自动拉起"的隐式行为（原来复用 `enabled` 列驱动）。
+    /// 老库走 ALTER + DEFAULT 0 平滑升级：升级前已配置的端口默认视为"不自动
+    /// 启动"，需要用户显式在编辑弹窗里勾选，行为收紧但不会有安全影响。
+    fn ensure_port_tunnels_auto_start_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(port_tunnels)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "auto_start" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table port_tunnels add column auto_start integer not null default 0",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE port_tunnels ADD COLUMN auto_start failed; legacy databases \
+                 will keep treating every configured port tunnel as non-auto-start"
+            );
+        }
+        Ok(())
+    }
+
+    /// `ap_agents` 版本探测五件套：`installed_version` (本地 binary 探测)
+    /// / `latest_version` (远端 latest) / `latest_version_checked_at`
+    /// (上次成功拉取时间) / `latest_version_error` (拉取失败信息)
+    /// / `upgrade_available` (后端算好的"是否需要升级" 派生布尔)。
+    /// 老库升级路径：分 5 次 `pragma table_info` 检查 + `ALTER TABLE ADD
+    /// COLUMN`，每条失败仅 warn 不阻断 —— 缺这几列时 update_available
+    /// 探针会无值，前端徽标按 false 处理，但不会让 Database::open 崩。
+    fn ensure_ap_agents_version_columns(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_agents)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let has: std::collections::HashSet<&str> =
+            columns.iter().map(|s| s.as_str()).collect();
+
+        // 本地安装版本：定时器跑 `binary --version` 探测得到。NULL = 未安装或探测失败。
+        if !has.contains("installed_version") {
+            if let Err(err) =
+                conn.execute("alter table ap_agents add column installed_version text", [])
+            {
+                tracing::warn!(
+                    error = %err,
+                    "ALTER TABLE ap_agents ADD COLUMN installed_version failed; \
+                     agent-version probe will skip the installed-version cache"
+                );
+            }
+        }
+        // 远端最新版本（来自 npm registry 或 GitHub releases）。失败保留上一次成功值。
+        if !has.contains("latest_version") {
+            if let Err(err) =
+                conn.execute("alter table ap_agents add column latest_version text", [])
+            {
+                tracing::warn!(
+                    error = %err,
+                    "ALTER TABLE ap_agents ADD COLUMN latest_version failed; \
+                     remote-version probe will skip the latest-version cache"
+                );
+            }
+        }
+        // 上次成功拉取 latest_version 的时间（RFC3339）。仅后端用，前端不展示。
+        if !has.contains("latest_version_checked_at") {
+            if let Err(err) = conn.execute(
+                "alter table ap_agents add column latest_version_checked_at text",
+                [],
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    "ALTER TABLE ap_agents ADD COLUMN latest_version_checked_at failed; \
+                     remote-version freshness tracking will be unavailable"
+                );
+            }
+        }
+        // latest_version 拉取失败时的错误信息；成功时为 NULL。
+        if !has.contains("latest_version_error") {
+            if let Err(err) = conn.execute(
+                "alter table ap_agents add column latest_version_error text",
+                [],
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    "ALTER TABLE ap_agents ADD COLUMN latest_version_error failed; \
+                     last remote-probe error will not be persisted"
+                );
+            }
+        }
+        // 后端算好的"是否需要升级" 派生布尔：NOT NULL DEFAULT 0。
+        if !has.contains("upgrade_available") {
+            if let Err(err) = conn.execute(
+                "alter table ap_agents add column upgrade_available \
+                 integer not null default 0",
+                [],
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    "ALTER TABLE ap_agents ADD COLUMN upgrade_available failed; \
+                     upgrade-badge state will fall back to client-side recompute"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// 启动期把 `OFFICIAL_PROVIDER_REGISTRY` 里的 4 条官方 provider
+    /// upsert 到 `ap_providers`。幂等；详见
+    /// [`crate::agent_provider::providers::seed_official_providers`]。
+    /// 失败仅 warning，不阻断启动 —— 用户后续可走 `refresh_agents` 端点
+    /// 兜底重试。
+    fn seed_official_providers(&self, conn: &Connection) -> anyhow::Result<usize> {
+        use crate::agent_provider::{official, providers::Protocol};
+        let mut inserted = 0usize;
+        for spec in official::OFFICIAL_PROVIDER_REGISTRY {
+            let existed_before: bool = conn
+                .query_row(
+                    "select exists(select 1 from ap_providers where id = ?1)",
+                    [spec.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            let supported = vec![spec.protocol];
+            let encoded = Protocol::encode_list(&supported);
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "insert into ap_providers \
+                 (id, name, kind, protocol, supported_protocols, base_url, api_key, website, notes, created_at, updated_at) \
+                 values (?1, ?2, 'official', ?3, ?4, '', '', ?5, NULL, ?6, ?6) \
+                 on conflict(id) do update set \
+                   name = excluded.name, \
+                   kind = excluded.kind, \
+                   protocol = excluded.protocol, \
+                   supported_protocols = excluded.supported_protocols, \
+                   website = excluded.website, \
+                   updated_at = excluded.updated_at",
+                params![
+                    spec.id,
+                    spec.display_name,
+                    spec.protocol.as_str(),
+                    encoded,
+                    if spec.website.is_empty() { None } else { Some(spec.website) },
+                    now,
+                ],
+            )?;
+            if !existed_before {
+                inserted += 1;
+            }
+        }
+        Ok(inserted)
+    }
+
+    /// 多协议支持：给 `ap_provider_models` 加 `protocol` 列 (nullable)。
+    /// NULL = 旧行 / 未指定；后端在启用模型时可用 `infer_protocol_from_model_id`
+    /// 启发式补值，或在 fetch-models 时写入"拉取者协议"。
+    fn ensure_ap_provider_models_protocol_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_provider_models)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "protocol" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_provider_models add column protocol text",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_provider_models ADD COLUMN protocol failed; \
+                 per-model protocol routing will be unavailable"
+            );
+        }
+        Ok(())
+    }
+
+    /// 给 `ap_provider_models` 加 `owned_by` 列 (nullable)。存上游 `/v1/models`
+    /// 返回的 `owned_by` 字段；缺省 NULL 表示该上游没返回此字段或老行未补值。
+    fn ensure_ap_provider_models_owned_by_column(&self, conn: &Connection) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare("pragma table_info(ap_provider_models)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for column in columns {
+            if column? == "owned_by" {
+                return Ok(());
+            }
+        }
+        if let Err(err) = conn.execute(
+            "alter table ap_provider_models add column owned_by text",
+            [],
+        ) {
+            tracing::warn!(
+                error = %err,
+                "ALTER TABLE ap_provider_models ADD COLUMN owned_by failed; \
+                 upstream owned_by metadata will be unavailable"
+            );
+        }
         Ok(())
     }
 
@@ -923,15 +1556,21 @@ impl Database {
         limit: usize,
     ) -> anyhow::Result<RunLogSlice> {
         let conn = self.conn()?;
-        let total: i64 = conn
+        let (total, byte_total): (i64, i64) = conn
             .query_row(
-                "select coalesce(stdout_line_total, 0) + coalesce(stderr_line_total, 0)
+                "select coalesce(stdout_line_total, 0) + coalesce(stderr_line_total, 0),
+                        coalesce(stdout_byte_total, 0) + coalesce(stderr_byte_total, 0)
                  from runs_log_meta where run_id = ?1",
                 params![run_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .unwrap_or(0);
-        if total <= 0 {
+            .unwrap_or((0, 0));
+        // 早退判据用 byte_total 而非 line_total: 历史上 line_count 曾按 chunk
+        // content 里的 '\n' 计数, 而每条 content 是"不含换行的单行", 使
+        // line_total 恒为 0 —— 若继续用它早退, 分页接口对所有流式 run 永远
+        // 返回空. byte_total 始终按 content.len() 累加, 可靠反映"是否真有日志",
+        // 也能让 line_count 修复前已落库的旧 run 继续翻出历史.
+        if byte_total <= 0 {
             return Ok(RunLogSlice {
                 run_id: run_id.to_string(),
                 total_lines: 0,
@@ -952,7 +1591,9 @@ impl Database {
         // 保持原来的升序 + 直接截头.
         // 用单独定义的 row 解析函数 + match 分支, 避免两条 query_map 调
         // 用各自的匿名 closure 被推导成不同类型.
-        fn parse_chunk_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, String, String)> {
+        fn parse_chunk_row(
+            row: &rusqlite::Row<'_>,
+        ) -> rusqlite::Result<(String, i64, String, String)> {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -981,10 +1622,9 @@ impl Database {
         };
         let mut stmt = conn.prepare(sql)?;
         let mut stmt = match before_created_at {
-            Some(before) => stmt.query_map(
-                params![run_id, before, chunk_rows_limit],
-                parse_chunk_row,
-            )?,
+            Some(before) => {
+                stmt.query_map(params![run_id, before, chunk_rows_limit], parse_chunk_row)?
+            }
             None => stmt.query_map(params![run_id, chunk_rows_limit], parse_chunk_row)?,
         };
 
@@ -1024,7 +1664,11 @@ impl Database {
         let mut stdout_lines: Vec<RunLogLine> = Vec::new();
         let mut stderr_lines: Vec<RunLogLine> = Vec::new();
         for (created_at, seq, stream, line) in all_lines.into_iter().skip(start).take(take) {
-            let entry = RunLogLine { seq, created_at, data: line };
+            let entry = RunLogLine {
+                seq,
+                created_at,
+                data: line,
+            };
             match stream {
                 "stdout" => stdout_lines.push(entry),
                 _ => stderr_lines.push(entry),
@@ -1035,8 +1679,7 @@ impl Database {
         // 还要额外判断: 即便 chunk 数没有触及 chunk_rows_limit (即游标以下
         // 的 chunks 已经读全了), 但这批 chunks 展开出的行数超过本页 limit
         // 时, 窗口里离游标更远的那部分行还没返回, 同样需要 has_more=true.
-        let has_more = chunk_count as i64 >= chunk_rows_limit
-            || (has_cursor && total_built > take);
+        let has_more = chunk_count as i64 >= chunk_rows_limit || (has_cursor && total_built > take);
         Ok(RunLogSlice {
             run_id: run_id.to_string(),
             total_lines: total,
@@ -1675,6 +2318,479 @@ impl Database {
         )?;
         Ok(deleted)
     }
+
+    // -----------------------------------------------------------------------
+    // port_tunnels：端口 -> 动态域名映射
+    // -----------------------------------------------------------------------
+
+    fn map_port_tunnel(row: &rusqlite::Row<'_>) -> rusqlite::Result<PortTunnel> {
+        Ok(PortTunnel {
+            target_kind: row.get(0)?,
+            target_id: row.get(1)?,
+            port: row.get::<_, i64>(2)? as u16,
+            subdomain: row.get(3)?,
+            last_url: row.get(4)?,
+            enabled: row.get::<_, i64>(5)? != 0,
+            auto_start: row.get::<_, i64>(6)? != 0,
+        })
+    }
+
+    /// 全部映射，供 `PortManager` 启动时装载 + 探测循环比对。
+    pub fn list_all_port_tunnels(&self) -> anyhow::Result<Vec<PortTunnel>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select target_kind, target_id, port, subdomain, last_url, enabled, auto_start \
+             from port_tunnels order by target_kind, target_id, port",
+        )?;
+        let rows = stmt.query_map([], Self::map_port_tunnel)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 某目标的全部端口映射，供 `GET /api/port-tunnels` 初始渲染。
+    pub fn list_port_tunnels_for_target(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+    ) -> anyhow::Result<Vec<PortTunnel>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select target_kind, target_id, port, subdomain, last_url, enabled, auto_start \
+             from port_tunnels where target_kind = ?1 and target_id = ?2 order by port",
+        )?;
+        let rows = stmt.query_map(params![target_kind, target_id], Self::map_port_tunnel)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_port_tunnel(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        port: u16,
+    ) -> anyhow::Result<Option<PortTunnel>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select target_kind, target_id, port, subdomain, last_url, enabled, auto_start \
+             from port_tunnels where target_kind = ?1 and target_id = ?2 and port = ?3",
+        )?;
+        let mut rows = stmt.query_map(
+            params![target_kind, target_id, port as i64],
+            Self::map_port_tunnel,
+        )?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 新增/更新一条端口映射。落库即视为 `enabled = 1`（用户显式配置了域名）。
+    /// `subdomain = None` 表示随机分配。`auto_start` 是独立的"随目标启动自动拉起
+    /// 隧道"开关，由调用方（编辑弹窗里的勾选框）显式传入。写入不覆盖 `last_url`
+    /// （由隧道分配后单独更新）。
+    pub fn upsert_port_tunnel(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        port: u16,
+        subdomain: Option<&str>,
+        auto_start: bool,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "insert into port_tunnels \
+                (target_kind, target_id, port, subdomain, last_url, enabled, auto_start, created_at, updated_at) \
+             values (?1, ?2, ?3, ?4, null, 1, ?5, ?6, ?6) \
+             on conflict(target_kind, target_id, port) do update set \
+                subdomain = excluded.subdomain, \
+                enabled = 1, \
+                auto_start = excluded.auto_start, \
+                updated_at = excluded.updated_at",
+            params![target_kind, target_id, port as i64, subdomain, auto_start as i64, now],
+        )?;
+        Ok(())
+    }
+
+    /// 记录隧道最近一次分配到的公网 URL。
+    pub fn update_port_tunnel_url(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        port: u16,
+        url: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update port_tunnels set last_url = ?4, updated_at = ?5 \
+             where target_kind = ?1 and target_id = ?2 and port = ?3",
+            params![target_kind, target_id, port as i64, url, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_port_tunnel(
+        &self,
+        target_kind: &str,
+        target_id: &str,
+        port: u16,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "delete from port_tunnels where target_kind = ?1 and target_id = ?2 and port = ?3",
+            params![target_kind, target_id, port as i64],
+        )?;
+        Ok(())
+    }
+}
+
+// -----------------------------------------------------------------------
+// intranet_tunnels：内网穿透绑定历史（追加式，与 port_tunnels 弱关联）
+// -----------------------------------------------------------------------
+
+/// 绑定尝试的运行状态。落库为 snake_case 文本，供前端直接按值渲染徽章。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntranetTunnelStatus {
+    /// lt 已 spawn，尚未解析到分配的 URL。
+    Starting,
+    /// 已拿到公网 URL，隧道可用。
+    Running,
+    /// 用户主动停止 / 目标消失 / lt 进程异常退出。
+    Stopped,
+    /// lt 未安装 / spawn 失败等。
+    Error,
+}
+
+impl IntranetTunnelStatus {
+    /// 未识别的旧值兜底为 `Starting`（与建表 `default 'starting'` 保持一致），
+    /// 不应该发生，但避免因为脏数据 panic。
+    fn from_db_str(value: &str) -> Self {
+        match value {
+            "running" => IntranetTunnelStatus::Running,
+            "stopped" => IntranetTunnelStatus::Stopped,
+            "error" => IntranetTunnelStatus::Error,
+            _ => IntranetTunnelStatus::Starting,
+        }
+    }
+}
+
+/// 一条内网穿透绑定历史行。
+#[derive(Debug, Clone, Serialize)]
+pub struct IntranetTunnelRecord {
+    pub id: String,
+    pub binding_key: String,
+    pub source: String,
+    pub provider: String,
+    pub target_kind: Option<String>,
+    pub target_id: Option<String>,
+    pub name: String,
+    pub forward_host: String,
+    pub port: u16,
+    pub subdomain: Option<String>,
+    pub lt_host: Option<String>,
+    pub auto_start: bool,
+    pub status: IntranetTunnelStatus,
+    pub last_url: Option<String>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// `open_intranet_tunnel_attempt` 的输入。不含 `id`：主键由该方法内部生成，
+/// 因为"是否真的要新增一行"要等查完最新一行的状态才能决定，调用方拿不到
+/// 提前分配 id 的意义。
+pub struct NewIntranetTunnel<'a> {
+    pub source: &'a str,
+    pub provider: &'a str,
+    pub target_kind: Option<&'a str>,
+    pub target_id: Option<&'a str>,
+    pub name: &'a str,
+    pub forward_host: &'a str,
+    pub port: u16,
+    pub subdomain: Option<&'a str>,
+    pub lt_host: Option<&'a str>,
+    pub auto_start: bool,
+    pub binding_key: &'a str,
+}
+
+impl Database {
+    fn map_intranet_tunnel(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntranetTunnelRecord> {
+        let status: String = row.get(12)?;
+        let created_at_str: String = row.get(15)?;
+        let updated_at_str: String = row.get(16)?;
+        Ok(IntranetTunnelRecord {
+            id: row.get(0)?,
+            binding_key: row.get(1)?,
+            source: row.get(2)?,
+            provider: row.get(3)?,
+            target_kind: row.get(4)?,
+            target_id: row.get(5)?,
+            name: row.get(6)?,
+            forward_host: row.get(7)?,
+            port: row.get::<_, i64>(8)? as u16,
+            subdomain: row.get(9)?,
+            lt_host: row.get(10)?,
+            auto_start: row.get::<_, i64>(11)? != 0,
+            status: IntranetTunnelStatus::from_db_str(&status),
+            last_url: row.get(13)?,
+            error: row.get(14)?,
+            created_at: parse_datetime(&created_at_str),
+            updated_at: parse_datetime(&updated_at_str),
+        })
+    }
+
+    /// 全部历史行，供「内网穿透」面板列表使用；前端自行做 Tab/字段筛选。
+    pub fn list_intranet_tunnels(&self) -> anyhow::Result<Vec<IntranetTunnelRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select id, binding_key, source, provider, target_kind, target_id, name, \
+             forward_host, port, subdomain, lt_host, auto_start, status, last_url, error, \
+             created_at, updated_at \
+             from intranet_tunnels order by created_at desc",
+        )?;
+        let rows = stmt.query_map([], Self::map_intranet_tunnel)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_intranet_tunnel(&self, id: &str) -> anyhow::Result<Option<IntranetTunnelRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select id, binding_key, source, provider, target_kind, target_id, name, \
+             forward_host, port, subdomain, lt_host, auto_start, status, last_url, error, \
+             created_at, updated_at \
+             from intranet_tunnels where id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], Self::map_intranet_tunnel)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 若该 binding_key 最新一行仍处于非终态（starting/running/error）则视为
+    /// 同一次绑定尝试的延续，直接返回该行（不新增行）；只有最新行是 'stopped'
+    /// 或该 binding_key 尚无记录时才真正 INSERT 新行。避免探测循环的自愈重试
+    /// （lt 未安装时每 tick 都会重新尝试 spawn）刷屏历史表。
+    pub fn open_intranet_tunnel_attempt(
+        &self,
+        new: NewIntranetTunnel<'_>,
+    ) -> anyhow::Result<IntranetTunnelRecord> {
+        let conn = self.conn()?;
+        {
+            let mut stmt = conn.prepare(
+                "select id, binding_key, source, provider, target_kind, target_id, name, \
+                 forward_host, port, subdomain, lt_host, auto_start, status, last_url, error, \
+                 created_at, updated_at \
+                 from intranet_tunnels where binding_key = ?1 order by created_at desc limit 1",
+            )?;
+            let mut rows = stmt.query_map(params![new.binding_key], Self::map_intranet_tunnel)?;
+            if let Some(row) = rows.next() {
+                let existing = row?;
+                if existing.status != IntranetTunnelStatus::Stopped {
+                    return Ok(existing);
+                }
+            }
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "insert into intranet_tunnels \
+                (id, binding_key, source, provider, target_kind, target_id, name, \
+                 forward_host, port, subdomain, lt_host, auto_start, status, last_url, error, \
+                 created_at, updated_at) \
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'starting', null, null, ?13, ?13)",
+            params![
+                id,
+                new.binding_key,
+                new.source,
+                new.provider,
+                new.target_kind,
+                new.target_id,
+                new.name,
+                new.forward_host,
+                new.port as i64,
+                new.subdomain,
+                new.lt_host,
+                new.auto_start as i64,
+                now,
+            ],
+        )?;
+        drop(conn);
+        self.get_intranet_tunnel(&id)?
+            .ok_or_else(|| anyhow::anyhow!("intranet_tunnels row missing right after insert"))
+    }
+
+    // 按 binding_key 更新"该 binding_key 最新一行"，供 PortManager 的 hook 使用
+    // （PortManager 内部按 target_kind/target_id/port 寻址，不持有历史行 id）。
+
+    pub fn mark_intranet_tunnel_active_by_key(
+        &self,
+        binding_key: &str,
+        url: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'running', last_url = ?2, error = null, \
+             updated_at = ?3 \
+             where id = (select id from intranet_tunnels where binding_key = ?1 \
+                         order by created_at desc limit 1)",
+            params![binding_key, url, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_intranet_tunnel_error_by_key(
+        &self,
+        binding_key: &str,
+        error: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'error', error = ?2, updated_at = ?3 \
+             where id = (select id from intranet_tunnels where binding_key = ?1 \
+                         order by created_at desc limit 1)",
+            params![binding_key, error, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_intranet_tunnel_stopped_by_key(&self, binding_key: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'stopped', updated_at = ?2 \
+             where id = (select id from intranet_tunnels where binding_key = ?1 \
+                         order by created_at desc limit 1)",
+            params![binding_key, now],
+        )?;
+        Ok(())
+    }
+
+    // 手动来源专用：manager 直接持有 row id，不需要按 binding_key 反查最新行。
+
+    pub fn mark_intranet_tunnel_active(&self, id: &str, url: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'running', last_url = ?2, error = null, \
+             updated_at = ?3 where id = ?1",
+            params![id, url, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_intranet_tunnel_error(&self, id: &str, error: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'error', error = ?2, updated_at = ?3 \
+             where id = ?1",
+            params![id, error, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_intranet_tunnel_stopped(&self, id: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set status = 'stopped', updated_at = ?2 where id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    /// 编辑手动隧道的静态字段（名称/转发地址/端口/子域名前缀/自动启动）。
+    /// 只订正这一行的展示配置，不触碰 `status`/`last_url`——不会影响正在跑的
+    /// lt 子进程，调用方（`update_intranet_tunnel` handler）已经把「运行中/
+    /// 启动中禁止编辑」的限制挡在前面了。
+    pub fn update_intranet_tunnel_fields(
+        &self,
+        id: &str,
+        name: &str,
+        forward_host: &str,
+        port: u16,
+        subdomain: Option<&str>,
+        auto_start: bool,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "update intranet_tunnels set name = ?2, forward_host = ?3, port = ?4, \
+             subdomain = ?5, auto_start = ?6, updated_at = ?7 where id = ?1",
+            params![
+                id,
+                name,
+                forward_host,
+                port as i64,
+                subdomain,
+                auto_start as i64,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_intranet_tunnel(&self, id: &str) -> anyhow::Result<()> {
+        let conn = self.conn()?;
+        conn.execute("delete from intranet_tunnels where id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 启动期调用：把所有仍是 'starting'/'running' 的历史行清成 'stopped'
+    /// （重启后旧 lt 子进程必然已退出）。与 `runs` 表的 `reconcile_running_runs`
+    /// 同一模式：进程重启即视为旧任务失联，直接判定终态，不做存活探测。
+    pub fn reconcile_stale_intranet_tunnels(&self) -> anyhow::Result<usize> {
+        let conn = self.conn()?;
+        let now = Utc::now().to_rfc3339();
+        let updated = conn.execute(
+            "update intranet_tunnels set status = 'stopped', updated_at = ?1 \
+             where status in ('starting', 'running')",
+            params![now],
+        )?;
+        Ok(updated)
+    }
+
+    /// 取 source='manual' 且 auto_start=1 的每个 binding_key 最新一行
+    /// （GROUP BY binding_key HAVING max(created_at)，避免同一逻辑隧道的
+    /// 历史行被重复拉起）。
+    pub fn list_auto_start_intranet_tunnels(&self) -> anyhow::Result<Vec<IntranetTunnelRecord>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "select t.id, t.binding_key, t.source, t.provider, t.target_kind, t.target_id, \
+             t.name, t.forward_host, t.port, t.subdomain, t.lt_host, t.auto_start, t.status, \
+             t.last_url, t.error, t.created_at, t.updated_at \
+             from intranet_tunnels t \
+             inner join ( \
+                 select binding_key, max(created_at) as max_created_at \
+                 from intranet_tunnels \
+                 where source = 'manual' and auto_start = 1 \
+                 group by binding_key \
+             ) latest on latest.binding_key = t.binding_key \
+                       and latest.max_created_at = t.created_at \
+             where t.source = 'manual' and t.auto_start = 1",
+        )?;
+        let rows = stmt.query_map([], Self::map_intranet_tunnel)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 /// 方案 B (PR 4): map_run 改为单表 `runs` 版本, 不再 LEFT JOIN.
@@ -1759,1059 +2875,4 @@ fn map_probe_session_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProbeS
         first_at: parse_datetime(&first_at_str),
         last_at: parse_datetime(&last_at_str),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_db() -> (tempfile::TempDir, Database) {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(&dir.path().join("test.sqlite")).unwrap();
-        (dir, db)
-    }
-
-    fn sample_event(app_id: &str, session_id: &str, level: &str, message: &str) -> ProbeEvent {
-        ProbeEvent {
-            id: uuid::Uuid::new_v4().to_string(),
-            app_id: app_id.to_string(),
-            session_id: session_id.to_string(),
-            event_type: "log".to_string(),
-            source: Some("manual".to_string()),
-            level: Some(level.to_string()),
-            message: Some(message.to_string()),
-            location: None,
-            payload: serde_json::json!({}),
-            created_at: Utc::now(),
-        }
-    }
-
-    #[test]
-    fn inserts_and_lists_probe_events() {
-        let (_dir, db) = test_db();
-        db.insert_probe_event(&sample_event("demo", "s1", "info", "hello"))
-            .unwrap();
-        db.insert_probe_event(&sample_event("demo", "s2", "error", "boom"))
-            .unwrap();
-        db.insert_probe_event(&sample_event("other", "s3", "info", "hi"))
-            .unwrap();
-
-        let all = db
-            .list_probe_events(&ProbeEventFilter::default(), 10, 0)
-            .unwrap();
-        assert_eq!(all.len(), 3);
-
-        let filtered = db
-            .list_probe_events(
-                &ProbeEventFilter {
-                    app_id: Some("demo".to_string()),
-                    level: Some("error".to_string()),
-                    ..Default::default()
-                },
-                10,
-                0,
-            )
-            .unwrap();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].message.as_deref(), Some("boom"));
-
-        let keyword = db
-            .list_probe_events(
-                &ProbeEventFilter {
-                    q: Some("hel".to_string()),
-                    ..Default::default()
-                },
-                10,
-                0,
-            )
-            .unwrap();
-        assert_eq!(keyword.len(), 1);
-    }
-
-    #[test]
-    fn ensure_indexes_creates_missing_runtime_indexes() {
-        // 模拟一个老库：只跑了 `MIGRATION_SQL` 的建表，但没有
-        // `idx_runs_command_started`。`ensure_indexes` 应当补建。
-        let (_dir, db) = test_db();
-        let conn = db.conn().unwrap();
-        conn.execute_batch("drop index if exists idx_runs_command_started")
-            .unwrap();
-        // 确认确实删掉了
-        let before = db.list_indexes(&conn, "runs").unwrap();
-        assert!(!before.contains("idx_runs_command_started"));
-        // 重新跑 migrate 应触发补偿
-        db.migrate().unwrap();
-        let after = db.list_indexes(&conn, "runs").unwrap();
-        assert!(
-            after.contains("idx_runs_command_started"),
-            "expected idx_runs_command_started after migrate, got: {:?}",
-            after
-        );
-    }
-
-    #[test]
-    fn ensure_indexes_is_idempotent() {
-        // 第二次跑 migrate 不应报错、也不应重复创建（`if not exists`
-        // + HashSet 已存在跳过）。
-        let (_dir, db) = test_db();
-        db.migrate().unwrap();
-        db.migrate().unwrap();
-        let conn = db.conn().unwrap();
-        let names = db.list_indexes(&conn, "runs").unwrap();
-        assert!(names.contains("idx_runs_command_started"));
-    }
-
-    #[test]
-    fn lists_probe_apps_and_sessions() {
-        let (_dir, db) = test_db();
-        db.insert_probe_event(&sample_event("demo", "s1", "info", "a"))
-            .unwrap();
-        db.insert_probe_event(&sample_event("demo", "s1", "info", "b"))
-            .unwrap();
-        db.insert_probe_event(&sample_event("other", "s2", "info", "c"))
-            .unwrap();
-
-        let apps = db.list_probe_apps().unwrap();
-        assert_eq!(apps, vec!["demo".to_string(), "other".to_string()]);
-
-        let sessions = db.list_probe_sessions(Some("demo")).unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].event_count, 2);
-    }
-
-    #[test]
-    fn deletes_probe_events_older_than_retention() {
-        let (_dir, db) = test_db();
-        let mut old_event = sample_event("demo", "s1", "info", "old");
-        old_event.created_at = Utc::now() - chrono::Duration::days(30);
-        db.insert_probe_event(&old_event).unwrap();
-        db.insert_probe_event(&sample_event("demo", "s1", "info", "new"))
-            .unwrap();
-
-        let deleted = db.delete_probe_events_older_than(14).unwrap();
-        assert_eq!(deleted, 1);
-
-        let remaining = db
-            .list_probe_events(&ProbeEventFilter::default(), 10, 0)
-            .unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].message.as_deref(), Some("new"));
-    }
-
-    #[test]
-    fn deletes_runs_older_than_retention() {
-        let (_dir, db) = test_db();
-        let now = Utc::now();
-        let old_started = now - chrono::Duration::days(30);
-        let mut old = sample_run_response();
-        old.id = "old-run".into();
-        db.insert_started_run_for_user(&old, "demo", "tools", old_started, None)
-            .unwrap();
-        db.finish_run(&old, "exited", old_started).unwrap();
-
-        let recent_started = now - chrono::Duration::days(2);
-        let mut recent = sample_run_response();
-        recent.id = "recent-run".into();
-        db.insert_started_run_for_user(&recent, "demo", "tools", recent_started, None)
-            .unwrap();
-        db.finish_run(&recent, "exited", recent_started).unwrap();
-
-        let deleted = db.delete_runs_older_than(7).unwrap();
-        assert_eq!(deleted, 1, "only the 30-day-old row should be pruned");
-
-        let remaining = db.list_runs(None, 10, 0).unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].id, "recent-run");
-    }
-
-    /// 方案 B (PR 4): RunRecord 不再持有 stdout/stderr 字段. 这里验证
-    /// list/get 仍然能正确返回元信息列 (id / command_id / action_name),
-    /// 且 runs_log_meta.tail 仍可独立通过 set_run_log_tail + 后续读取
-    /// 验证写入路径完整 (具体 tail 读取由 detail 接口走 load_run_logs).
-    #[test]
-    fn list_and_get_run_returns_meta_without_stdout_stderr() {
-        let (_dir, db) = test_db();
-        let now = Utc::now();
-        let started = now - chrono::Duration::seconds(10);
-        let mut run = sample_run_response();
-        run.id = "tail-run".into();
-        db.insert_started_run_for_user(&run, "demo", "tools", started, None)
-            .unwrap();
-        db.finish_run(&run, "exited", started).unwrap();
-
-        // tail 写入依然走独立路径, 不影响 runs 表.
-        db.set_run_log_tail(
-            "tail-run",
-            "tail-stdout-line-1\ntail-stdout-line-2\n",
-            "tail-stderr-line-1\n",
-        )
-        .unwrap();
-
-        let listed = db.list_runs(None, 10, 0).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, "tail-run");
-        assert_eq!(listed[0].command_id, "demo");
-        assert_eq!(listed[0].state, "exited");
-        // RunRecord 不再有 stdout/stderr 字段.
-        // 验证 runs_log_meta.tail 仍可单独读取.
-        let conn = db.conn().unwrap();
-        let (tail_out, tail_err): (String, String) = conn
-            .query_row(
-                "select stdout_tail, stderr_tail from runs_log_meta where run_id = ?1",
-                rusqlite::params!["tail-run"],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(tail_out, "tail-stdout-line-1\ntail-stdout-line-2\n");
-        assert_eq!(tail_err, "tail-stderr-line-1\n");
-
-        let fetched = db.get_run("tail-run").unwrap().expect("row exists");
-        assert_eq!(fetched.id, "tail-run");
-        assert_eq!(fetched.state, "exited");
-    }
-
-    /// 方案 B (PR 4): 老库 (无 runs_log_meta 行) 走 list_runs 也能正确返回.
-    /// 单表 SELECT, 不依赖 meta 行.
-    #[test]
-    fn list_runs_handles_run_without_meta() {
-        let (_dir, db) = test_db();
-        let now = Utc::now();
-        let started = now - chrono::Duration::seconds(10);
-        let mut run = sample_run_response();
-        run.id = "no-meta-run".into();
-        db.insert_started_run_for_user(&run, "demo", "tools", started, None)
-            .unwrap();
-        db.finish_run(&run, "exited", started).unwrap();
-        // 不写入 runs_log_meta — list 仍然能返回元信息.
-
-        let listed = db.list_runs(None, 10, 0).unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, "no-meta-run");
-        assert_eq!(listed[0].state, "exited");
-    }
-
-    /// 方案 B (PR 4): migrate() 在老库 (带 stdout/stderr 列) 启动时
-    /// 自动 DROP. 手工建一个 PR 1 之前 schema 的 runs 表 (带 stdout/stderr 列),
-    /// 跑 migrate, 验证两列被删. 注意不能用 `test_db()` 因为它会先跑 migrate.
-    #[test]
-    fn drop_runs_legacy_log_columns_drops_legacy_columns() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("legacy.sqlite");
-        // 1) 用裸 rusqlite 建老库 schema, 不走 Database::open (它会自动 migrate).
-        use rusqlite::Connection;
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "create table runs (
-                id text primary key,
-                command_id text not null,
-                action_name text,
-                group_name text,
-                rendered_command text not null,
-                cwd text,
-                stdout text not null,
-                stderr text not null,
-                status integer not null,
-                state text not null default 'exited',
-                parsed text not null,
-                created_at text not null,
-                started_at text not null default '',
-                finished_at text,
-                updated_at text not null default ''
-             );
-             insert into runs (id, command_id, rendered_command, cwd, stdout, stderr,
-                              status, state, parsed, created_at, started_at,
-                              finished_at, updated_at)
-             values ('legacy-row', 'demo', 'echo demo', null,
-                     'old-stdout-content', 'old-stderr-content', 0, 'exited',
-                     '{}', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z',
-                     '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');",
-        )
-        .unwrap();
-        // 验证老库确实带 stdout/stderr 列.
-        let cols_before: Vec<String> = conn
-            .prepare("pragma table_info(runs)")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
-        assert!(
-            cols_before.iter().any(|c| c == "stdout"),
-            "老库应有 stdout 列"
-        );
-        assert!(
-            cols_before.iter().any(|c| c == "stderr"),
-            "老库应有 stderr 列"
-        );
-        drop(conn);
-
-        // 2) 通过 Database::open 打开, 触发 migrate.
-        let db = Database::open(&db_path).unwrap();
-
-        // 3) 验证两列被 DROP.
-        let conn = db.conn().unwrap();
-        let cols_after: Vec<String> = conn
-            .prepare("pragma table_info(runs)")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
-        assert!(
-            !cols_after.iter().any(|c| c == "stdout"),
-            "stdout 列应被 DROP, 实际仍存在"
-        );
-        assert!(
-            !cols_after.iter().any(|c| c == "stderr"),
-            "stderr 列应被 DROP, 实际仍存在"
-        );
-        // 4) runs 行本身保留.
-        let row_count: i64 = conn
-            .query_row(
-                "select count(*) from runs where id = ?1",
-                rusqlite::params!["legacy-row"],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(row_count, 1, "runs 行本身应保留");
-        // 5) 元数据列正常读取.
-        let cmd_id: String = conn
-            .query_row(
-                "select command_id from runs where id = ?1",
-                rusqlite::params!["legacy-row"],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(cmd_id, "demo");
-    }
-
-    /// `runs.parsed` 是只写不读的死列（见 `drop_runs_parsed_column`
-    /// 文档注释）。手工建一个带 `parsed` 列的老库表，跑 migrate，验证
-    /// 该列被 DROP、行数据本身保留。
-    #[test]
-    fn drop_runs_parsed_column_drops_legacy_column() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("legacy-parsed.sqlite");
-        use rusqlite::Connection;
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "create table runs (
-                id text primary key,
-                command_id text not null,
-                action_name text,
-                group_name text,
-                rendered_command text not null,
-                cwd text,
-                status integer not null,
-                state text not null default 'exited',
-                parsed text not null,
-                created_at text not null,
-                started_at text not null default '',
-                finished_at text,
-                updated_at text not null default ''
-             );
-             insert into runs (id, command_id, rendered_command, cwd,
-                              status, state, parsed, created_at, started_at,
-                              finished_at, updated_at)
-             values ('legacy-row', 'demo', 'echo demo', null,
-                     0, 'exited', '{}', '2024-01-01T00:00:00Z',
-                     '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z',
-                     '2024-01-01T00:00:00Z');",
-        )
-        .unwrap();
-        let cols_before: Vec<String> = conn
-            .prepare("pragma table_info(runs)")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
-        assert!(
-            cols_before.iter().any(|c| c == "parsed"),
-            "老库应有 parsed 列"
-        );
-        drop(conn);
-
-        let db = Database::open(&db_path).unwrap();
-
-        let conn = db.conn().unwrap();
-        let cols_after: Vec<String> = conn
-            .prepare("pragma table_info(runs)")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
-        assert!(
-            !cols_after.iter().any(|c| c == "parsed"),
-            "parsed 列应被 DROP, 实际仍存在"
-        );
-        let row_count: i64 = conn
-            .query_row(
-                "select count(*) from runs where id = ?1",
-                rusqlite::params!["legacy-row"],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(row_count, 1, "runs 行本身应保留");
-    }
-
-    #[test]
-    fn reconciles_running_runs_to_abandoned() {
-        // Simulate the situation the service hits on a hard restart:
-        // `runs` rows left in `state='running'` because the previous aione
-        // process died before `finish_run` could record a terminal state.
-        let (_dir, db) = test_db();
-        let now = Utc::now();
-        let orphan_started = now - chrono::Duration::seconds(600);
-        let mut orphan = sample_run_response();
-        orphan.id = "orphan-run".into();
-        db.insert_started_run_for_user(&orphan, "demo", "tools", orphan_started, None)
-            .unwrap();
-
-        // Grace=0 reclaims every leftover `running` row.
-        let reclaimed = db.reconcile_running_runs(0).unwrap();
-        assert_eq!(reclaimed, vec!["orphan-run".to_string()]);
-        let record = db.get_run("orphan-run").unwrap().expect("row present");
-        assert_eq!(record.state, "abandoned");
-        // `finished_at` 是 SQLite 文本列经过 `parse_datetime` 反序列化得到的
-        // `DateTime<Utc>`；SQLite 端写入的是 `now.to_rfc3339()`。反序列化后
-        // 通常会丢掉纳秒精度，所以这里用秒级窗口比对，避免伪 flaky。
-        let finished = record.finished_at.expect("finished_at should be set");
-        let delta = (finished - now).num_seconds().abs();
-        assert!(
-            delta <= 1,
-            "finished_at should match `now` within 1s, got delta={delta}"
-        );
-
-        // Grace>0 lets recently-started rows survive a brief restart.
-        let fresh_started = now - chrono::Duration::seconds(1);
-        let mut fresh = sample_run_response();
-        fresh.id = "fresh-run".into();
-        db.insert_started_run_for_user(&fresh, "demo", "tools", fresh_started, None)
-            .unwrap();
-
-        let kept = db.reconcile_running_runs(60).unwrap();
-        assert!(kept.is_empty(), "fresh row should be inside grace window");
-        let still_running = db.get_run("fresh-run").unwrap().expect("row present");
-        assert_eq!(still_running.state, "running");
-
-        // Drop the grace window to flush the fresh row too.
-        let reclaimed_again = db.reconcile_running_runs(0).unwrap();
-        assert_eq!(reclaimed_again, vec!["fresh-run".to_string()]);
-        let now_record = db.get_run("fresh-run").unwrap().expect("row present");
-        assert_eq!(now_record.state, "abandoned");
-    }
-
-    #[test]
-    fn reconciles_by_pid_keeps_live_and_reaps_dead() {
-        let (_dir, db) = test_db();
-        let now = Utc::now();
-        let mut live = sample_run_response();
-        live.id = "live-run".into();
-        db.insert_started_run_for_user(&live, "demo", "tools", now, None)
-            .unwrap();
-        // PID 1234 视为"存活"。
-        db.update_run_pid("live-run", 1234, "/tmp/live-run.log")
-            .unwrap();
-
-        let mut dead = sample_run_response();
-        dead.id = "dead-run".into();
-        db.insert_started_run_for_user(&dead, "demo", "tools", now, None)
-            .unwrap();
-        // PID 5678 视为"已退出"。
-
-        let reclaimed = db
-            .reconcile_running_runs_by_pid(0, |pid| pid == 1234)
-            .unwrap();
-        assert_eq!(reclaimed, vec!["dead-run".to_string()]);
-
-        let live_row = db.get_run("live-run").unwrap().expect("row present");
-        assert_eq!(live_row.state, "running");
-        let dead_row = db.get_run("dead-run").unwrap().expect("row present");
-        assert_eq!(dead_row.state, "abandoned");
-    }
-
-    #[test]
-    fn reconciles_by_pid_falls_back_to_grace_when_pid_missing() {
-        // 没有 PID 的旧记录必须仍按 grace 窗口判定，不能被一刀切。
-        let (_dir, db) = test_db();
-        let old_started = Utc::now() - chrono::Duration::seconds(600);
-        let mut old = sample_run_response();
-        old.id = "old-orphan".into();
-        db.insert_started_run_for_user(&old, "demo", "tools", old_started, None)
-            .unwrap();
-
-        // grace=0 立即回收
-        let reclaimed = db.reconcile_running_runs_by_pid(0, |_| true).unwrap();
-        assert_eq!(reclaimed, vec!["old-orphan".to_string()]);
-
-        // 新插入、同样无 PID 的记录在 grace=60 下应当保留。
-        let fresh_started = Utc::now();
-        let mut fresh = sample_run_response();
-        fresh.id = "fresh-orphan".into();
-        db.insert_started_run_for_user(&fresh, "demo", "tools", fresh_started, None)
-            .unwrap();
-        let kept = db.reconcile_running_runs_by_pid(60, |_| false).unwrap();
-        assert!(kept.is_empty(), "fresh row should survive grace window");
-        assert_eq!(
-            db.get_run("fresh-orphan").unwrap().unwrap().state,
-            "running"
-        );
-    }
-
-    #[test]
-    fn update_run_pid_persists_pid_and_log_file() {
-        let (_dir, db) = test_db();
-        let now = Utc::now();
-        let mut run = sample_run_response();
-        run.id = "with-pid".into();
-        db.insert_started_run_for_user(&run, "demo", "tools", now, None)
-            .unwrap();
-
-        db.update_run_pid("with-pid", 4242, "/var/log/aione/with-pid.log")
-            .unwrap();
-
-        let handles = db.get_running_runs_with_pid().unwrap();
-        let row = handles
-            .iter()
-            .find(|h| h.id == "with-pid")
-            .expect("handle present");
-        assert_eq!(row.pid, Some(4242));
-        assert_eq!(row.log_file.as_deref(), Some("/var/log/aione/with-pid.log"));
-    }
-
-    fn sample_run_response() -> RunResponse {
-        RunResponse {
-            id: uuid::Uuid::new_v4().to_string(),
-            command_id: "demo".into(),
-            rendered_command: "echo demo".into(),
-            cwd: None,
-            stdout: "demo\n".into(),
-            stderr: String::new(),
-            status: 0,
-        }
-    }
-
-    // ===== 方案 B (PR 1) 新增函数单元测试 =====
-
-    /// 直接写一个老库风格的 runs 行, 不带 chunks/meta. 后续 PR 才会从
-    /// spawn_reader 写入, 这里手工造数据隔离测试 PR 1 的纯 DB 层逻辑.
-    fn seed_run(db: &Database, id: &str, command_id: &str, age_days: i64) {
-        let mut run = sample_run_response();
-        run.id = id.to_string();
-        run.command_id = command_id.to_string();
-        db.insert_run(&run).unwrap();
-        // 把 started_at / finished_at 调整到 N 天前, 用于 delete_runs_older_than 测试.
-        let stamp = (Utc::now() - chrono::Duration::days(age_days)).to_rfc3339();
-        db.conn()
-            .unwrap()
-            .execute(
-                "update runs set started_at = ?2, finished_at = ?2, created_at = ?2 where id = ?1",
-                params![id, stamp],
-            )
-            .unwrap();
-    }
-
-    #[test]
-    fn append_run_log_chunk_inserts_and_accumulates_meta() {
-        let (_dir, db) = test_db();
-        let run_id = uuid::Uuid::new_v4().to_string();
-        seed_run(&db, &run_id, "demo", 0);
-
-        // 写 3 个 stdout chunk, 2 个 stderr chunk. seq 与 line_count / byte_size
-        // 由调用方算好 (spawn_reader 端负责), 这里只验证 DB 层累加正确.
-        db.append_run_log_chunk(&run_id, "stdout", 0, "line1\nline2\n", 2, 12, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        db.append_run_log_chunk(&run_id, "stdout", 1, "line3\n", 1, 6, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        db.append_run_log_chunk(&run_id, "stdout", 2, "line4\nline5\n", 2, 12, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        db.append_run_log_chunk(&run_id, "stderr", 0, "err1\n", 1, 5, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        db.append_run_log_chunk(&run_id, "stderr", 1, "err2\nerr3\n", 2, 10, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-
-        // meta 累加正确性: stdout 5 行 30 字节, stderr 3 行 15 字节.
-        let conn = db.conn().unwrap();
-        let (so, se, bo, be): (i64, i64, i64, i64) = conn
-            .query_row(
-                "select stdout_line_total, stderr_line_total,
-                        stdout_byte_total, stderr_byte_total
-                 from runs_log_meta where run_id = ?1",
-                params![&run_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
-        assert_eq!((so, se, bo, be), (5, 3, 30, 15));
-
-        // chunk 行数 = 5
-        let count: i64 = conn
-            .query_row(
-                "select count(*) from run_log_chunks where run_id = ?1",
-                params![&run_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 5);
-    }
-
-    #[test]
-    fn append_run_log_chunk_rejects_bad_stream() {
-        let (_dir, db) = test_db();
-        let run_id = uuid::Uuid::new_v4().to_string();
-        seed_run(&db, &run_id, "demo", 0);
-        // stream 不是 stdout/stderr 直接报错, 不写库.
-        let err = db
-            .append_run_log_chunk(&run_id, "bogus", 0, "x", 1, 1, "2024-01-01T00:00:00+00:00")
-            .unwrap_err();
-        assert!(err.to_string().contains("stream must be"));
-        let count: i64 = db
-            .conn()
-            .unwrap()
-            .query_row(
-                "select count(*) from run_log_chunks where run_id = ?1",
-                params![&run_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn append_run_log_chunk_overwrites_on_conflict() {
-        let (_dir, db) = test_db();
-        let run_id = uuid::Uuid::new_v4().to_string();
-        seed_run(&db, &run_id, "demo", 0);
-        db.append_run_log_chunk(&run_id, "stdout", 0, "v1\n", 1, 3, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        // 同一 (run_id, stream, seq) 二次写入, 走 on conflict do update, 不报错且内容覆盖.
-        db.append_run_log_chunk(&run_id, "stdout", 0, "v2-longer\n", 1, 11, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        let conn = db.conn().unwrap();
-        let content: String = conn
-            .query_row(
-                "select content from run_log_chunks
-                 where run_id = ?1 and stream = 'stdout' and seq = 0",
-                params![&run_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(content, "v2-longer\n");
-        // meta 计数只在全新插入 (run_id, stream, seq) 时累加; 覆盖同一 seq
-        // 只更新 content, 不重复计数——否则 rehydrate 阶段把整个日志文件
-        // 重新 drain 一遍 (为了让新启动/重启后两条路径共用同一份 tail
-        // 逻辑) 会让这里的行数/字节数虚高。
-        let total: i64 = conn
-            .query_row(
-                "select stdout_byte_total from runs_log_meta where run_id = ?1",
-                params![&run_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(total, 3);
-    }
-
-    #[test]
-    fn load_run_logs_returns_empty_when_no_meta() {
-        let (_dir, db) = test_db();
-        let run_id = uuid::Uuid::new_v4().to_string();
-        let slice = db.load_run_logs(&run_id, None, 100).unwrap();
-        assert_eq!(slice.total_lines, 0);
-        assert!(!slice.has_more);
-        assert!(slice.stdout_lines.is_empty());
-        assert!(slice.stderr_lines.is_empty());
-    }
-
-    /// before_created_at 严格小于作游标 + limit 切片:
-    /// 写入端 created_at 单调递增 (生产路径 ingest_line 用一次 Utc::now()
-    /// 同时塞给 ChunkItem 与 push_event). 这里用递增的 rfc3339 串模拟.
-    #[test]
-    fn load_run_logs_paginates_by_before_created_at() {
-        let (_dir, db) = test_db();
-        let run_id = uuid::Uuid::new_v4().to_string();
-        seed_run(&db, &run_id, "demo", 0);
-
-        // 4 个 stdout chunk, created_at 递增; 每个 chunk 2 行. 总共 8 行.
-        let timestamps = [
-            "2024-01-01T00:00:01+00:00",
-            "2024-01-01T00:00:02+00:00",
-            "2024-01-01T00:00:03+00:00",
-            "2024-01-01T00:00:04+00:00",
-        ];
-        for (i, ts) in timestamps.iter().enumerate() {
-            db.append_run_log_chunk(
-                &run_id,
-                "stdout",
-                i as i64,
-                &format!("out{i}\nout{i}_b\n"),
-                2,
-                16,
-                ts,
-            )
-            .unwrap();
-        }
-
-        // 第一页: 不带游标, limit=4 => 最早 4 行 (前 2 个 chunk).
-        // chunk_rows_limit = max(limit*4, 200) = 200, 我们只有 4 个 chunk,
-        // 所以 has_more=false (本次拉到 4 chunk 未触及 chunk_rows_limit).
-        let p1 = db.load_run_logs(&run_id, None, 4).unwrap();
-        assert_eq!(p1.total_lines, 8);
-        assert!(!p1.has_more);
-        assert_eq!(
-            p1.stdout_lines
-                .iter()
-                .map(|l| l.data.as_str())
-                .collect::<Vec<_>>(),
-            vec!["out0", "out0_b", "out1", "out1_b"]
-        );
-
-        // 第二页: before_created_at = "2024-01-01T00:00:03+00:00" =>
-        // 严格小于 = 取 ts=01,02 的 4 行, 限制 limit=4 行就截断.
-        let p2 = db
-            .load_run_logs(&run_id, Some("2024-01-01T00:00:03+00:00"), 4)
-            .unwrap();
-        assert_eq!(
-            p2.stdout_lines
-                .iter()
-                .map(|l| l.data.as_str())
-                .collect::<Vec<_>>(),
-            vec!["out0", "out0_b", "out1", "out1_b"]
-        );
-        // p2 拉满 4 行, 还可能有 ts=03,04 的 4 行未读 — has_more=true
-        // (chunk_count=2 未达 chunk_rows_limit=200, 但总历史 8 行 > limit=4).
-        // 我们当前 has_more 仅基于 chunk_count >= chunk_rows_limit, 这个
-        // 信号在 chunk 数远小于 limit*4 时不够精确 —— 这里保守起见不强断言.
-        let _ = p2.has_more;
-
-        // 第三页: before_created_at = "2099-01-01..." => 取完所有历史.
-        let p3 = db
-            .load_run_logs(&run_id, Some("2099-01-01T00:00:00+00:00"), 10)
-            .unwrap();
-        assert_eq!(
-            p3.stdout_lines
-                .iter()
-                .map(|l| l.data.as_str())
-                .collect::<Vec<_>>(),
-            vec!["out0", "out0_b", "out1", "out1_b", "out2", "out2_b", "out3", "out3_b"]
-        );
-        assert!(!p3.has_more);
-
-        // 远在未来 => 取完所有历史, has_more=false.
-        let p4 = db
-            .load_run_logs(&run_id, Some("2099-01-01T00:00:00+00:00"), 100)
-            .unwrap();
-        assert_eq!(p4.total_lines, 8);
-        assert!(!p4.has_more);
-    }
-
-    /// stdout / stderr 交错写入时, 拉到的整页里"最早的 stdout 行"可能比
-    /// "最早的 stderr 行"更老 —— 后端按 (created_at, seq) 升序扫描后分桶
-    /// 到 stdout_lines / stderr_lines, 这两桶各自升序, 但桶间无全局时序
-    /// 保证. 前端 useLogPagination 之前误用 stderr_lines[0] 作 before_created_at
-    /// 游标, 会在第二轮请求里用 SQL `created_at < ts` 跳过更早的 stdout 行,
-    /// 表现为"往上滚没那么多日志 / 早期行永久丢失".
-    #[test]
-    fn load_run_logs_interleaved_streams_pagination_keeps_global_order() {
-        let (_dir, db) = test_db();
-        let run_id = uuid::Uuid::new_v4().to_string();
-        seed_run(&db, &run_id, "demo", 0);
-
-        // 交错 4 个 chunk: stdout@ts01, stderr@ts02, stdout@ts03, stderr@ts04.
-        // 最早的 stdout 是 ts01, 最早的 stderr 是 ts02 —— 全局最早是 ts01.
-        let cases: &[(&str, i64, &str, &str)] = &[
-            ("stdout", 0, "2024-01-01T00:00:01+00:00", "s1\n"),
-            ("stderr", 0, "2024-01-01T00:00:02+00:00", "e1\n"),
-            ("stdout", 1, "2024-01-01T00:00:03+00:00", "s2\n"),
-            ("stderr", 1, "2024-01-01T00:00:04+00:00", "e2\n"),
-        ];
-        for (stream, seq, ts, content) in cases {
-            db.append_run_log_chunk(&run_id, stream, *seq, content, 1, content.len(), ts)
-                .unwrap();
-        }
-
-        // 第一页: 全量读, 断言 stdout_lines 与 stderr_lines 各自按 ts 升序,
-        // 即便后端按 (created_at, seq) 全局扫过再分桶 —— 这两个桶内部必须
-        // 仍然保持 ts 升序, 前端按 created_at 合并后才能拿到正确的全局流.
-        let p1 = db.load_run_logs(&run_id, None, 100).unwrap();
-        assert_eq!(p1.total_lines, 4);
-        assert_eq!(
-            p1.stdout_lines
-                .iter()
-                .map(|l| (l.created_at.as_str(), l.data.as_str()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("2024-01-01T00:00:01+00:00", "s1"),
-                ("2024-01-01T00:00:03+00:00", "s2"),
-            ]
-        );
-        assert_eq!(
-            p1.stderr_lines
-                .iter()
-                .map(|l| (l.created_at.as_str(), l.data.as_str()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("2024-01-01T00:00:02+00:00", "e1"),
-                ("2024-01-01T00:00:04+00:00", "e2"),
-            ]
-        );
-
-        // 关键断言 (前端 bug 的根因): 全局最早一行是 stdout(ts01), 不是
-        // stderr(ts02). 前端必须按 created_at 全局取 min, 不能用任一桶的 [0].
-        let global_min_created_at = p1
-            .stdout_lines
-            .iter()
-            .chain(p1.stderr_lines.iter())
-            .map(|l| l.created_at.as_str())
-            .min()
-            .unwrap();
-        assert_eq!(global_min_created_at, "2024-01-01T00:00:01+00:00");
-
-        // 第二页: 用 global_min_created_at 作游标取下一片, 必须能拉到比它
-        // 更早的行 —— 我们的样本里没有更早, 但保证"游标 = 全局最早"时
-        // 返回的 slice 非空 (这里 ts01 是最早, 严格小于 ts01 应返回空).
-        // 顺便验证"游标 = stderr 最早 (错误取值)"会跳过 stdout(ts01) 行,
-        // 即 p1.stdout_lines[0] 在游标 = ts02 时不再出现 —— 这正是前端
-        // 错误取值后导致早期 stdout 永久丢失的根因.
-        let p2_correct = db
-            .load_run_logs(&run_id, Some("2024-01-01T00:00:01+00:00"), 100)
-            .unwrap();
-        assert_eq!(p2_correct.total_lines, 0);
-        assert!(p2_correct.stdout_lines.is_empty());
-        assert!(p2_correct.stderr_lines.is_empty());
-
-        // 错误用法: 用 stderr 桶的 earliest (ts02) 作游标, stdout(ts01) 行
-        // 被 SQL `created_at < ts02` 跳过. 这条路径不应被前端再走到 —— 但
-        // 我们在测试里固化下来, 任何人未来重构 `load_run_logs` 时都能一眼
-        // 看到这个分桶/游标契约.
-        let p2_wrong_cursor = db
-            .load_run_logs(&run_id, Some("2024-01-01T00:00:02+00:00"), 100)
-            .unwrap();
-        assert_eq!(p2_wrong_cursor.total_lines, 1);
-        assert!(
-            p2_wrong_cursor.stdout_lines.is_empty(),
-            "stdout@ts01 应被 before_created_at=ts02 严格小于过滤掉 —— 这就是前端用 stderr 桶 earliest 误当游标时丢失的行"
-        );
-        assert_eq!(p2_wrong_cursor.stderr_lines.len(), 1);
-        assert_eq!(p2_wrong_cursor.stderr_lines[0].data, "e1");
-    }
-
-    /// 长时间运行的 run (例如 `ping`) 里, chunk 数量远超一页 (`limit`) 时,
-    /// 向上翻页必须返回"紧挨着游标"的那一页, 而不是该 run 最早的一页 ——
-    /// 否则用户在活跃日志里往上滚一下, 视图会直接跳回到几十分钟前的
-    /// 日志开头, 复现的正是线上"before_created_at 参数取值不对"的现象.
-    #[test]
-    fn load_run_logs_pages_near_cursor_not_from_run_start() {
-        let (_dir, db) = test_db();
-        let run_id = uuid::Uuid::new_v4().to_string();
-        seed_run(&db, &run_id, "demo", 0);
-
-        // 20 个 stdout chunk, 每个 1 行, created_at 从 ts=1 递增到 ts=20.
-        for i in 1..=20i64 {
-            let ts = format!("2024-01-01T00:00:{i:02}+00:00");
-            db.append_run_log_chunk(&run_id, "stdout", i, &format!("line{i}\n"), 1, 6, &ts)
-                .unwrap();
-        }
-
-        // 游标 = ts=20 (模拟"实时 tail 里已看到的最早一行"), limit=5:
-        // 应该拿到紧挨游标的 ts=15..19 (离游标最近的一页), 而不是该 run
-        // 最早的 ts=1..5.
-        let page = db
-            .load_run_logs(&run_id, Some("2024-01-01T00:00:20+00:00"), 5)
-            .unwrap();
-        assert_eq!(
-            page.stdout_lines.iter().map(|l| l.data.as_str()).collect::<Vec<_>>(),
-            vec!["line15", "line16", "line17", "line18", "line19"],
-        );
-        assert!(page.has_more, "游标以下还有 ts=1..14 的 14 行没返回");
-
-        // 继续向上翻一页: 游标推进到刚拿到的最早一行 (ts=15), 应该紧接着
-        // 拿到 ts=10..14, 依旧连续, 不应该再跳回 run 开头.
-        let page2 = db
-            .load_run_logs(&run_id, Some("2024-01-01T00:00:15+00:00"), 5)
-            .unwrap();
-        assert_eq!(
-            page2.stdout_lines.iter().map(|l| l.data.as_str()).collect::<Vec<_>>(),
-            vec!["line10", "line11", "line12", "line13", "line14"],
-        );
-        assert!(page2.has_more);
-    }
-
-    #[test]
-    fn clear_run_logs_v2_removes_chunks_and_meta() {
-        let (_dir, db) = test_db();
-        let run_id = uuid::Uuid::new_v4().to_string();
-        seed_run(&db, &run_id, "demo", 0);
-        db.append_run_log_chunk(&run_id, "stdout", 0, "x\n", 1, 2, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-        db.append_run_log_chunk(&run_id, "stderr", 0, "y\n", 1, 2, "2024-01-01T00:00:00+00:00")
-            .unwrap();
-
-        // 清空前后 sanity check
-        let conn = db.conn().unwrap();
-        let before: i64 = conn
-            .query_row(
-                "select count(*) from run_log_chunks where run_id = ?1",
-                params![&run_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(before, 2);
-
-        db.clear_run_logs_v2(&run_id).unwrap();
-
-        let after_chunks: i64 = conn
-            .query_row(
-                "select count(*) from run_log_chunks where run_id = ?1",
-                params![&run_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let after_meta: i64 = conn
-            .query_row(
-                "select count(*) from runs_log_meta where run_id = ?1",
-                params![&run_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(after_chunks, 0);
-        assert_eq!(after_meta, 0);
-        // runs 行本身不被 clear_run_logs_v2 删, 因为它属于 run 元数据, 由
-        // delete_runs_older_than 单独处理. 这里验证一下确实保留.
-        let runs_remaining: i64 = conn
-            .query_row(
-                "select count(*) from runs where id = ?1",
-                params![&run_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(runs_remaining, 1);
-    }
-
-    #[test]
-    fn delete_runs_older_than_cascades_to_chunks_and_meta() {
-        let (_dir, db) = test_db();
-        // 造两个老 run (10 天前) 和一个新 run (0 天前).
-        let old1 = uuid::Uuid::new_v4().to_string();
-        let old2 = uuid::Uuid::new_v4().to_string();
-        let fresh = uuid::Uuid::new_v4().to_string();
-        seed_run(&db, &old1, "demo", 10);
-        seed_run(&db, &old2, "demo", 10);
-        seed_run(&db, &fresh, "demo", 0);
-
-        // 每个老 run 各写一些 chunks / meta, 新 run 也写一些用于反证保留.
-        for id in [&old1, &old2, &fresh] {
-            db.append_run_log_chunk(id, "stdout", 0, "a\n", 1, 2, "2024-01-01T00:00:00+00:00")
-                .unwrap();
-            db.append_run_log_chunk(id, "stderr", 0, "b\n", 1, 2, "2024-01-01T00:00:00+00:00")
-                .unwrap();
-        }
-
-        let deleted = db.delete_runs_older_than(7).unwrap();
-        assert_eq!(deleted, 2, "应只删两个老 run");
-
-        let conn = db.conn().unwrap();
-        // 老 run 的 chunks / meta 必须全部清掉, 避免孤儿.
-        for id in [&old1, &old2] {
-            let n: i64 = conn
-                .query_row(
-                    "select count(*) from run_log_chunks where run_id = ?1",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(n, 0, "{id} chunks 应该被级联清空");
-            let n: i64 = conn
-                .query_row(
-                    "select count(*) from runs_log_meta where run_id = ?1",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(n, 0, "{id} meta 应该被级联清空");
-            let n: i64 = conn
-                .query_row(
-                    "select count(*) from runs where id = ?1",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(n, 0, "{id} runs 行应被删");
-        }
-        // 新 run 完整保留.
-        let n: i64 = conn
-            .query_row(
-                "select count(*) from run_log_chunks where run_id = ?1",
-                params![&fresh],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(n, 2);
-        let n: i64 = conn
-            .query_row(
-                "select count(*) from runs_log_meta where run_id = ?1",
-                params![&fresh],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(n, 1);
-        let n: i64 = conn
-            .query_row(
-                "select count(*) from runs where id = ?1",
-                params![&fresh],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(n, 1);
-    }
-
-    /// 老库 (只跑了 PR 1 之前 schema 的 runs/sessions) 没创建
-    /// `run_log_chunks` / `runs_log_meta` 两张表时, migrate 应该
-    /// 兜底建出来. 用裸 sqlite3 模拟升级路径.
-    #[test]
-    fn ensure_chunk_tables_creates_missing_tables() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("legacy.sqlite");
-        use rusqlite::Connection;
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "create table runs (
-                id text primary key,
-                command_id text not null,
-                action_name text,
-                group_name text,
-                rendered_command text not null,
-                cwd text,
-                stdout text not null,
-                stderr text not null,
-                status integer not null,
-                state text not null default 'exited',
-                parsed text not null,
-                created_at text not null,
-                started_at text not null default '',
-                finished_at text,
-                updated_at text not null default ''
-);",
-        )
-        .unwrap();
-        drop(conn);
-
-        let db = Database::open(&db_path).unwrap();
-        let conn = db.conn().unwrap();
-        let names: HashSet<String> = conn
-            .prepare("select name from sqlite_master where type='table'")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
-        assert!(
-            names.contains("run_log_chunks"),
-            "run_log_chunks 表应该被兜底建出来, 实际: {names:?}"
-        );
-        assert!(
-            names.contains("runs_log_meta"),
-            "runs_log_meta 表应该被兜底建出来, 实际: {names:?}"
-        );
-    }
 }

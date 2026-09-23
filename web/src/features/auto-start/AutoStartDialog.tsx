@@ -39,7 +39,8 @@ function buildScopeItems(
       const cellId = a.id.slice(prefix.length)
       return {
         id: a.id,
-        name: `${cellId} (${a.name})`,
+        cellId:cellId,
+        name: a.name,
         running: runningIds.has(a.id),
       }
     })

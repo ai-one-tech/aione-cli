@@ -6,8 +6,12 @@ import LockKeyhole from 'lucide-react/dist/esm/icons/lock-keyhole'
 import LogOut from 'lucide-react/dist/esm/icons/log-out'
 import Settings from 'lucide-react/dist/esm/icons/settings'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open'
+import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
 import { ToastStack } from './components/ToastStack'
+import type { ToastMessage } from './types'
+import { pushToast, subscribeToToasts } from './lib/toast'
 import { Button } from './components/ui/button'
+import { Badge } from './components/ui/badge'
 import { RealtimeStatusIndicator } from './components/RealtimeStatusIndicator'
 import { Input } from './components/ui/input'
 import { TabsList, TabsTrigger } from './components/ui/tabs'
@@ -16,6 +20,7 @@ import { ActionHistoryDialog } from './features/actions/ActionHistoryDialog'
 import { ActionLogsDialog } from './features/actions/ActionLogsDialog'
 import { ActionViewDialog } from './features/actions/ActionViewDialog'
 import { ActionsModulePage } from './features/actions/ActionsModulePage'
+import { AgentProviderModulePage } from './features/agent-provider/AgentProviderModulePage'
 import { DeleteActionDialog } from './features/actions/DeleteActionDialog'
 import { DeletePm2Dialog } from './features/pm2/DeletePm2Dialog'
 import { Pm2FormDialog } from './features/pm2/Pm2FormDialog'
@@ -37,6 +42,7 @@ import { api, apiUrl, authStatus, login, logout } from './lib/api'
 import { scrollElementToBottom } from './lib/logs'
 import { moduleForActivePanel, resolveTermGridPanel, termGridLinkId } from './lib/navigation'
 import { pm2Payload, pm2ProcessMatchesSearch } from './lib/pm2'
+import { portsStore } from './lib/ports'
 import { probeEventMatchesSearch } from './lib/probe'
 import { useRealtimeTopic } from './lib/useRealtime'
 import {
@@ -54,7 +60,15 @@ import {
   runsScopeForPanel,
   termGridActionsQueryKey,
   type RunsScope,
-} from './lib/queryScopes' 
+} from './lib/queryScopes'
+import {
+  loadFilterCache,
+  saveFilterCache,
+  getCachedFilters,
+  updateCachedFilters,
+  removeTermGridFromCache,
+  type FilterCache,
+} from './lib/filterCache' 
 import type {
   ActionDefinition,
   ActionFormState,
@@ -68,10 +82,10 @@ import type {
   AutoStartEntry,
   Pm2LogEvent,
   Pm2Process,
+  PortsEvent,
   ProbeEvent,
   TermGridLink,
   TermGridLinkFormState,
-  ToastMessage,
   ToastTone,
 } from './types'
 import { emptyForm, emptyPm2Form, emptyTermGridLinkForm } from './types'
@@ -86,12 +100,20 @@ const probePageSize = 100
 const defaultTerminalLogLines = 100
 const activePanelStorageKey = 'aione-cli-active-panel'
 const panelScrollPositionsStorageKey = 'aione-cli-panel-scroll-positions'
+const lastTermGridIdStorageKey = 'aione-cli-last-termgrid-id'
 
 function savedActivePanel(): ActivePanel {
   if (typeof window === 'undefined') return 'actions'
 
-  const saved = localStorage.getItem(activePanelStorageKey)
-  if (saved === 'actions' || saved === 'pm2' || saved === 'probe' || saved?.startsWith('term-grid:')) return saved as ActivePanel
+  const saved = localStorage.getItem(activePanelStorageKey) || localStorage.getItem('aione:active-panel')
+  if (
+    saved === 'actions' ||
+    saved === 'pm2' ||
+    saved === 'probe' ||
+    saved === 'agent-provider' ||
+    saved?.startsWith('term-grid:')
+  )
+    return saved as ActivePanel
   return 'actions'
 }
 
@@ -153,6 +175,10 @@ export function App() {
   const [activePanel, setActivePanel] = useState<ActivePanel>(savedActivePanel)
   const panelScrollPositions = useRef<Record<string, number>>(savedPanelScrollPositions())
   const pendingScrollRestore = useRef<ActivePanel | null>(activePanel)
+  // 从「内网穿透」记录跳转到关联 Action / Term Grid / PM2 卡片时的高亮目标。
+  // matchId 对 action 是完整 action.id，对 pm2 是进程名（后端 target_id 存的
+  // 就是进程名而不是数字 id）。命中面板渲染后自动滚动 + 描边，2.5s 后清空。
+  const [highlight, setHighlight] = useState<{ panel: ActivePanel; matchId: string } | null>(null)
   const [historyAction, setHistoryAction] = useState<ActionDefinition | null>(null)
   const [authToken, setAuthToken] = useState('')
   const authQuery = useQuery({
@@ -227,11 +253,20 @@ export function App() {
         }
         switch (kind) {
           case 'status':
-            // 生命周期变更 — 失效对应 scope，让 React Query 自动重拉。
-            // 同时把状态 / uptime_secs 合并进 cache,避免依赖下次 snapshot 才能
-            // 反映最新的 running 秒数（旧实现：status 帧从不携带 uptime，前端靠
-            // snapshot 才能刷新"已运行 X",本次改造后服务端 push_event 会把当下
-            // 秒数写进事件帧）。
+            // 生命周期变更 — 把状态 / uptime_secs 合并进 cache,避免依赖下次
+            // snapshot 才能反映最新的 running 秒数（旧实现：status 帧从不携带
+            // uptime，前端靠 snapshot 才能刷新"已运行 X",本次改造后服务端
+            // push_event 会把当下秒数写进事件帧）。
+            //
+            // 之前这里额外调用过 invalidateQueries(['action-runs'])"失效对应
+            // scope 让 React Query 自动重拉"，但列表接口默认 include_logs=none，
+            // 重拉结果会把这个 scope 下**所有** run（不只是状态变化的这一个）
+            // 缓存里刚累积的实时日志整体替换成 undefined —— 对一个跑了几秒就
+            // 被点停止的 run，表现为"点停止，日志立刻被清空"。exit_code /
+            // finished_at 这两个 WS 帧不携带、真正需要靠 invalidate 才能刷新
+            // 的字段，在 ActionCard / ActionLogsDialog 里都没有被读取（只有
+            // 独立拉取数据的 ActionHistoryDialog 用到），所以直接去掉这次
+            // invalidate 是安全的。
             if (runId) {
               writeAll((list) =>
                 list.map((run) => {
@@ -244,7 +279,6 @@ export function App() {
                 }),
               )
             }
-            void queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
             break
           case 'log': {
             // Append a single stdout/stderr line to the cached run. Immutably
@@ -272,6 +306,23 @@ export function App() {
             // auto-start "立刻启动" button may have inserted milliseconds
             // earlier.
             appendCreatedRunToCache(queryClient, raw)
+            // `appendCreatedRunToCache` 只写了 ACTION_RUNS_QUERY_KEY 和
+            // runsQueryKey(scope)，没有写 runsQueryKeyValue（当前面板派生
+            // cache）。补写这一层，使 React Query 感知 cache 变化并触发
+            // 重渲染，让其他 tab 的 ActionCard 立即显示新 run。
+            const runId = typeof (raw as { run_id?: unknown }).run_id === 'string'
+              ? ((raw as { run_id?: string }).run_id as string) : null
+            if (runId) {
+              const all = queryClient.getQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY) ?? []
+              const created = all.find((r) => r.id === runId)
+              if (created) {
+                queryClient.setQueryData<ActionRun[]>(runsQueryKeyValue, (prev) => {
+                  if (!prev) return [created]
+                  if (prev.some((r) => r.id === runId)) return prev
+                  return [...prev, created]
+                })
+              }
+            }
             break
           }
           case 'removed': {
@@ -317,10 +368,16 @@ export function App() {
             // 点击清空日志后由 ActionRunManager::clear_logs 主动广播，使所有
             // tab / panel 的 logs 缓存立即清零（无需 invalidate 重拉）。运行中
             // 子进程后续真实日志稍后会继续 append。
+            // logsClearedAt 自增：终态 run 的 logs 可能早就因为 'status' 分支
+            // 的 invalidateQueries 变成 []，仅靠 logs.length 的 0 不足以让
+            // ActionCard 侦测到"这次点击确实清空了"，必须给一个单调递增的
+            // 显式信号。
             if (!runId) return
             writeAll((list) =>
               list.map((run) =>
-                run.id === runId ? { ...run, logs: [] } : run,
+                run.id === runId
+                  ? { ...run, logs: [], logsClearedAt: (run.logsClearedAt ?? 0) + 1 }
+                  : run,
               ),
             )
             break
@@ -394,6 +451,19 @@ export function App() {
               return prevList
           }
         })
+      },
+    },
+  )
+  // 端口 + 动态域名：realtime `ports` topic 直接喂进模块级 portsStore，
+  // 卡片通过 usePortsForTarget 只读取用。不走 React Query（帧高频、按目标切片，
+  // 与 action/pm2 缓存无从属关系）。
+  useRealtimeTopic<PortsEvent[]>(
+    'ports',
+    {
+      snapshot: (data) => portsStore.applySnapshot(data),
+      delta: (raw) => {
+        if (typeof raw !== 'object' || raw === null) return
+        portsStore.applyDelta(raw as PortsEvent)
       },
     },
   )
@@ -659,38 +729,56 @@ export function App() {
     const names = Array.from(new Set(activeTermGridActions.map((action) => groupName(action.group)))).sort()
     return names.length ? names : ['default']
   }, [activeTermGridActions])
-  const [selectedGroups, setSelectedGroups] = useState<string[]>([])
-  // 仅当前面板所需的 runs：actions tab 时按当前选中分组过滤；term-grid
+  const [filterCache, setFilterCache] = useState<FilterCache>(() => loadFilterCache())
+
+  useEffect(() => {
+    saveFilterCache(filterCache)
+  }, [filterCache])
+
+  const actionsFilter = useMemo(
+    () => getCachedFilters(filterCache, 'actions', ''),
+    [filterCache],
+  )
+  const actionsSelectedGroups = actionsFilter.groups
+  const actionsSelectedStatuses = actionsFilter.statuses as ActionStatusFilter[]
+
+  const pm2Filter = useMemo(
+    () => getCachedFilters(filterCache, 'pm2', ''),
+    [filterCache],
+  )
+  const selectedPm2Namespaces = pm2Filter.groups
+  const selectedPm2Statuses = pm2Filter.statuses
+
+  const activeTermGridFileKey = activeTermGridLink?.path || activeTermGridLinkId || ''
+  const termGridFilter = useMemo(
+    () => getCachedFilters(filterCache, 'termgrid', activeTermGridFileKey, activeTermGridLinkId ?? undefined),
+    [filterCache, activeTermGridFileKey, activeTermGridLinkId],
+  )
+  const currentTermGridSelectedGroups = termGridFilter.groups
+  const currentTermGridSelectedStatuses = termGridFilter.statuses as ActionStatusFilter[]
+
+  // 仅当前面板所需的 runs：actions tab 时按当前快捷指令选中分组过滤；term-grid
   // tab 时按当前 link 过滤。WebSocket 仍持续推全量作为兜底。
   // - runsScopeIds 派生出当前面板"应包含哪些 command_id"，排序后作
   //   为 queryKey 的一部分；scope / 选中分组 / link 内 actions 列表任一
   //   变化都会触发 refetch，符合"按分组 / link 拉取"的语义。
   // - 首次进入 term-grid 时，termGridActionsQuery 还没返回，ids 为空；
   //   用 enabled 阻止空查询，请求暂不发，等 actions 数据到位。
-  // 用户勾选/取消分组时会同步更新 selectedGroups；为了避免连续点击
-  // 触发 N 次重发，把 selectedGroups 用 useDeferredValue 包裹。React
-  // 会在高优先级渲染结束（filter 勾选 UI 立即响应）后再用这个低
-  // 优先级值去重算 runsQueryKey → runs fetch 自动合并到一批。
-  // 用户勾选/取消分组时会同步更新 selectedGroups；用 useDeferredValue
-  // 包裹后，React 会在高优先级渲染结束（filter 勾选 UI 立即响应）后
-  // 再用这个低优先级值去重算 runsQueryKey，连续点击不会再发 N 次
-  // 请求。term-grid 切 link 是低频动作（一次切一个），仍走即时 fetch，
-  // 避免 UI 切换后短暂显示旧 link 数据。
-  const deferredSelectedGroups = useDeferredValue(selectedGroups)
+  const deferredActionsSelectedGroups = useDeferredValue(actionsSelectedGroups)
   const runsScopeIds = useMemo<string[]>(() => {
     if (runsScope === 'actions') {
       // 选中分组为空 -> "全部分组" -> 拉所有 actions 的 id；
       // 选中具体分组 -> 仅传这些分组的 action id。
-      if (deferredSelectedGroups.length === 0) return actions.map((a) => a.id)
+      if (deferredActionsSelectedGroups.length === 0) return actions.map((a) => a.id)
       return actions
-        .filter((action) => deferredSelectedGroups.includes(groupName(action.group)))
+        .filter((action) => deferredActionsSelectedGroups.includes(groupName(action.group)))
         .map((a) => a.id)
     }
     if (runsScope.startsWith('term-grid:')) {
       return (termGridActionsQuery.data ?? []).map((a) => a.id)
     }
     return []
-  }, [runsScope, deferredSelectedGroups, actions, termGridActionsQuery.data])
+  }, [runsScope, deferredActionsSelectedGroups, actions, termGridActionsQuery.data])
   const runsQueryKeyValue = useMemo(
     () => [...runsQueryKey(runsScope), ...runsScopeIds.slice().sort()],
     [runsScope, runsScopeIds],
@@ -765,7 +853,6 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在 activePanel
     // 字符串变化时触发;queryClient / runsQueryKeyValue 是稳定引用,忽略即可。
   }, [activePanel, queryClient, runsQueryKeyValue])
-  const [selectedStatuses, setSelectedStatuses] = useState<ActionStatusFilter[]>([])
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null)
   const [editingAction, setEditingAction] = useState<ActionDefinition | null>(null)
@@ -775,8 +862,6 @@ export function App() {
   const [linkingTermGrid, setLinkingTermGrid] = useState(false)
   const [deletingTermGridLink, setDeletingTermGridLink] = useState<TermGridLink | null>(null)
   const [deletingPm2, setDeletingPm2] = useState<Pm2Process | null>(null)
-  const [selectedPm2Statuses, setSelectedPm2Statuses] = useState<string[]>([])
-  const [selectedPm2Namespaces, setSelectedPm2Namespaces] = useState<string[]>([])
   const [expandedPm2Process, setExpandedPm2Process] = useState<Pm2Process | null>(null)
   const [pm2LogsByProcess, setPm2LogsByProcess] = useState<Record<number, Pm2LogEvent[]>>({})
   const [pm2Form, setPm2Form] = useState<Pm2FormState>(emptyPm2Form)
@@ -800,13 +885,19 @@ export function App() {
   const [pm2PollIntervalSecsInput, setPm2PollIntervalSecsInput] = useState('30')
   const [termGridPollIntervalSecsInput, setTermGridPollIntervalSecsInput] = useState('10')
   const [autoStartDelaySecsInput, setAutoStartDelaySecsInput] = useState('3')
+  const [ltHostInput, setLtHostInput] = useState('')
+  const [ltDomainSuffixInput, setLtDomainSuffixInput] = useState('')
+  const [portProbeIntervalSecsInput, setPortProbeIntervalSecsInput] = useState('5')
   const [languageInput, setLanguageInput] = useState<Language>(language)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [form, setForm] = useState<ActionFormState>(emptyForm)
   const [error, setError] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [toasts, setToasts] = useState<ToastMessage[]>([])
-  const nextToastId = useRef(1)
+  // toast 全部经由 lib/toast 的全局 bus 派发/订阅. 这样任意深层子组件
+  // (AgentSettingsDialog 等)可以直接 pushToast,不必把 setToasts / showToast
+  // 一路 props 下传. App 的 <ToastStack toasts={toasts} /> 仍然由这里渲染.
+  useEffect(() => subscribeToToasts(setToasts), [])
 
   function savePanelScrollPosition(panel: ActivePanel, scrollTop = window.scrollY) {
     panelScrollPositions.current[panel] = scrollTop
@@ -820,15 +911,59 @@ export function App() {
     setActivePanel(panel)
   }
 
-  const lastTermGridId = useRef<string | null>(termGridLinkId(activePanel))
+  const lastTermGridId = useRef<string | null>(
+    termGridLinkId(activePanel) ||
+      (typeof window !== 'undefined' ? localStorage.getItem(lastTermGridIdStorageKey) : null),
+  )
 
   useEffect(() => {
     const id = termGridLinkId(activePanel)
-    if (id) lastTermGridId.current = id
+    if (id) {
+      lastTermGridId.current = id
+      localStorage.setItem(lastTermGridIdStorageKey, id)
+    }
   }, [activePanel])
 
   function selectTermGridModule() {
     selectPanel(resolveTermGridPanel(lastTermGridId.current, termGridLinks))
+  }
+
+  /**
+   * 「内网穿透」自动创建记录标题旁的跳转图标：先用一次性请求（不复用按 tab
+   * 才启用的 query）确认目标还存在，再切换到对应面板并短暂高亮目标卡片。
+   * 找不到目标（action / term-grid link / cell / pm2 进程已被删除）时只
+   * toast 提示，不跳转——避免把用户带到一个找不到东西的空面板。
+   */
+  async function jumpToLinkedRecord(source: 'action' | 'pm2', targetId: string) {
+    const isTermGridAction = source === 'action' && targetId.startsWith('term-grid:')
+    const linkId = isTermGridAction ? targetId.split(':')[1] ?? '' : null
+    const panel: ActivePanel = source === 'pm2' ? 'pm2' : isTermGridAction ? `term-grid:${linkId}` : 'actions'
+    try {
+      let found: boolean
+      if (source === 'pm2') {
+        const procs = await api<Pm2Process[]>('/api/pm2/processes')
+        found = procs.some((proc) => proc.name === targetId)
+      } else if (isTermGridAction) {
+        const query = linkId ? `?link_id=${encodeURIComponent(linkId)}` : ''
+        const acts = await api<ActionDefinition[]>(`/api/term-grid/actions${query}`)
+        found = acts.some((act) => act.id === targetId)
+      } else {
+        const acts = await api<ActionDefinition[]>('/api/actions')
+        found = acts.some((act) => act.id === targetId)
+      }
+      if (!found) {
+        showToast('error', t('localTools.intranetTunnel.jumpNotFound'))
+        return
+      }
+    } catch {
+      showToast('error', t('localTools.intranetTunnel.jumpNotFound'))
+      return
+    }
+    selectPanel(panel)
+    setHighlight({ panel, matchId: targetId })
+    window.setTimeout(() => {
+      setHighlight((current) => (current?.matchId === targetId ? null : current))
+    }, 2500)
   }
 
   useEffect(() => {
@@ -856,6 +991,14 @@ export function App() {
   useLayoutEffect(() => {
     if (authQuery.isLoading || (authQuery.data?.enabled && !isAuthenticated)) return
     if (pendingScrollRestore.current !== activePanel) return
+    // 有跳转高亮指向当前面板时，把滚动权交给对应 Panel 的高亮 effect
+    // （scrollIntoView 到具体卡片），这里不再抢着把 scroll 恢复到上次保存
+    // 的位置，否则这个 rAF 里的 window.scrollTo 会在高亮滚动之后触发、
+    // 把刚滚到的位置又盖掉。
+    if (highlight && highlight.panel === activePanel) {
+      pendingScrollRestore.current = null
+      return
+    }
 
     const panelContentIsLoading = activePanel === 'actions'
       ? actionsQuery.isLoading || runsQuery.isLoading
@@ -863,7 +1006,9 @@ export function App() {
         ? pm2Query.isLoading
         : activePanel === 'probe'
           ? probeEventsQuery.isLoading
-          : termGridLinksQuery.isLoading || termGridActionsQuery.isLoading
+          : activePanel === 'agent-provider'
+            ? false
+            : termGridLinksQuery.isLoading || termGridActionsQuery.isLoading
     if (panelContentIsLoading) return
 
     const frame = requestAnimationFrame(() => {
@@ -881,6 +1026,7 @@ export function App() {
     probeEventsQuery.isLoading,
     termGridLinksQuery.isLoading,
     termGridActionsQuery.isLoading,
+    highlight,
   ])
 
   useEffect(() => {
@@ -892,21 +1038,9 @@ export function App() {
   }, [activePanel, termGridLinks, termGridLinksQuery.isSuccess])
 
   function showToast(tone: ToastTone, message: string) {
-    const id = nextToastId.current
-    nextToastId.current += 1
-    setToasts((current) => [...current, { id, tone, message }])
-    window.setTimeout(() => {
-      setToasts((current) => current.filter((toast) => toast.id !== id))
-    }, 3000)
+    pushToast(tone, message)
   }
 
-  useEffect(() => {
-    setSelectedGroups((current) => {
-      const availableGroups = activePanel.startsWith('term-grid:') ? termGridGroups : groups
-      const next = current.filter((group) => availableGroups.includes(group))
-      return next.length === current.length ? current : next
-    })
-  }, [activePanel, groups, termGridGroups])
 
   const createMutation = useMutation({
     mutationFn: (payload: ReturnType<typeof actionPayload>) =>
@@ -914,7 +1048,12 @@ export function App() {
     onSuccess: (action) => {
       setEditingAction(null)
       const nextGroup = groupName(action.group)
-      setSelectedGroups((current) => (current.length && !current.includes(nextGroup) ? [...current, nextGroup] : current))
+      setFilterCache((current) =>
+        updateCachedFilters(current, 'actions', '', (prev) => ({
+          ...prev,
+          groups: prev.groups.length && !prev.groups.includes(nextGroup) ? [...prev.groups, nextGroup] : prev.groups,
+        })),
+      )
       queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
     },
     onError: (err) => setError(err instanceof Error ? err.message : t('action.createFailed')),
@@ -926,7 +1065,12 @@ export function App() {
     onSuccess: (action) => {
       setEditingAction(null)
       const nextGroup = groupName(action.group)
-      setSelectedGroups((current) => (current.length && !current.includes(nextGroup) ? [...current, nextGroup] : current))
+      setFilterCache((current) =>
+        updateCachedFilters(current, 'actions', '', (prev) => ({
+          ...prev,
+          groups: prev.groups.length && !prev.groups.includes(nextGroup) ? [...prev.groups, nextGroup] : prev.groups,
+        })),
+      )
       queryClient.invalidateQueries({ queryKey: actionsQueryKey() })
     },
     onError: (err) => setError(err instanceof Error ? err.message : t('action.updateFailed')),
@@ -972,15 +1116,26 @@ export function App() {
 
   const stopMutation = useMutation({
     mutationFn: (id: string) => api<ActionRun>(`/api/action-runs/${id}/stop`, { method: 'POST', body: JSON.stringify({}) }),
-    onSuccess: (snapshot, runId) => {
+    onSuccess: (snapshot) => {
       showToast('success', t('action.runStopped'))
-      // server 也会通过 WebSocket 推 op_stop_requested；前端 onSuccess 先
-      // 把当前 run 的 status 标记为 'stopping'，让用户立刻看到反馈，避免
-      // 依赖子进程真正终结带来的 status=stopped 帧。
-      const next: ActionRun = { ...snapshot, status: 'stopping' as ActionRun['status'] }
-      upsertRunByIdInCache(queryClient, next, [runsQueryKeyValue])
-      // 兜底：等子进程真正终结后 invalidate 一次，确保 status 字段被权威值覆盖。
-      queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
+      // `/stop` 现在会在后端同步等子进程真正退出（或超时）才返回，所以
+      // `snapshot.status` 已经是权威结果（多数情况下就是 'stopped'），不要
+      // 再在这里强行改写成 'stopping'——那样反而会把 WS 在等待期间已经
+      // 推送过来的正确终态盖回去；而该 run 一旦进入终态很快会从内存里被
+      // 移除，之后不会再有事件来纠正，UI 就会永久卡在"停止中"，只能刷新
+      // 页面才能看到真实状态。点击后的即时"停止中"反馈改由 WS 的
+      // `op_stop_requested` 事件负责（该事件现在会在这次请求返回之前就
+      // 先行推送）。
+      // 之前这里还有一次「兜底」invalidateQueries(['action-runs'])，等子进程
+      // 真正终结后重拉一次确保 status 字段被权威值覆盖。但这个 invalidate 几
+      // 乎是与本次 stop 点击同时触发的（onSuccess 里同步调用，不等 WS）,
+      // 列表接口默认 include_logs=none, 重拉结果会把 `snapshot` 刚写进 cache
+      // 的完整 logs（上面这次 stop 请求的响应本身就是 LogInclusion::Full）
+      // 整体替换成 undefined —— 这正是"点了停止、日志立刻被清空"的直接
+      // 触发点。真正的终态 status 会由 WS 的 'status' 事件另行合并进
+      // cache（见上面 useRealtimeTopic 的 delta 处理），不需要在这里再
+      // 重拉一次整张列表。
+      upsertRunByIdInCache(queryClient, snapshot, [runsQueryKeyValue])
     },
     onError: (err) => {
       const message = errorMessage(err, t('action.stopFailed'))
@@ -1017,9 +1172,14 @@ export function App() {
       // op_logs_cleared 给所有 tab，让其它打开同一页面的用户也立即看到清空。
       if (snapshot.logs !== undefined) {
         const clearedLogs = snapshot.logs as ActionRunEvent[]
+        // logsClearedAt 自增，见 'op_logs_cleared' WS 分支同款注释：终态 run
+        // 的 logs 缓存可能早已是 [], 仅靠 logs.length 无法让 ActionCard 侦测
+        // 到这次点击确实清空了历史, 必须给一个单调递增的显式信号。
         const applyClear = (prev: ActionRun[] | undefined): ActionRun[] =>
           (prev ?? []).map((run) =>
-            run.id === runId ? { ...run, logs: clearedLogs } : run,
+            run.id === runId
+              ? { ...run, logs: clearedLogs, logsClearedAt: (run.logsClearedAt ?? 0) + 1 }
+              : run,
           )
         queryClient.setQueryData<ActionRun[]>(ACTION_RUNS_QUERY_KEY, applyClear)
         queryClient.setQueryData<ActionRun[]>(runsQueryKeyValue, applyClear)
@@ -1040,8 +1200,11 @@ export function App() {
       setPm2Form(emptyPm2Form)
       const namespace = payload.namespace
       if (namespace) {
-        setSelectedPm2Namespaces((current) =>
-          current.length && !current.includes(namespace) ? [...current, namespace] : current,
+        setFilterCache((current) =>
+          updateCachedFilters(current, 'pm2', '', (prev) => ({
+            ...prev,
+            groups: prev.groups.length && !prev.groups.includes(namespace) ? [...prev.groups, namespace] : prev.groups,
+          })),
         )
       }
       queryClient.invalidateQueries({ queryKey: ['pm2-processes'] })
@@ -1064,10 +1227,9 @@ export function App() {
 
   const deleteTermGridLinkMutation = useMutation({
     mutationFn: (id: string) => api(`/api/term-grid/links/${id}`, { method: 'DELETE' }),
-    onSuccess: () => {
+    onSuccess: (_, deletedId) => {
       setDeletingTermGridLink(null)
-      setSelectedGroups([])
-      setSelectedStatuses([])
+      setFilterCache((current) => removeTermGridFromCache(current, deletedId, deletingTermGridLink?.path))
       queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
       queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
       queryClient.invalidateQueries({ queryKey: allRunsQueryKey().slice(0, 1) })
@@ -1155,6 +1317,9 @@ export function App() {
       pm2PollIntervalSecs,
       termGridPollIntervalSecs,
       autoStartDelaySecs,
+      ltHost,
+      ltDomainSuffix,
+      portProbeIntervalSecs,
     }: {
       terminalLogLines: number
       terminalLogBytesPerLine: number
@@ -1165,6 +1330,9 @@ export function App() {
       pm2PollIntervalSecs: number
       termGridPollIntervalSecs: number
       autoStartDelaySecs: number
+      ltHost: string
+      ltDomainSuffix: string
+      portProbeIntervalSecs: number
       language: Language
     }) =>
       api<AppSettings>('/api/settings', {
@@ -1179,6 +1347,9 @@ export function App() {
           pm2_poll_interval_secs: pm2PollIntervalSecs,
           term_grid_poll_interval_secs: termGridPollIntervalSecs,
           auto_start_delay_secs: autoStartDelaySecs,
+          lt_host: ltHost,
+          lt_domain_suffix: ltDomainSuffix,
+          port_probe_interval_secs: portProbeIntervalSecs,
         }),
       }),
     onSuccess: (settings, values) => {
@@ -1221,12 +1392,6 @@ export function App() {
     () => Array.from(new Set(pm2Processes.map((process) => process.namespace || 'default'))).sort(),
     [pm2Processes],
   )
-  useEffect(() => {
-    setSelectedPm2Namespaces((current) => {
-      const next = current.filter((namespace) => pm2Namespaces.includes(namespace))
-      return next.length === current.length ? current : next
-    })
-  }, [pm2Namespaces])
   const probeApps = useMemo(() => Array.from(new Set(probeEvents.map((event) => event.app_id))).sort(), [probeEvents])
   const probeLevels = useMemo(
     () => Array.from(new Set(probeEvents.map((event) => event.level || 'unknown'))).sort(),
@@ -1249,9 +1414,17 @@ export function App() {
   const visibleActions = actions.filter((action) => {
     const group = groupName(action.group)
     const status = latestRun(action.id)?.status ?? 'not_run'
-    const groupMatches = !selectedGroups.length || selectedGroups.includes(group)
-    const statusMatches = !selectedStatuses.length || selectedStatuses.includes(status)
+    const groupMatches = !actionsSelectedGroups.length || actionsSelectedGroups.includes(group)
+    const statusMatches = !actionsSelectedStatuses.length || actionsSelectedStatuses.includes(status)
     return groupMatches && statusMatches && actionMatchesSearch(action, normalizedSearchQuery)
+  })
+  // 运行状态徽标计数的基准列表：只按分组 + 名称搜索过滤，故意不按状态过滤，
+  // 这样切换分组/搜索时每个状态选项的数字会实时变化，而选中某个状态时其它
+  // 状态选项仍能显示"如果换选它会有多少条"，不会因为自身被选中而清零。
+  const actionsStatusCountBase = actions.filter((action) => {
+    const group = groupName(action.group)
+    const groupMatches = !actionsSelectedGroups.length || actionsSelectedGroups.includes(group)
+    return groupMatches && actionMatchesSearch(action, normalizedSearchQuery)
   })
 
   const visiblePm2Processes = pm2Processes.filter((process) => {
@@ -1263,9 +1436,15 @@ export function App() {
   const visibleTermGridActions = activeTermGridActions.filter((action) => {
     const group = groupName(action.group)
     const status = latestRun(action.id)?.status ?? 'not_run'
-    const groupMatches = !selectedGroups.length || selectedGroups.includes(group)
-    const statusMatches = !selectedStatuses.length || selectedStatuses.includes(status)
+    const groupMatches = !currentTermGridSelectedGroups.length || currentTermGridSelectedGroups.includes(group)
+    const statusMatches = !currentTermGridSelectedStatuses.length || currentTermGridSelectedStatuses.includes(status)
     return groupMatches && statusMatches && actionMatchesSearch(action, normalizedSearchQuery)
+  })
+  // 同上，TermGrid 面板的运行状态计数基准（按当前 link 的分组 + 搜索过滤）。
+  const termGridStatusCountBase = activeTermGridActions.filter((action) => {
+    const group = groupName(action.group)
+    const groupMatches = !currentTermGridSelectedGroups.length || currentTermGridSelectedGroups.includes(group)
+    return groupMatches && actionMatchesSearch(action, normalizedSearchQuery)
   })
   const visibleProbeEvents = probeEvents.filter((event) => {
     const appMatches = !selectedProbeApps.length || selectedProbeApps.includes(event.app_id)
@@ -1359,21 +1538,139 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pm2LogScrollKey])
 
-  function toggleGroup(group: string) {
-    setSelectedGroups((current) => (current.includes(group) ? current.filter((item) => item !== group) : [...current, group]))
+  function toggleActionsGroup(group: string) {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'actions', '', (prev) => ({
+        ...prev,
+        groups: prev.groups.includes(group) ? prev.groups.filter((item) => item !== group) : [...prev.groups, group],
+      })),
+    )
   }
 
-  function toggleStatus(status: ActionStatusFilter) {
-    setSelectedStatuses((current) => (current.includes(status) ? current.filter((item) => item !== status) : [...current, status]))
+  function clearActionsGroups() {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'actions', '', (prev) => ({
+        ...prev,
+        groups: [],
+      })),
+    )
+  }
+
+  function toggleActionsStatus(status: ActionStatusFilter) {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'actions', '', (prev) => ({
+        ...prev,
+        statuses: prev.statuses.includes(status) ? prev.statuses.filter((item) => item !== status) : [...prev.statuses, status],
+      })),
+    )
+  }
+
+  function clearActionsStatuses() {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'actions', '', (prev) => ({
+        ...prev,
+        statuses: [],
+      })),
+    )
   }
 
   function togglePm2Status(status: string) {
-    setSelectedPm2Statuses((current) => (current.includes(status) ? current.filter((item) => item !== status) : [...current, status]))
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'pm2', '', (prev) => ({
+        ...prev,
+        statuses: prev.statuses.includes(status) ? prev.statuses.filter((item) => item !== status) : [...prev.statuses, status],
+      })),
+    )
+  }
+
+  function clearPm2Statuses() {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'pm2', '', (prev) => ({
+        ...prev,
+        statuses: [],
+      })),
+    )
   }
 
   function togglePm2Namespace(namespace: string) {
-    setSelectedPm2Namespaces((current) =>
-      current.includes(namespace) ? current.filter((item) => item !== namespace) : [...current, namespace],
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'pm2', '', (prev) => ({
+        ...prev,
+        groups: prev.groups.includes(namespace) ? prev.groups.filter((item) => item !== namespace) : [...prev.groups, namespace],
+      })),
+    )
+  }
+
+  function clearPm2Namespaces() {
+    setFilterCache((current) =>
+      updateCachedFilters(current, 'pm2', '', (prev) => ({
+        ...prev,
+        groups: [],
+      })),
+    )
+  }
+
+  function toggleTermGridGroup(group: string) {
+    if (!activeTermGridLinkId && !activeTermGridLink?.path) return
+    setFilterCache((current) =>
+      updateCachedFilters(
+        current,
+        'termgrid',
+        activeTermGridFileKey,
+        (prev) => ({
+          ...prev,
+          groups: prev.groups.includes(group) ? prev.groups.filter((item) => item !== group) : [...prev.groups, group],
+        }),
+        { linkId: activeTermGridLinkId ?? undefined, file: activeTermGridLink?.path },
+      ),
+    )
+  }
+
+  function clearTermGridGroups() {
+    if (!activeTermGridLinkId && !activeTermGridLink?.path) return
+    setFilterCache((current) =>
+      updateCachedFilters(
+        current,
+        'termgrid',
+        activeTermGridFileKey,
+        (prev) => ({
+          ...prev,
+          groups: [],
+        }),
+        { linkId: activeTermGridLinkId ?? undefined, file: activeTermGridLink?.path },
+      ),
+    )
+  }
+
+  function toggleTermGridStatus(status: ActionStatusFilter) {
+    if (!activeTermGridLinkId && !activeTermGridLink?.path) return
+    setFilterCache((current) =>
+      updateCachedFilters(
+        current,
+        'termgrid',
+        activeTermGridFileKey,
+        (prev) => ({
+          ...prev,
+          statuses: prev.statuses.includes(status) ? prev.statuses.filter((item) => item !== status) : [...prev.statuses, status],
+        }),
+        { linkId: activeTermGridLinkId ?? undefined, file: activeTermGridLink?.path },
+      ),
+    )
+  }
+
+  function clearTermGridStatuses() {
+    if (!activeTermGridLinkId && !activeTermGridLink?.path) return
+    setFilterCache((current) =>
+      updateCachedFilters(
+        current,
+        'termgrid',
+        activeTermGridFileKey,
+        (prev) => ({
+          ...prev,
+          statuses: [],
+        }),
+        { linkId: activeTermGridLinkId ?? undefined, file: activeTermGridLink?.path },
+      ),
     )
   }
 
@@ -1397,7 +1694,7 @@ export function App() {
 
   function openCreate() {
     setError(null)
-    const group = selectedGroups[0] ?? 'default'
+    const group = actionsSelectedGroups[0] ?? 'default'
     setEditingAction({ id: '', name: '', group, env: {}, command: '' })
     setForm({ ...emptyForm, group })
   }
@@ -1431,6 +1728,9 @@ export function App() {
     setPm2PollIntervalSecsInput(String(settingsQuery.data?.pm2_poll_interval_secs ?? 30))
     setTermGridPollIntervalSecsInput(String(settingsQuery.data?.term_grid_poll_interval_secs ?? 10))
     setAutoStartDelaySecsInput(String(settingsQuery.data?.auto_start_delay_secs ?? 3))
+    setLtHostInput(settingsQuery.data?.lt_host ?? '')
+    setLtDomainSuffixInput(settingsQuery.data?.lt_domain_suffix ?? '')
+    setPortProbeIntervalSecsInput(String(settingsQuery.data?.port_probe_interval_secs ?? 5))
     setLanguageInput(language)
     setSettingsOpen(true)
   }
@@ -1439,6 +1739,32 @@ export function App() {
     setError(null)
     setEditingAction(action)
     setForm(formFromAction(action))
+  }
+
+  // 把 ActionCard 上展示的 cwd / env / env_file 字段值复制到剪贴板并 toast 提示。
+  // - env 复制为 KEY=VALUE 换行拼成的字符串（与 ActionFormDialog textarea 兼容）。
+  // - env_file 复制所有 path, 用换行分隔。
+  // - 复制失败（如无权限）时弹 error toast, 不静默。
+  async function copyField(action: ActionDefinition, field: 'cwd' | 'env' | 'env_file') {
+    let value = ''
+    if (field === 'cwd') {
+      value = action.cwd ?? ''
+    } else if (field === 'env') {
+      value = Object.entries(action.env ?? {})
+        .map(([key, val]) => `${key}=${val}`)
+        .join('\n')
+    } else {
+      value = [action.env_file, ...(action.env_files ?? [])]
+        .filter((path): path is string => Boolean(path))
+        .join('\n')
+    }
+    const label = t(`action.copyField.${field}`)
+    try {
+      await navigator.clipboard.writeText(value)
+      showToast('success', t('action.copyField.copied', { field: label }))
+    } catch (error) {
+      showToast('error', (error as Error)?.message ?? String(error))
+    }
   }
 
   function submitForm(event: React.FormEvent) {
@@ -1511,6 +1837,11 @@ export function App() {
       setSettingsError(t('settings.invalidLogListLines'))
       return
     }
+    const portProbeInterval = Number(portProbeIntervalSecsInput)
+    if (!Number.isSafeInteger(portProbeInterval) || portProbeInterval < 1) {
+      setSettingsError(t('settings.invalidPortProbeInterval'))
+      return
+    }
     setSettingsError(null)
     updateSettingsMutation.mutate({
       terminalLogLines: value,
@@ -1522,6 +1853,9 @@ export function App() {
       pm2PollIntervalSecs: pm2Interval,
       termGridPollIntervalSecs: termGridInterval,
       autoStartDelaySecs: autoStartDelay,
+      ltHost: ltHostInput.trim(),
+      ltDomainSuffix: ltDomainSuffixInput.trim(),
+      portProbeIntervalSecs: portProbeInterval,
       language: languageInput,
     })
   }
@@ -1588,7 +1922,20 @@ export function App() {
               <LockKeyhole className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-sm font-medium text-primary">Aione CLI</p>
+              <div className="flex items-center gap-2">
+                <p className="text-sm font-medium text-primary">Aione CLI</p>
+                {authQuery.data?.version && (
+                  <Badge
+                    tone="default"
+                    className="h-5 px-1.5 text-[11px] font-mono text-muted-foreground"
+                    title={t('app.serverVersion', { version: authQuery.data.version })}
+                  >
+                    {authQuery.data.version.startsWith('v')
+                      ? authQuery.data.version
+                      : `v${authQuery.data.version}`}
+                  </Badge>
+                )}
+              </div>
               <h1 className="text-xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
             </div>
           </div>
@@ -1619,7 +1966,20 @@ export function App() {
         <header className="sticky top-0 z-20 border-b bg-background">
           <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-3 px-4 pb-4 pt-5">
             <div className="flex-shrink-0">
-              <p className="text-sm font-medium text-primary">Aione CLI</p>
+              <div className="flex items-center gap-2">
+                <p className="text-sm font-medium text-primary">Aione CLI</p>
+                {authQuery.data?.version && (
+                  <Badge
+                    tone="default"
+                    className="h-5 px-1.5 text-[11px] font-mono text-muted-foreground"
+                    title={t('app.serverVersion', { version: authQuery.data.version })}
+                  >
+                    {authQuery.data.version.startsWith('v')
+                      ? authQuery.data.version
+                      : `v${authQuery.data.version}`}
+                  </Badge>
+                )}
+              </div>
               <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
             </div>
           <TabsList className="flex-1 justify-center">
@@ -1632,6 +1992,12 @@ export function App() {
             <TabsTrigger active={currentModule === 'termGrid'} onClick={selectTermGridModule}>
               {t('app.termGrid')}
             </TabsTrigger>
+            <TabsTrigger
+              active={currentModule === 'agentProvider'}
+              onClick={() => selectPanel('agent-provider')}
+            >
+              {t('agentProvider.menuLabel')}
+            </TabsTrigger>
             <TabsTrigger active={currentModule === 'probe'} onClick={() => selectPanel('probe')}>
               {t('app.probe')}
             </TabsTrigger>
@@ -1641,6 +2007,15 @@ export function App() {
               okLabel={t('realtime.connectionOk')}
               degradedLabel={t('realtime.connectionDegraded')}
             />
+            <Button
+              variant="ghost"
+              className="h-9 w-9 px-0"
+              onClick={() => window.location.reload()}
+              aria-label={t('app.refresh')}
+              title={t('app.refreshHint')}
+            >
+              <RefreshCw className="h-5 w-5" />
+            </Button>
             <Button
               variant="ghost"
               className="h-9 w-9 px-0"
@@ -1691,9 +2066,10 @@ export function App() {
             onSearchChange={setSearchQuery}
             actions={actions}
             visibleActions={visibleActions}
+            statusCountActions={actionsStatusCountBase}
             groups={groups}
-            selectedGroups={selectedGroups}
-            selectedStatuses={selectedStatuses}
+            selectedGroups={actionsSelectedGroups}
+            selectedStatuses={actionsSelectedStatuses}
             actionsLoadFailed={actionsQuery.isError}
             autoStartSet={autoStartSet}
             logRefs={logRefs}
@@ -1713,15 +2089,16 @@ export function App() {
               />
             }
             onOpenCreate={openCreate}
-            onToggleGroup={toggleGroup}
-            onClearGroups={() => setSelectedGroups([])}
-            onToggleStatus={toggleStatus}
-            onClearStatuses={() => setSelectedStatuses([])}
+            onToggleGroup={toggleActionsGroup}
+            onClearGroups={clearActionsGroups}
+            onToggleStatus={toggleActionsStatus}
+            onClearStatuses={clearActionsStatuses}
             onSelectAction={(action, run) => {
               setSelectedActionId(action.id)
               if (run) setSelectedRunId(run.id)
             }}
             onEditAction={openEdit}
+            onCopyField={copyField}
             onViewAction={setViewingAction}
             onDeleteAction={(action) => {
               setError(null)
@@ -1739,6 +2116,7 @@ export function App() {
             }}
             onExpandLogs={(runId) => setExpandedRunId(runId)}
             onOpenHistory={(action) => setHistoryAction(action)}
+            highlightedActionId={highlight?.panel === 'actions' ? highlight.matchId : null}
           />
         )}
 
@@ -1764,9 +2142,9 @@ export function App() {
             onSave={() => savePm2Mutation.mutate()}
             onOpenCreate={openCreatePm2}
             onToggleStatus={togglePm2Status}
-            onClearStatuses={() => setSelectedPm2Statuses([])}
+            onClearStatuses={clearPm2Statuses}
             onToggleNamespace={togglePm2Namespace}
-            onClearNamespaces={() => setSelectedPm2Namespaces([])}
+            onClearNamespaces={clearPm2Namespaces}
             onAction={(id, action) => pm2ActionMutation.mutate({ id, action })}
             onDelete={(process) => {
               setError(null)
@@ -1778,6 +2156,7 @@ export function App() {
               flushPm2ProcessLogsMutation.mutate(processId)
             }}
             onExpandLogs={setExpandedPm2Process}
+            highlightedProcessName={highlight?.panel === 'pm2' ? highlight.matchId : null}
           />
         )}
 
@@ -1786,6 +2165,7 @@ export function App() {
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
             onOpenIntegrate={() => setToolsIntegrationOpen(true)}
+            onJumpToLinkedRecord={jumpToLinkedRecord}
             visibleEvents={visibleProbeEvents}
             apps={probeApps}
             levels={probeLevels}
@@ -1803,6 +2183,8 @@ export function App() {
           />
         )}
 
+        {currentModule === 'agentProvider' && <AgentProviderModulePage />}
+
         {currentModule === 'termGrid' && (
           <TermGridModulePage
             links={termGridLinks}
@@ -1818,26 +2200,29 @@ export function App() {
             actions={activeTermGridActions}
             runs={runs}
             visibleActions={visibleTermGridActions}
+            statusCountActions={termGridStatusCountBase}
             groups={termGridGroups}
-            selectedGroups={selectedGroups}
-            selectedStatuses={selectedStatuses}
+            selectedGroups={currentTermGridSelectedGroups}
+            selectedStatuses={currentTermGridSelectedStatuses}
             actionsLoadFailed={termGridActionsQuery.isError}
             autoStartSet={autoStartSet}
+            onAutoStartSaved={handleAutoStartSaved}
             logRefs={logRefs}
             stickyLogRefs={stickyLogRefs}
             clearLogsPending={clearLogsMutation.isPending}
             logLineLimit={terminalLogLines}
             latestRun={latestRun}
             onOpenCreate={openLinkTermGrid}
-            onToggleGroup={toggleGroup}
-            onClearGroups={() => setSelectedGroups([])}
-            onToggleStatus={toggleStatus}
-            onClearStatuses={() => setSelectedStatuses([])}
+            onToggleGroup={toggleTermGridGroup}
+            onClearGroups={clearTermGridGroups}
+            onToggleStatus={toggleTermGridStatus}
+            onClearStatuses={clearTermGridStatuses}
             onSelectAction={(action, run) => {
               setSelectedActionId(action.id)
               if (run) setSelectedRunId(run.id)
             }}
             onEditAction={() => undefined}
+            onCopyField={copyField}
             onViewAction={setViewingAction}
             onDeleteAction={() => undefined}
             onRunAction={(actionId) => runMutation.mutate(actionId)}
@@ -1852,6 +2237,11 @@ export function App() {
             }}
             onExpandLogs={(runId) => setExpandedRunId(runId)}
             onOpenHistory={(action) => setHistoryAction(action)}
+            highlightedActionId={
+              activeTermGridLinkId && highlight?.panel === `term-grid:${activeTermGridLinkId}`
+                ? highlight.matchId
+                : null
+            }
             readOnly
           />
         )}
@@ -1968,6 +2358,12 @@ export function App() {
         termGridPollIntervalSecs={termGridPollIntervalSecsInput}
         autoStartDelaySecs={autoStartDelaySecsInput}
         onAutoStartDelaySecsChange={setAutoStartDelaySecsInput}
+        ltHost={ltHostInput}
+        onLtHostChange={setLtHostInput}
+        ltDomainSuffix={ltDomainSuffixInput}
+        onLtDomainSuffixChange={setLtDomainSuffixInput}
+        portProbeIntervalSecs={portProbeIntervalSecsInput}
+        onPortProbeIntervalSecsChange={setPortProbeIntervalSecsInput}
         language={languageInput}
         error={settingsError}
         isSaving={updateSettingsMutation.isPending}

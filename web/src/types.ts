@@ -19,7 +19,12 @@ export type ActionDefinition = {
 
 export type ActionRunStatus = 'running' | 'stopping' | 'exited' | 'failed' | 'stopped' | 'abandoned'
 export type ActionStatusFilter = ActionRunStatus | 'not_run'
-export type ActivePanel = 'actions' | 'pm2' | 'probe' | `term-grid:${string}`
+export type ActivePanel =
+  | 'actions'
+  | 'pm2'
+  | 'probe'
+  | 'agent-provider'
+  | `term-grid:${string}`
 export type ToastTone = 'success' | 'error'
 
 export type ToastMessage = {
@@ -38,6 +43,42 @@ export type AppSettings = {
   pm2_poll_interval_secs: number
   term_grid_poll_interval_secs: number
   auto_start_delay_secs: number
+  /** localtunnel `--host` 服务器地址；留空 = lt 默认服务器。 */
+  lt_host: string
+  /** lt 服务器域名后缀，仅供前台预览自定义子域名（`<label>.<suffix>`）。 */
+  lt_domain_suffix: string
+  /** 端口探测循环间隔（秒）。 */
+  port_probe_interval_secs: number
+}
+
+/** 端口的动态域名（localtunnel）状态。见后端 `tunnel::TunnelInfo`。 */
+export type PortTunnelStatus = 'starting' | 'active' | 'error' | 'stopped'
+
+export type PortTunnelInfo = {
+  /** 是否已在库里配置（enabled）。 */
+  enabled: boolean
+  /** 子域名标签；null = 随机分配。 */
+  subdomain: string | null
+  /** 当前/上次分配到的公网 URL。 */
+  url: string | null
+  status: PortTunnelStatus
+  /** 错误态说明（如未安装 lt）。 */
+  error?: string | null
+  /** 是否随目标（action run / pm2 进程）重新出现而自动拉起隧道。 */
+  auto_start: boolean
+}
+
+export type PortEntry = {
+  port: number
+  /** 无配置且无活跃隧道时省略。 */
+  tunnel?: PortTunnelInfo | null
+}
+
+/** realtime `ports` topic 的按目标帧。target_kind: 'action' | 'pm2'。 */
+export type PortsEvent = {
+  target_kind: string
+  target_id: string
+  ports: PortEntry[]
 }
 
 export type AutoStartEntry = {
@@ -106,6 +147,14 @@ export type ActionRun = {
   /** May be omitted entirely when the list endpoint was called with
    *  `include_logs=none`. Callers should treat undefined as "not requested". */
   logs?: ActionRunEvent[]
+  /** 前端本地字段（后端从不下发）。每次一次真正的「清空日志」操作
+   *  （WS `op_logs_cleared` 帧或 clear-logs mutation 成功）落到这个
+   *  run 上时自增。ActionCard / ActionLogsDialog 用它的变化驱动
+   *  useLogPagination 的 resetKey —— 不能用 `logs.length` 从非空变
+   *  空来推断，因为该 run 进入终态后 `logs` 早就可能已经因为
+   *  `invalidateQueries(['action-runs'])` 触发的 summary 重拉变成
+   *  空数组，此时再点清空,`logs.length` 不会再发生 0→0 之外的变化。 */
+  logsClearedAt?: number
 }
 
 /**

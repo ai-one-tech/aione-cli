@@ -19,6 +19,13 @@ const EXAMPLE_SQL =
 
 const MAX_CELL_CHARS = 200
 
+/**
+ * 后端的结果行数上限，仅用于渲染「结果已截断」提示里的数字。
+ * 必须与 `src/db.rs::SQL_MAX_ROWS` 保持一致；是否截断由后端的
+ * `truncated` 标记决定，这里不参与任何判断逻辑。
+ */
+const SQL_MAX_ROWS = 1000
+
 const LAST_SQL_STORAGE_KEY = 'aione-cli.local-tools.last-sql'
 
 function loadLastSql(): string {
@@ -63,7 +70,7 @@ export function SqlQueryTool() {
   const execute = useCallback(async () => {
     const trimmed = sql.trim()
     if (!trimmed) {
-      setError('SQL is empty')
+      setError(t('localTools.sql.empty'))
       return
     }
     abortRef.current?.abort()
@@ -84,7 +91,7 @@ export function SqlQueryTool() {
       if (abortRef.current === ctrl) abortRef.current = null
       setRunning(false)
     }
-  }, [sql])
+  }, [sql, t])
 
   const cancel = useCallback(() => {
     const ctrl = abortRef.current
@@ -108,9 +115,9 @@ export function SqlQueryTool() {
   return (
     <div className="space-y-3">
       <header className="space-y-1">
-        <h3 className="text-sm font-medium">SQL 执行</h3>
+        <h3 className="text-sm font-medium">{t('localTools.sql.title')}</h3>
         <p className="text-xs text-muted-foreground">
-          在 aione 数据库上执行只读 SELECT 查询（Ctrl+Enter 执行）
+          {t('localTools.sql.description')}
         </p>
       </header>
 
@@ -127,12 +134,12 @@ export function SqlQueryTool() {
         {running ? (
           <Button onClick={cancel} variant="destructive">
             <Square className="mr-1.5 h-3.5 w-3.5" />
-            停止
+            {t('localTools.sql.stop')}
           </Button>
         ) : (
           <Button onClick={execute} disabled={!sql.trim()}>
             <Play className="mr-1.5 h-3.5 w-3.5" />
-            执行
+            {t('localTools.sql.run')}
           </Button>
         )}
         <span className="text-xs text-muted-foreground">Ctrl+Enter</span>
@@ -152,19 +159,22 @@ export function SqlQueryTool() {
 }
 
 function ResultPanel({ result }: { result: SqlQueryResult }) {
+  const { t } = useI18n()
   const { columns, rows, row_count, truncated, elapsed_ms } = result
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-        <span>用时 {elapsed_ms} ms</span>
+        <span>{t('localTools.sql.elapsed', { ms: elapsed_ms })}</span>
         <span>·</span>
-        <span>{row_count} 行</span>
+        <span>{t('localTools.sql.rowCount', { count: row_count })}</span>
         <span>·</span>
-        <span>{columns.length} 列</span>
+        <span>{t('localTools.sql.columnCount', { count: columns.length })}</span>
         {truncated && (
           <>
             <span>·</span>
-            <span className="text-amber-600">结果已截断（超过 1000 行上限）</span>
+            <span className="text-amber-600">
+              {t('localTools.sql.truncated', { limit: SQL_MAX_ROWS })}
+            </span>
           </>
         )}
       </div>
@@ -174,7 +184,9 @@ function ResultPanel({ result }: { result: SqlQueryResult }) {
           <TableHeader>
             <TableRow>
               {columns.map((col, i) => (
-                <TableHead key={`${col}-${i}`}>{col || `列 ${i + 1}`}</TableHead>
+                <TableHead key={`${col}-${i}`}>
+                  {col || t('localTools.sql.unnamedColumn', { index: i + 1 })}
+                </TableHead>
               ))}
             </TableRow>
           </TableHeader>
@@ -185,7 +197,7 @@ function ResultPanel({ result }: { result: SqlQueryResult }) {
                   colSpan={Math.max(columns.length, 1)}
                   className="text-center text-xs text-muted-foreground"
                 >
-                  无结果
+                  {t('localTools.sql.noRows')}
                 </TableCell>
               </TableRow>
             ) : (

@@ -15,7 +15,7 @@ TermGrid 模块的页面顶部 SHALL 显示该能力的固定标题 `TermGrid` �
 GIVEN 用户进入 TermGrid 模块，无论是否已经关联项目
 WHEN 页面首次渲染
 THEN 页面标题显示 `TermGrid`
-AND 标题下方显示功能介绍（例如：`集中管理与运行已关联项目中的 .term-grid / metaq 脚本。`）
+AND 标题下方显示功能介绍（例如：`集中管理与运行已关联项目中的 .term-grid / 脚本。`）
 AND 标题与功能介绍区域不包含具体的项目名、项目路径或解绑按钮
 
 #### Scenario: 在多个关联项目之间切换

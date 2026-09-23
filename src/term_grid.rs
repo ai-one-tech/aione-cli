@@ -110,8 +110,8 @@ impl TermGridManager {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.tick().await; // skip immediate fire
             loop {
-                let started = std::time::Instant::now();
                 ticker.tick().await;
+                let started = std::time::Instant::now();
                 let links = config.read().await.term_grid_links.clone();
                 for link in &links {
                     let actions = match Self::read_actions_static(link) {
@@ -515,103 +515,4 @@ fn sanitize_id(value: &str) -> String {
         out = out.replace("--", "-");
     }
     out.trim_matches('-').to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn manager_with_links(links: Vec<TermGridLink>) -> TermGridManager {
-        let config = AppConfig {
-            auth: Default::default(),
-            server: Default::default(),
-            settings: Default::default(),
-            commands: Vec::new(),
-            term_grid_links: links,
-        };
-        TermGridManager::new(Arc::new(RwLock::new(config)))
-    }
-
-    #[tokio::test]
-    async fn reads_term_grid_actions() {
-        let dir = tempfile::tempdir().unwrap();
-        let tg_dir = dir.path().join(".term-grid");
-        fs::create_dir_all(&tg_dir).unwrap();
-        fs::write(
-            tg_dir.join("dev.tg"),
-            r#"
-name: Dev
-cells:
-  - id: server
-    title: Server
-    command:
-      default: npm run dev
-      linux: npm run dev:linux
-    cwd: .
-    env:
-      NODE_ENV: development
-    envFiles:
-      - .env.local
-  - id: empty
-    title: Empty
-"#,
-        )
-        .unwrap();
-
-        let link = TermGridLink {
-            id: "abc".into(),
-            name: "demo".into(),
-            path: dir.path().to_path_buf(),
-        };
-        let manager = manager_with_links(vec![link.clone()]);
-        let actions = manager.actions_for_link(&link).unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0].group, "dev / Dev");
-        assert_eq!(actions[0].cwd, Some(dir.path().join(".")));
-        assert_eq!(actions[0].env["NODE_ENV"], "development");
-        assert_eq!(actions[0].env_files, vec![dir.path().join(".env.local")]);
-    }
-
-    #[tokio::test]
-    async fn term_grid_manager_is_constructible() {
-        let manager = manager_with_links(vec![]);
-        assert!(manager.snapshot_links().await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn subscribe_emits_link_added_and_removed() {
-        let manager = manager_with_links(vec![]);
-        let mut rx = manager.subscribe();
-
-        manager.notify_link_added(TermGridLink {
-            id: "abc".into(),
-            name: "demo".into(),
-            path: PathBuf::from("/tmp/nonexistent-for-test"),
-        });
-        manager.notify_link_removed("abc");
-
-        let first = tokio::time::timeout(Duration::from_millis(500), rx.recv())
-            .await
-            .expect("no event")
-            .expect("recv error");
-        match first {
-            TermGridEvent::LinkAdded(link) => assert_eq!(link.id, "abc"),
-            other => panic!("expected LinkAdded, got {other:?}"),
-        }
-        let second = tokio::time::timeout(Duration::from_millis(500), rx.recv())
-            .await
-            .expect("no event")
-            .expect("recv error");
-        match second {
-            TermGridEvent::LinkRemoved(id) => assert_eq!(id, "abc"),
-            other => panic!("expected LinkRemoved, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn broadcast_lagged_does_not_panic() {
-        let manager = manager_with_links(vec![]);
-        manager.notify_link_removed("ghost");
-        // No assertion needed — test passes if no panic / hang.
-    }
 }

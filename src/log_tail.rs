@@ -38,7 +38,24 @@ const POLL_FALLBACK_INTERVAL: Duration = Duration::from_secs(2);
 /// producer creates it moments later) and survives the file being
 /// truncated/recreated, which some platforms handle poorly when watching a
 /// single file handle directly.
-pub fn spawn_tail<F, Fut>(path: PathBuf, on_line: F, stop_rx: oneshot::Receiver<()>) -> JoinHandle<()>
+pub fn spawn_tail<F, Fut>(
+    path: PathBuf,
+    on_line: F,
+    stop_rx: oneshot::Receiver<()>,
+) -> JoinHandle<()>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    spawn_tail_from_offset(path, on_line, stop_rx, 0)
+}
+
+pub fn spawn_tail_from_offset<F, Fut>(
+    path: PathBuf,
+    on_line: F,
+    stop_rx: oneshot::Receiver<()>,
+    initial_offset: u64,
+) -> JoinHandle<()>
 where
     F: Fn(String) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send,
@@ -55,7 +72,16 @@ where
             let tx = event_tx.clone();
             let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
                 if let Ok(event) = res {
-                    if event.paths.iter().any(|p| p == &target) {
+                    // The Linux inotify backend's default watch mask
+                    // includes OPEN/CLOSE(NOWRITE) — i.e. `drain`'s own
+                    // read-only `File::open` of this same path is itself
+                    // an event. Forwarding those unfiltered turned this
+                    // into a self-sustaining feedback loop (open to read →
+                    // OPEN event → wake up → open to read → ...) that
+                    // spins as fast as the scheduler allows instead of
+                    // waiting for real content changes. Only forward
+                    // events that mean the file's content actually moved.
+                    if !event.kind.is_access() && event.paths.iter().any(|p| p == &target) {
                         let _ = tx.send(());
                     }
                 }
@@ -65,7 +91,7 @@ where
             Some(watcher)
         });
 
-        let mut offset: u64 = 0;
+        let mut offset: u64 = initial_offset;
         let mut pending: Vec<u8> = Vec::new();
         let mut poll = tokio::time::interval(POLL_FALLBACK_INTERVAL);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

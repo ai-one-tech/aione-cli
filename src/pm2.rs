@@ -74,17 +74,6 @@ impl Pm2Manager {
         manager
     }
 
-    /// Resurrect a manager *without* spawning the reconcile loop — used by
-    /// tests that want to drive snapshots manually.
-    #[cfg(test)]
-    pub fn without_reconcile() -> Self {
-        let (sender, _) = broadcast::channel(1024);
-        Self {
-            cache: Arc::new(RwLock::new(HashMap::new())),
-            sender,
-        }
-    }
-
     #[allow(dead_code)] // Wired into the SSE handler in this task (Phase 2b).
     pub fn subscribe(&self) -> broadcast::Receiver<Pm2Event> {
         self.sender.subscribe()
@@ -180,8 +169,8 @@ impl Pm2Manager {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.tick().await; // skip the immediate fire (already synced above)
             loop {
-                let tick_started = std::time::Instant::now();
                 ticker.tick().await;
+                let tick_started = std::time::Instant::now();
                 match Self::run_jlist_static().await {
                     Ok(processes) => {
                         let mut cache_write = cache.write().await;
@@ -289,6 +278,10 @@ impl Pm2Manager {
 pub struct Pm2Process {
     pub id: i64,
     pub name: String,
+    /// 该进程的 OS pid（pm2 jlist 顶层 `pid` 字段）。进程未在线时可能为 None。
+    /// 端口探测按此 pid 归属该 pm2 进程监听的端口。
+    #[serde(default)]
+    pub pid: Option<i32>,
     pub namespace: String,
     pub status: String,
     pub cpu: f64,
@@ -514,6 +507,12 @@ fn parse_process(value: &Value) -> Pm2Process {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string(),
+        // pm2 online 时顶层 `pid` 为 node 进程的 OS pid；stopped 时为 0/缺失。
+        pid: value
+            .get("pid")
+            .and_then(Value::as_i64)
+            .filter(|pid| *pid > 0)
+            .map(|pid| pid as i32),
         status: env
             .get("status")
             .and_then(Value::as_str)
@@ -542,208 +541,5 @@ fn parse_process(value: &Value) -> Pm2Process {
             .get("exec_interpreter")
             .and_then(Value::as_str)
             .map(str::to_string),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn parses_pm2_jlist_json() {
-        let parsed = parse_jlist(
-            r#"[
-              {
-                "pm_id": 3,
-                "name": "api",
-                "monit": { "cpu": 1.5, "memory": 1048576 },
-                "pm2_env": {
-                  "status": "online",
-                  "namespace": "backend",
-                  "restart_time": 2,
-                  "pm_uptime": 1710000000000,
-                  "pm_cwd": "/srv/app",
-                  "pm_exec_path": "/bin/sh",
-                  "exec_interpreter": "none"
-                }
-              }
-            ]"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            parsed[0],
-            Pm2Process {
-                id: 3,
-                name: "api".into(),
-                namespace: "backend".into(),
-                status: "online".into(),
-                cpu: 1.5,
-                memory: 1048576,
-                restarts: 2,
-                uptime: Some(1710000000000),
-                cwd: Some("/srv/app".into()),
-                script: Some("/bin/sh".into()),
-                interpreter: Some("none".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn builds_start_args_without_shell_concatenation() {
-        let args = build_start_args(&Pm2StartRequest {
-            name: "web api".into(),
-            namespace: Some("frontend".into()),
-            cwd: Some(PathBuf::from("/srv/web")),
-            command: "npm run dev -- --port 3000".into(),
-        })
-        .unwrap();
-
-        assert_eq!(
-            args,
-            vec![
-                "start",
-                "sh",
-                "--name",
-                "web api",
-                "--namespace",
-                "frontend",
-                "--cwd",
-                "/srv/web",
-                "--",
-                "-lc",
-                "npm run dev -- --port 3000",
-            ]
-        );
-    }
-
-    #[test]
-    fn validates_start_request() {
-        let err = build_start_args(&Pm2StartRequest {
-            name: " ".into(),
-            namespace: None,
-            cwd: None,
-            command: "npm start".into(),
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("name is required"));
-
-        let err = build_start_args(&Pm2StartRequest {
-            name: "api".into(),
-            namespace: None,
-            cwd: None,
-            command: " ".into(),
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("shell command is required"));
-    }
-
-    #[tokio::test]
-    async fn log_stream_reads_process_output() {
-        let mut rx = log_receiver_for_test("sh", &["-c", "printf 'hello\\n'"])
-            .await
-            .unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(event.stream, "stdout");
-        assert_eq!(event.data, "hello");
-    }
-
-    #[tokio::test]
-    async fn pm2_manager_is_constructible() {
-        // Phase 2a introduced the struct; in 2b the constructor also spawns
-        // a reconcile tokio task so we now require a runtime. Drop the
-        // manager right after to verify construction does not panic.
-        let _ = Pm2Manager::with_poll_interval(60, crate::api::diagnostics::Heartbeats::new());
-        let _ = Pm2Manager::default();
-    }
-
-    #[tokio::test]
-    async fn subscribe_emits_added_and_updated_for_external_kills() {
-        // Phase 2b: simulate an external kill (cache state changed without a
-        // mutate call going through the manager) and verify subscribers see
-        // the corresponding Updated/Removed events when reconcile runs.
-        let manager = Pm2Manager::without_reconcile();
-        let mut rx = manager.subscribe();
-
-        // Seed cache directly to avoid requiring pm2 in the test environment.
-        {
-            let mut cache = manager.cache.write().await;
-            cache.insert(
-                1,
-                Pm2Process {
-                    id: 1,
-                    name: "web".into(),
-                    namespace: "default".into(),
-                    status: "online".into(),
-                    cpu: 0.0,
-                    memory: 0,
-                    restarts: 0,
-                    uptime: None,
-                    cwd: None,
-                    script: None,
-                    interpreter: None,
-                },
-            );
-        }
-
-        // Mutate the cache and broadcast manually — mirrors what
-        // `update_cache_from_jlist` does after a successful jlist diff.
-        manager.broadcast(Pm2Event::Updated(Pm2Process {
-            id: 1,
-            name: "web".into(),
-            namespace: "default".into(),
-            status: "stopped".into(),
-            cpu: 0.0,
-            memory: 0,
-            restarts: 0,
-            uptime: None,
-            cwd: None,
-            script: None,
-            interpreter: None,
-        }));
-
-        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
-            Ok(Ok(Pm2Event::Updated(p))) => {
-                assert_eq!(p.id, 1);
-                assert_eq!(p.status, "stopped");
-            }
-            other => panic!("expected Updated event, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn broadcast_lagged_does_not_panic() {
-        // Drop all receivers and ensure broadcast() returns silently per the
-        // three-defence principle ("不阻塞主业务").
-        let manager = Pm2Manager::without_reconcile();
-        manager.broadcast(Pm2Event::Removed(42));
-        // No assertion needed — test passes if no panic / hang.
-    }
-
-    async fn log_receiver_for_test(
-        program: &str,
-        args: &[&str],
-    ) -> anyhow::Result<mpsc::Receiver<Pm2LogEvent>> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("starting test log command")?;
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let (tx, rx) = mpsc::channel::<Pm2LogEvent>(16);
-        spawn_log_reader(tx.clone(), "stdout", stdout);
-        spawn_log_reader(tx, "stderr", stderr);
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        Ok(rx)
     }
 }

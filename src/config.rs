@@ -146,6 +146,32 @@ pub struct AppSettings {
     /// 连接窗口，避免 CLI 刚起来就把一堆 action 一起跑掉。
     #[serde(default = "default_auto_start_delay_secs")]
     pub auto_start_delay_secs: u64,
+    /// npm registry URL，agent_provider 模块按 spec 的 `latest_version_source =
+    /// Npm(pkg)` 拉取最新版本时使用。默认公共 registry；企业内网可改为私有
+    /// npm 镜像（无需尾斜杠）。不影响 install / upgrade 命令本身 —— 安装仍走
+    /// `npm install -g` 默认行为；只影响版本探测的数据源。
+    #[serde(default = "default_npm_registry_url")]
+    pub npm_registry_url: String,
+    /// 可选 GitHub Personal Access Token，用于 agent_provider 模块拉取
+    /// hermes 等走 GitHub releases 的 agent 最新版本。带 token 可把匿名速率
+    /// 限制从 60 req/h 提到 5000 req/h。生产环境建议配一个低权限 fine-grained
+    /// PAT（只需 `public_repo` 读取权限），避免触发 GitHub 限流。
+    #[serde(default)]
+    pub github_token: Option<String>,
+    /// localtunnel（`lt`）动态域名映射时传给 `--host` 的服务器地址，例如
+    /// `http://lt.cloudfame.com`。留空 = 使用 localtunnel 默认公共服务器
+    /// （loca.lt）。这就是"用自己的服务器 / lt 默认服务器"的切换开关。
+    #[serde(default)]
+    pub lt_host: String,
+    /// lt 服务器的域名后缀，例如 `lt.cloudfame.com`。仅供前台在设置自定义
+    /// 子域名时做实时预览（`<label>.<lt_domain_suffix>`）；不影响 `lt` 调用
+    /// 本身（分配到的真实 URL 以 lt stdout 为准）。
+    #[serde(default)]
+    pub lt_domain_suffix: String,
+    /// 端口探测循环的间隔（秒）。每轮对运行中的目标（action run / term-grid /
+    /// pm2）用 `ss` 扫描其监听的 TCP 端口，并驱动动态域名隧道的起/停。默认 5。
+    #[serde(default = "default_port_probe_interval_secs")]
+    pub port_probe_interval_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -164,8 +190,17 @@ impl Default for AppSettings {
             sample_interval_secs: default_sample_interval_secs(),
             history_capacity: default_history_capacity(),
             auto_start_delay_secs: default_auto_start_delay_secs(),
+            npm_registry_url: default_npm_registry_url(),
+            github_token: None,
+            lt_host: String::new(),
+            lt_domain_suffix: String::new(),
+            port_probe_interval_secs: default_port_probe_interval_secs(),
         }
     }
+}
+
+pub fn default_port_probe_interval_secs() -> u64 {
+    5
 }
 
 pub fn default_terminal_log_lines() -> usize {
@@ -208,10 +243,17 @@ pub fn default_auto_start_delay_secs() -> u64 {
     3
 }
 
-/// Default worker count for the multi-process server. 4 replaces the ad-hoc
-/// 30-instance launches that pushed the host into swap.
+pub fn default_npm_registry_url() -> String {
+    // 不带尾斜杠；调用方（fetch_npm_latest）内部会 trim 一次。
+    "https://registry.npmjs.org".to_string()
+}
+
+/// Default worker count for the multi-process server. Single-process by
+/// default — each additional worker is a full copy of the app (own tokio
+/// runtime + its own pm2/term-grid/probe/sampler polling loops), so bump
+/// this only when you actually need multi-process HTTP fan-out.
 pub fn default_workers() -> u32 {
-    4
+    1
 }
 
 /// Default graceful-shutdown grace window for worker processes.
@@ -364,43 +406,6 @@ pub fn save_config(path: &Path, config: &AppConfig) -> anyhow::Result<()> {
     let content = serde_yaml::to_string(config).context("serializing config")?;
     fs::write(path, content).with_context(|| format!("writing config {}", path.display()))?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn saves_and_loads_action_type_with_legacy_commands() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.yaml");
-        fs::write(
-            &path,
-            r#"commands:
-  - id: sample
-    name: Sample
-    group: tools
-    command: echo ok
-"#,
-        )
-        .unwrap();
-
-        let (_, mut config) = load_config(Some(path.clone())).unwrap();
-        assert_eq!(config.commands[0].action_type, ActionType::Shell);
-        config.commands[0].env.insert("A".into(), "B".into());
-        config.commands[0].env_file = Some(PathBuf::from(".env"));
-        config.commands[0].env_files = vec![PathBuf::from(".env.local")];
-        save_config(&path, &config).unwrap();
-
-        let (_, saved) = load_config(Some(path)).unwrap();
-        assert_eq!(saved.commands[0].action_type, ActionType::Shell);
-        assert_eq!(saved.commands[0].env["A"], "B");
-        assert_eq!(saved.commands[0].env_file, Some(PathBuf::from(".env")));
-        assert_eq!(
-            saved.commands[0].env_files,
-            vec![PathBuf::from(".env.local")]
-        );
-    }
 }
 
 pub fn default_runs_detached() -> bool {

@@ -36,7 +36,7 @@ export function ModuleSearchInput({
         <Button
           type="button"
           variant="ghost"
-          className="absolute right-1 top-1/2 h-8 w-8 -translate-y-1/2 px-0 text-muted-foreground hover:text-foreground"
+          className="absolute right-1 top-1/2 h-6 w-6 -translate-y-1/2 px-0 text-muted-foreground hover:text-foreground"
           onClick={onClear}
           aria-label={t('app.clearSearch')}
           title={t('app.clearSearch')}

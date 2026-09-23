@@ -1,7 +1,14 @@
 cells:
   - borderColor: "#22c55e"
     command:
-      default: npm run dev
+      default: >-
+        export RUST_LOG="aione_cli=debug"
+
+
+        curl -fsSL https://static.ai-one.org/scripts/kill-process.sh  | bash -s
+        -- --port 37891
+
+        npm run dev
     cwd: .
     delay: 0
     env: {}
@@ -10,7 +17,11 @@ cells:
     order: 1
     title: run dev
   - command:
-      default: npm run dev:web
+      default: >-
+        curl -fsSL https://static.ai-one.org/scripts/kill-process.sh  | bash -s
+        -- --port 5173
+
+        npm run dev:web
     cwd: .
     delay: 0
     env: {}
@@ -28,7 +39,7 @@ cells:
     order: 3
     title: package:linux
   - command:
-      default: cargo update
+      default: cargo check
     cwd: .
     delay: 0
     env: {}
@@ -36,17 +47,32 @@ cells:
     id: cell-1-1
     order: 4
     title: update lock
+  - command:
+      default: |-
+        chmod +x ./aione-cli
+        ./aione-cli install --auth-token wedoc@123
+        ./aione-cli start
+    cwd: ./target/x86_64-unknown-linux-gnu/release
+    delay: 0
+    env: {}
+    envFiles: []
+    id: cell-2-0
+    order: 5
+    title: "build: start"
+  - command:
+      default: ./aione-cli stop
+    cwd: ./target/x86_64-unknown-linux-gnu/release
+    delay: 0
+    env: {}
+    envFiles: []
+    id: cell-2-1
+    order: 6
+    title: "build: stop"
 initialDelay: 2000
 language: zh
 layout:
-  colWidths:
-    - 50
-    - 50
   cols: 2
-  rowHeights:
-    - 46.79130509633705
-    - 53.20869490366296
-  rows: 2
+  rows: 3
 maxOutputLines: 5000
 mergedCells: []
 name: default

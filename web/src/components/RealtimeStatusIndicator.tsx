@@ -200,6 +200,28 @@ function RealtimePopover({ diagnostics, onReconnect }: RealtimePopoverProps): Re
         <dt className="text-muted-foreground">{t.realtime.reconnectCount}</dt>
         <dd className="font-mono">{diagnostics.reconnectAttempts}</dd>
       </dl>
+
+      {/* Latency block — primary diagnostic; shows last sample and rolling average over up to 10 samples. */}
+      <div className="mt-3 rounded border border-border bg-muted/40 p-2">
+        <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+          {t.realtime.latency}
+        </p>
+        {diagnostics.avgRttMs === null ? (
+          <p className="font-mono text-[11px] text-muted-foreground">{t.realtime.never}</p>
+        ) : (
+          <div className="flex items-baseline gap-3 font-mono text-[11px]">
+            <div>
+              <span className="text-muted-foreground">{t.realtime.lastLatency} </span>
+              <span className="text-foreground">{diagnostics.lastRttMs}ms</span>
+            </div>
+            <div className="h-3 w-px bg-border" aria-hidden="true" />
+            <div>
+              <span className="text-muted-foreground">{t.realtime.avgOfN(diagnostics.probeCount)} </span>
+              <span className="text-base font-semibold text-foreground">{diagnostics.avgRttMs}ms</span>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -238,6 +260,8 @@ function topicLabel(topic: RealtimeTopic, t: Translations): string {
       return t.realtime.termGridActions
     case 'probe_events':
       return t.realtime.probeEvents
+    default:
+      return topic
   }
 }
 
@@ -256,6 +280,10 @@ interface Translations {
     readonly connectedAt: string
     readonly uptime: string
     readonly reconnectCount: string
+    readonly latency: string
+    readonly lastLatency: string
+    /** Localized "Avg of last N" — receives the current probe count, ≤ 10. */
+    readonly avgOfN: (n: number) => string
     readonly copyUrl: string
     readonly copied: string
     readonly reconnect: string
@@ -285,6 +313,9 @@ function useTranslations(): Translations {
         connectedAt: t('realtime.connectedAt'),
         uptime: t('realtime.uptime'),
         reconnectCount: t('realtime.reconnectCount'),
+        latency: t('realtime.latency'),
+        lastLatency: t('realtime.lastLatency'),
+        avgOfN: (n: number) => t('realtime.avgOfN', { n }),
         copyUrl: t('realtime.copyUrl'),
         copied: t('realtime.copied'),
         reconnect: t('realtime.reconnect'),
@@ -296,7 +327,7 @@ function useTranslations(): Translations {
   )
 }
 
-function useAppT(): (key: string) => string {
+function useAppT(): (key: string, values?: Record<string, string | number>) => string {
   return useI18n().t
 }
 

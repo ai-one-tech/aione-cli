@@ -11,6 +11,10 @@ import Trash2 from 'lucide-react/dist/esm/icons/trash-2'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
+import { Kbd } from '../../components/ui/kbd'
+import { ShortcutOverlay, type ShortcutOperation } from '../../components/ui/shortcut-overlay'
+import { PortsBar } from '../ports/PortsBar'
+import { cn } from '../../lib/utils'
 import { isBlankLogLine, isScrolledToBottom, pm2LogClassName, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import { formatBytes, formatUptime, pm2Tone } from '../../lib/pm2'
 import type { Pm2LogEvent, Pm2Process } from '../../types'
@@ -29,6 +33,16 @@ export function Pm2ProcessCard({
   onScrollLogToBottom,
   onClearLogs,
   onExpandLogs,
+  /** 该进程的快捷键编号 1-9。undefined 表示位置 > 9，不参与快捷键定位。 */
+  shortcutIndex,
+  /** 是否当前被双击数字键选中（等待下一步操作）。 */
+  shortcutSelected = false,
+  /** 选中后是否度过了 500ms 冷却期。 */
+  shortcutReady = true,
+  /** 全局「等待操作」状态下，非选中的其他进程是否应该灰显以突出焦点。 */
+  shortcutDimmed = false,
+  /** 从其它面板跳转过来时短暂高亮该卡片。 */
+  highlighted = false,
 }: {
   process: Pm2Process
   logs: Pm2LogEvent[]
@@ -42,15 +56,73 @@ export function Pm2ProcessCard({
   onScrollLogToBottom: (processId: number) => void
   onClearLogs: (processId: number) => void
   onExpandLogs: (process: Pm2Process) => void
+  shortcutIndex?: number
+  shortcutSelected?: boolean
+  shortcutReady?: boolean
+  shortcutDimmed?: boolean
+  highlighted?: boolean
 }) {
   const { t } = useI18n()
   const isOnline = process.status === 'online'
 
+  // PM2 第二步操作的快捷键映射：
+  //   1 = start, 2 = restart, 3 = stop, 4 = clearLogs
+  //   reload 不放入快捷键（不常用，仍可鼠标点击）
+  // `disabled` 与下方鼠标按钮的 `disabled` 保持同步：弹窗视觉灰显 + 键盘
+  // 拦截（useCellShortcuts 的 isOperationAvailable）一起收敛到同一份判断。
+  const shortcutOperations: ShortcutOperation[] = [
+    {
+      digit: '1',
+      icon: Play,
+      label: t('pm2.start'),
+      disabled: isOnline || pm2ActionPending,
+    },
+    {
+      digit: '2',
+      icon: RefreshCw,
+      label: t('pm2.restart'),
+      disabled: pm2ActionPending,
+    },
+    {
+      digit: '3',
+      icon: Square,
+      label: t('pm2.stop'),
+      disabled: !isOnline || pm2ActionPending,
+    },
+    {
+      digit: '4',
+      icon: Eraser,
+      label: t('pm2.clearLogs'),
+      disabled: !logs.length || flushLogsPending,
+    },
+  ]
+
   return (
-    <Card className="flex h-[400px] min-w-0 flex-col gap-3">
+    <Card
+      data-card-id={process.name}
+      className={cn(
+        'relative flex h-[400px] min-w-0 flex-col gap-3 transition-all duration-150',
+        shortcutSelected && 'ring-2 ring-primary shadow-md',
+        shortcutDimmed && 'opacity-50',
+        highlighted && 'ring-2 ring-amber-400 shadow-md',
+      )}
+    >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="truncate text-base font-semibold">{process.name}</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            {shortcutIndex !== undefined && (
+              <Kbd
+                aria-label={t('pm2.shortcutHint.cellLabel', { index: shortcutIndex })}
+                className="shrink-0 border-border bg-muted/50 px-2 font-mono text-xs font-normal text-muted-foreground shadow-none"
+              >
+                {shortcutIndex}
+              </Kbd>
+            )}
+            <Badge className="shrink-0" tone="default" title={process.namespace || 'default'}>
+              {process.namespace || 'default'}
+            </Badge>
+            <h2 className="truncate text-base font-semibold">{process.name}</h2>
+          </div>
           <p className="mt-1 truncate text-xs text-muted-foreground">
             pm_id: {process.id} · namespace: {process.namespace || 'default'}
           </p>
@@ -62,9 +134,10 @@ export function Pm2ProcessCard({
             </span>
           ) : null}
           <Badge tone={pm2Tone(process.status)}>{statusLabel(t, process.status)}</Badge>
+          <PortsBar targetKind="pm2" targetId={process.name} />
           <Button
             variant="ghost"
-            className="h-8 w-8 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+            className="h-6 w-6 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
             onClick={() => onDelete(process)}
             aria-label={t('pm2.deleteProcess')}
             title={t('pm2.deleteProcess')}
@@ -165,6 +238,16 @@ export function Pm2ProcessCard({
           <p className="text-slate-500">{t('pm2.waitingLogs')}</p>
         )}
       </div>
+      {/* 快捷键浮层 —— 选中态遮罩 + 操作键帽（含 500ms 冷却期的加载占位） */}
+      {shortcutSelected && (
+        <ShortcutOverlay
+          ready={shortcutReady}
+          title={t('pm2.shortcutHint.title')}
+          escapeHint={t('pm2.shortcutHint.escape')}
+          loadingHint={t('pm2.shortcutHint.loading')}
+          operations={shortcutOperations}
+        />
+      )}
     </Card>
   )
 }

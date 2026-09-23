@@ -1,4 +1,5 @@
 mod action;
+mod agent_provider;
 mod api;
 mod command;
 mod config;
@@ -8,6 +9,7 @@ mod env_file;
 mod log_tail;
 mod mcp;
 mod pm2;
+mod port_probe;
 mod probe;
 mod process;
 mod realtime;
@@ -22,6 +24,7 @@ mod switch_user;
 mod templates;
 mod term_grid;
 mod tools;
+mod tunnel;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -96,6 +99,9 @@ enum Commands {
             default_missing_value = GENERATE_AUTH_TOKEN
         )]
         auth_token: Option<String>,
+        /// Install完成后立即启动服务（等价于 install 之后再跑一次 start）。
+        #[arg(long)]
+        start: bool,
     },
     /// Uninstall the local service.
     Uninstall,
@@ -149,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
             config,
             database,
             auth_token,
+            start,
         } => {
             let auth_token = resolve_auth_token(auth_token);
             if let Some(token) = &auth_token {
@@ -166,6 +173,9 @@ async fn main() -> anyhow::Result<()> {
                 database,
                 auth_token,
             })?;
+            if start {
+                service::start()?;
+            }
         }
         Commands::Uninstall => {
             service::uninstall()?;
@@ -213,12 +223,73 @@ async fn serve(
     }
     let auth_token = resolve_auth_token(auth_token);
     let printed_auth_token = auth_token.clone();
-    // Clone the args we are about to hand to AppState::new so we still
-    // own a copy for the run_master fork branch below.
-    let config_for_master = config.clone();
-    let database_for_master = database.clone();
-    let auth_token_for_master = auth_token.clone();
+
+    // ---- Multi-worker fork decision -------------------------------------
+    //
+    // Resolve `server.workers` from a cheap config read (no DB open, no
+    // background tasks spawned) so the master can fork its workers *before*
+    // paying for a full `AppState::new()`. The master itself never serves
+    // HTTP requests and must not end up running its own copy of the
+    // pm2/term-grid/probe/sampler background pollers — that used to happen
+    // because `AppState::new()` ran unconditionally ahead of this decision.
+    let is_child = std::env::var_os("AIONE_WORKER_CHILD").is_some();
+    let (_, precheck_config) = config::load_config(config.clone())?;
+    let (workers_source, workers_value) = match workers_override {
+        Some(n) => ("--workers", n),
+        None => ("config", precheck_config.server.workers),
+    };
+    println!(
+        "aione-cli workers: {} (from {})",
+        workers_value, workers_source
+    );
+    if workers_value > 1 && !is_child {
+        return run_master(
+            host,
+            port,
+            config,
+            database,
+            auth_token,
+            workers_value,
+            precheck_config.server.worker_stop_grace_secs,
+        )
+        .await;
+    }
+    if is_child {
+        eprintln!(
+            "aione-cli worker child process started (pid {})",
+            std::process::id()
+        );
+    }
+
     let state = api::AppState::new(config, database, auth_token).await?;
+    if let Some(n) = workers_override {
+        state.inner.config.write().await.server.workers = n;
+    }
+    // 启动 agent_provider 定时备份 + 清理 + 版本扫描
+    {
+        let db = state.inner.db.clone();
+        // Seed the builtin agent registry on startup. Idempotent
+        // (insert ... on conflict do update).
+        if let Err(err) = crate::agent_provider::agents::sync_registry_to_db(&db) {
+            tracing::warn!(error = %err, "failed to sync agent registry on startup");
+        }
+        // Task 1 fix: cleanup_old_backups is a free function in
+        // `agent_provider::backups` (the `AgentProviderDb` trait was removed).
+        crate::agent_provider::backups::cleanup_old_backups(&db).ok();
+        crate::agent_provider::backups::spawn_scheduled_backup_loop(db.clone());
+        // 每小时 + 启动首轮：扫描每个 builtin agent 的本地 + 远端版本，
+        // 写回 ap_agents 的 5 个版本相关列（installed_version / latest_version /
+        // latest_version_checked_at / latest_version_error / upgrade_available）。
+        // 失败仅 warn 不阻断；单条 agent 失败由内部循环兜底，不影响其他三条。
+        let registry_url = state.inner.config.read().await.settings.npm_registry_url.clone();
+        let github_token = state.inner.config.read().await.settings.github_token.clone();
+        crate::agent_provider::scheduler::spawn_agent_version_scan_loop(
+            db,
+            registry_url,
+            github_token,
+            state.inner.heartbeats.clone(),
+        );
+    }
     // Startup check: if the credentials file is present, the service MUST be
     // running as root. Spawning an Action child as a different uid is only
     // possible for a privileged parent. We deliberately panic (not warn)
@@ -227,23 +298,6 @@ async fn serve(
     // the kind of surprise operators should see immediately.
     enforce_credentials_root_requirement(&state);
     load_credentials_into_state(&state).await;
-    // Apply CLI override for server.workers, then log the resolved value
-    // plus its source so operators can tell where the worker count came
-    // from without re-reading the YAML.
-    let (workers_source, workers_value) = match workers_override {
-        Some(n) => {
-            state.inner.config.write().await.server.workers = n;
-            ("--workers", n)
-        }
-        None => {
-            let n = state.inner.config.read().await.server.workers;
-            ("config", n)
-        }
-    };
-    println!(
-        "aione-cli workers: {} (from {})",
-        workers_value, workers_source
-    );
     // Startup orphan reconciler: a hard service restart (panic / OOM /
     // SIGKILL) can leave `runs` rows in `state='running'` because
     // `finish_run` never had a chance to record a terminal status. Mark
@@ -305,6 +359,20 @@ async fn serve(
                     tracing::warn!(error = %err, "startup orphan reconciler failed");
                 }
             }
+        }
+    }
+    // 内网穿透历史表的启动期 reconcile：把陈旧的 starting/running 行清成
+    // stopped（重启后旧 lt 子进程必然已退出）。必须在下面的自启动钩子拉起
+    // 新行之前执行，否则会有"reconcile 把刚拉起的新行也标成 stopped"的竞态。
+    match state.inner.db.reconcile_stale_intranet_tunnels() {
+        Ok(count) if count > 0 => {
+            tracing::info!(count, "reconciled stale intranet tunnels to stopped");
+        }
+        Ok(_) => {
+            tracing::debug!("startup intranet tunnel reconciler found no stale rows");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "startup intranet tunnel reconciler failed");
         }
     }
     let shutdown_state = state.clone();
@@ -414,6 +482,91 @@ async fn serve(
         );
     });
 
+    // Auto-start hook（内网穿透 · 手动隧道）：延时执行所有勾选了"自动启动"的
+    // 手动隧道。复用同一个 auto_start_delay_secs，不新增独立配置项。独立
+    // tokio::spawn 块（不复用上面 action 自启动的 block）：目标类型不同，
+    // 混在一起会让函数更难读。
+    let intranet_auto_start_state = state.clone();
+    tokio::spawn(async move {
+        let (delay_secs, entries) = {
+            let cfg = intranet_auto_start_state.inner.config.read().await;
+            let delay = cfg.settings.auto_start_delay_secs;
+            match intranet_auto_start_state
+                .inner
+                .db
+                .list_auto_start_intranet_tunnels()
+            {
+                Ok(entries) => (delay, entries),
+                Err(err) => {
+                    tracing::warn!(error = %err, "auto-start intranet tunnels: list entries failed");
+                    return;
+                }
+            }
+        };
+        if entries.is_empty() {
+            tracing::debug!(
+                delay_secs,
+                "auto-start intranet tunnels: no enabled entries, skipping"
+            );
+            return;
+        }
+        tracing::info!(
+            count = entries.len(),
+            delay_secs,
+            "auto-start intranet tunnels: scheduled, waiting before kick-off"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+        tracing::info!(
+            count = entries.len(),
+            "auto-start intranet tunnels: delay elapsed, executing"
+        );
+        let mut handles = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let state = intranet_auto_start_state.clone();
+            handles.push(tokio::spawn(async move {
+                // 复用同一个 binding_key：重启后的自启动是同一条配置的延续，
+                // 按"新增一行历史"处理，与手动点"启动"走同一路径。
+                let binding_key = entry.binding_key.clone();
+                let result = state
+                    .inner
+                    .intranet_tunnels
+                    .start_manual(
+                        &binding_key,
+                        &entry.provider,
+                        &entry.name,
+                        &entry.forward_host,
+                        entry.port,
+                        entry.subdomain.as_deref(),
+                        entry.auto_start,
+                    )
+                    .await;
+                match result {
+                    Ok(_) => {
+                        tracing::info!(binding_key = %binding_key, "auto-start intranet tunnel: launched");
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            binding_key = %binding_key,
+                            error = %err,
+                            "auto-start intranet tunnel: failed to launch"
+                        );
+                        false
+                    }
+                }
+            }));
+        }
+        let total = handles.len();
+        let results = futures_util::future::join_all(handles).await;
+        let succeeded = results.iter().filter(|r| matches!(r, Ok(true))).count();
+        tracing::info!(
+            total,
+            succeeded,
+            failed = total - succeeded,
+            "auto-start intranet tunnels: finished executing"
+        );
+    });
+
     tokio::spawn(async move {
         loop {
             // Probe events are now pruned on their own 30s loop in
@@ -448,48 +601,13 @@ async fn serve(
         }
     });
 
-    // ---- Multi-worker fork decision -------------------------------------
-    //
-    // When `server.workers > 1` and we are not already a forked child,
-    // this process becomes the master: it forks N-1 worker subprocesses
-    // (each of which re-enters `serve()` with `AIONE_WORKER_CHILD=1`) and
-    // then supervises them. The master itself never serves HTTP requests.
-    let worker_count = workers_value;
-    let is_child = std::env::var_os("AIONE_WORKER_CHILD").is_some();
-    if worker_count > 1 && !is_child {
-        // Clone the path-ish args we have already moved into AppState so
-        // the master can re-spawn workers with the same overrides.
-        return run_master(
-            host,
-            port,
-            config_for_master,
-            database_for_master,
-            auth_token_for_master,
-            worker_count,
-            state
-                .inner
-                .config
-                .read()
-                .await
-                .server
-                .worker_stop_grace_secs,
-        )
-        .await;
-    }
-    if is_child {
-        eprintln!(
-            "aione-cli worker child process started (pid {})",
-            std::process::id()
-        );
-    }
-
     let app = api::router(state).layer(TraceLayer::new_for_http());
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     // SO_REUSEPORT lets every worker bind the same address simultaneously;
     // the kernel load-balances new connections across them.
     let std_listener = match reuseport::build_reuseport_listener(addr) {
         Ok(l) => l,
-        Err(err) if worker_count > 1 => {
+        Err(err) if workers_value > 1 => {
             tracing::warn!(
                 error = %err,
                 "SO_REUSEPORT bind failed; first worker wins, others will hit EADDRINUSE"

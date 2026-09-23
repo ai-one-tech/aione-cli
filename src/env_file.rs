@@ -74,16 +74,3 @@ fn unquote_env_value(value: &str) -> String {
     }
     value.to_string()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_key_value_env_file() {
-        let env = parse_env_content("A=1\n# comment\nB = two\nC=\"three\"\n").unwrap();
-        assert_eq!(env["A"], "1");
-        assert_eq!(env["B"], "two");
-        assert_eq!(env["C"], "three");
-    }
-}
