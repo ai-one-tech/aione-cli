@@ -628,7 +628,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                         ? t('agentProvider.providers.refreshModels')
                         : t('agentProvider.providers.disabledUntilSaved')
                     }
-                    className="flex h-6 w-6 items-center justify-center rounded-md border text-muted-foreground transition-colors hover:border-emerald-500 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="flex h-8 w-8 items-center justify-center rounded-md border text-muted-foreground transition-colors hover:border-emerald-500 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {fetchMut.isPending ? (
                       <span className="text-[10px]">···</span>
@@ -649,7 +649,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                         ? t('agentProvider.providers.addModel')
                         : t('agentProvider.providers.disabledUntilSaved')
                     }
-                    className="flex h-6 w-6 items-center justify-center rounded-md border text-muted-foreground transition-colors hover:border-emerald-500 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="flex h-8 w-8 items-center justify-center rounded-md border text-muted-foreground transition-colors hover:border-emerald-500 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <Plus className="h-4 w-4" />
                   </button>
@@ -772,7 +772,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                       type="button"
                       onClick={handleBulkToggle}
                       disabled={bulkToggling}
-                      className="rounded-md border px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-emerald-500 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="rounded-md border px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-emerald-500 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {bulkToggling
                         ? t('agentProvider.common.loading')

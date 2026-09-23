@@ -242,7 +242,7 @@ async fn chat_ping(p: &Provider, protocol: &Protocol, model_id: &str) -> Result<
         documents: vec![],
         tools: vec![],
         temperature: None,
-        max_tokens: Some(1),
+        max_tokens: Some(128),
         additional_params: None,
         tool_choice: None,
         model: Some(model_id.to_string()),
