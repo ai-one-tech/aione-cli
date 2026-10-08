@@ -32,7 +32,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+# Runner 硬件/软件信息采集 (CPU/内存/OS/主机名走 "system"；MAC 地址/内网 IP
+# 走 "network")。sysinfo 0.39 没有独立的 "cpu"/"memory"/"disk" feature——
+# "system" feature 本身已覆盖 CPU 与内存读数；这里实际新增的是 "network"。
+sysinfo = { version = "0.39", default-features = false, features = ["system", "network"] }
+hmac = "0.12"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tokio = { version = "1", features = ["full"] }
 toml_edit = "0.22"
 tower-http = { version = "0.5", features = ["cors", "fs", "trace"] }
@@ -42,3 +47,5 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
 netapi32-sys = "0.2"
+# Windows 服务化安装（见 src/service.rs 的 windows `platform` 模块，8.1/8.2）。
+windows-service = "0.8"

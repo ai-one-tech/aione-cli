@@ -1,0 +1,366 @@
+//! Runner WebSocket 客户端本体：连接 `/runner_ws`、完成 Register 握手、
+//! 周期心跳、监听并响应下行指令（目前只有立即扫描）。
+//!
+//! 架构：一条 `tokio::select!` 主循环同时处理三件事——心跳定时器 tick、
+//! 后台扫描任务通过内部 mpsc channel 送回来的待发送消息、以及 WS 读半边
+//! 收到的服务端消息。断线后外层 [`run`] 以指数退避重连，每次重连都重新
+//! 走 Register（服务端不维护跨连接的会话状态，`machine_id` 不变即可拿回
+//! 同一个 `runner_id`，design.md D4）。
+
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context};
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::config::{Paths, RunnerIdentity};
+
+use super::protocol::{
+    RunnerAgentScanPayload, RunnerEnvelope, RunnerHeartbeatPayload, RunnerRegisterPayload, ACK,
+    AGENT_SCAN_RESULT, HEARTBEAT, NACK, PING, PONG, REGISTER, REGISTER_ACK, REGISTER_NACK,
+    SCAN_AGENTS_REQUEST,
+};
+use super::{agent_scan, signature, sysinfo_collector, HEARTBEAT_INTERVAL};
+
+const REGISTER_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Runner 客户端常驻主循环：一机一 workspace 预检 → 加载/生成身份 →
+/// 不断重连直到进程被终止。供 `aione-cli runner start` 调用，不会自己返回
+/// （除非预检失败）。
+pub async fn run(
+    paths: Paths,
+    workspace_id: String,
+    server_url: String,
+    install_token: Option<String>,
+) -> anyhow::Result<()> {
+    super::identity::precheck_workspace(&paths, &workspace_id)
+        .context("runner workspace precheck failed")?;
+    let mut identity = super::identity::load_or_init_identity(&paths, &workspace_id, &server_url)
+        .context("loading runner identity")?;
+
+    let http_client = reqwest::Client::new();
+    let ws_endpoint = ws_url(&server_url)?;
+    let mut backoff = INITIAL_BACKOFF;
+    // 一次性安装令牌只在"本地从未成功注册过"（没有 runner_id）时才需要携带；
+    // 一旦拿到过 runner_id，后续所有重连都走签名校验，不再消耗/需要 token。
+    let mut pending_token = install_token.filter(|_| identity.runner_id.is_none());
+
+    loop {
+        match run_single_connection(
+            &paths,
+            &ws_endpoint,
+            &mut identity,
+            &http_client,
+            pending_token.take(),
+        )
+        .await
+        {
+            Ok(()) => {
+                tracing::info!("runner connection closed cleanly; reconnecting");
+                backoff = INITIAL_BACKOFF;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "runner connection failed; retrying with backoff");
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
+    }
+}
+
+fn ws_url(server_url: &str) -> anyhow::Result<String> {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        Ok(format!("wss://{rest}/runner_ws"))
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        Ok(format!("ws://{rest}/runner_ws"))
+    } else {
+        bail!("invalid server_url (expected http:// or https:// prefix): {server_url}")
+    }
+}
+
+async fn run_single_connection(
+    paths: &Paths,
+    ws_endpoint: &str,
+    identity: &mut RunnerIdentity,
+    http_client: &reqwest::Client,
+    install_token: Option<String>,
+) -> anyhow::Result<()> {
+    let (ws_stream, _response) = tokio_tungstenite::connect_async(ws_endpoint)
+        .await
+        .with_context(|| format!("connecting to {ws_endpoint}"))?;
+    let (mut ws_write, mut ws_read) = ws_stream.split();
+
+    // ---- Register 握手 ----
+    let register_envelope = build_register_envelope(identity, http_client, install_token).await;
+    let register_msg_id = register_envelope.msg_id.clone();
+    ws_write
+        .send(Message::Text(register_envelope.to_json()?))
+        .await
+        .context("sending Register envelope")?;
+
+    let ack_envelope = tokio::time::timeout(REGISTER_ACK_TIMEOUT, async {
+        loop {
+            match ws_read.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(envelope) = RunnerEnvelope::from_json(&text) {
+                        if envelope.msg_type == REGISTER_ACK || envelope.msg_type == REGISTER_NACK {
+                            return Ok(envelope);
+                        }
+                    }
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => return Err(anyhow!(error)),
+                None => return Err(anyhow!("connection closed before RegisterAck")),
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("timed out waiting for RegisterAck"))??;
+
+    if ack_envelope.msg_type == REGISTER_NACK {
+        let message = ack_envelope
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("error_message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Register rejected");
+        bail!("Register rejected by server: {message}");
+    }
+    let payload = ack_envelope
+        .payload
+        .ok_or_else(|| anyhow!("RegisterAck missing payload"))?;
+    let runner_id = payload
+        .get("runner_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("RegisterAck missing runner_id"))?
+        .to_string();
+    let runner_secret = payload
+        .get("runner_secret")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("RegisterAck missing runner_secret"))?
+        .to_string();
+
+    super::identity::persist_registration(paths, &runner_id, &runner_secret)
+        .context("persisting runner registration")?;
+    identity.runner_id = Some(runner_id.clone());
+    identity.runner_secret = Some(runner_secret);
+    tracing::info!(runner_id = %runner_id, msg_id = %register_msg_id, "runner registered");
+
+    // ---- 主循环：心跳 + 下行指令 + 后台扫描结果回传 ----
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Message>();
+    spawn_scan(outbound_tx.clone(), identity.clone());
+
+    let mut heartbeat_timer = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat_timer.tick().await; // 首个 tick 立即触发，跳过避免重复首帧心跳
+
+    loop {
+        tokio::select! {
+            _ = heartbeat_timer.tick() => {
+                let envelope = build_heartbeat_envelope(identity, http_client).await;
+                ws_write
+                    .send(Message::Text(envelope.to_json()?))
+                    .await
+                    .context("sending Heartbeat envelope")?;
+            }
+            outbound = outbound_rx.recv() => {
+                match outbound {
+                    Some(message) => {
+                        ws_write.send(message).await.context("sending queued message")?;
+                    }
+                    None => unreachable!("outbound_tx kept alive by this function"),
+                }
+            }
+            incoming = ws_read.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        handle_incoming(&text, identity, &outbound_tx, &mut ws_write).await?;
+                    }
+                    Some(Ok(Message::Ping(bytes))) => {
+                        let _ = ws_write.send(Message::Pong(bytes)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        return Ok(());
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(anyhow!(error)),
+                }
+            }
+        }
+    }
+}
+
+async fn handle_incoming(
+    text: &str,
+    identity: &RunnerIdentity,
+    outbound_tx: &mpsc::UnboundedSender<Message>,
+    ws_write: &mut (impl SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
+) -> anyhow::Result<()> {
+    let Ok(envelope) = RunnerEnvelope::from_json(text) else {
+        return Ok(());
+    };
+    match envelope.msg_type.as_str() {
+        PING => {
+            let pong = RunnerEnvelope::new(PONG, None);
+            ws_write
+                .send(Message::Text(pong.to_json()?))
+                .await
+                .context("sending Pong")?;
+        }
+        SCAN_AGENTS_REQUEST => {
+            spawn_scan(outbound_tx.clone(), identity.clone());
+        }
+        ACK => {
+            tracing::trace!(ref_msg_id = ?envelope.ref_msg_id, "server acknowledged a message");
+        }
+        NACK => {
+            tracing::warn!(?envelope.payload, "server rejected a message");
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 异步触发一次 Agent/Skills/MCP 扫描并把结果通过 channel 回传给主循环发送。
+/// 本地探测是阻塞 IO（spawn_blocking），不占用 tokio 调度器线程。
+fn spawn_scan(outbound_tx: mpsc::UnboundedSender<Message>, identity: RunnerIdentity) {
+    tokio::spawn(async move {
+        let Some(runner_id) = identity.runner_id.clone() else {
+            return;
+        };
+        let Some(secret) = identity.runner_secret.clone() else {
+            return;
+        };
+        let machine_id = identity.machine_id.clone();
+        let payload: RunnerAgentScanPayload = match tokio::task::spawn_blocking(move || {
+            agent_scan::scan_once(&runner_id, &machine_id)
+        })
+        .await
+        {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::warn!(%error, "agent scan task panicked");
+                return;
+            }
+        };
+
+        let Ok(payload_value) = serde_json::to_value(&payload) else {
+            return;
+        };
+        let mut envelope = RunnerEnvelope::new(AGENT_SCAN_RESULT, Some(payload_value));
+        sign_envelope(&mut envelope, &secret);
+        if let Ok(json) = envelope.to_json() {
+            let _ = outbound_tx.send(Message::Text(json));
+        }
+    });
+}
+
+async fn build_register_envelope(
+    identity: &RunnerIdentity,
+    http_client: &reqwest::Client,
+    install_token: Option<String>,
+) -> RunnerEnvelope {
+    let mut info = sysinfo_collector::collect_local_system_info();
+    info.public_ip = sysinfo_collector::probe_public_ip(http_client).await;
+
+    let payload = RunnerRegisterPayload {
+        machine_id: identity.machine_id.clone(),
+        workspace_id: identity.workspace_id.clone(),
+        token: install_token,
+        runner_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        computer_name: info.computer_name,
+        ip: info.internal_ips.clone(),
+        os_name: info.os_name,
+        os_version: info.os_version,
+        mac_addresses: info.mac_addresses,
+        internal_ips: info.internal_ips,
+        public_ip: info.public_ip,
+        cpu: info.cpu,
+        memory: info.memory,
+    };
+    let mut envelope = RunnerEnvelope::new(
+        REGISTER,
+        Some(serde_json::to_value(&payload).unwrap_or_default()),
+    );
+    // 首次注册（携带 token）不需要签名；重连（无 token）必须签名，
+    // 此时 identity.runner_secret 一定已经持久化过。
+    if payload.token.is_none() {
+        if let Some(secret) = &identity.runner_secret {
+            sign_envelope(&mut envelope, secret);
+        }
+    }
+    envelope
+}
+
+async fn build_heartbeat_envelope(
+    identity: &RunnerIdentity,
+    http_client: &reqwest::Client,
+) -> RunnerEnvelope {
+    let mut info = sysinfo_collector::collect_local_system_info();
+    info.public_ip = sysinfo_collector::probe_public_ip(http_client).await;
+
+    let payload = RunnerHeartbeatPayload {
+        runner_id: identity.runner_id.clone().unwrap_or_default(),
+        timestamp: chrono::Utc::now(),
+        runner_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        computer_name: info.computer_name,
+        ip: info.internal_ips.clone(),
+        os_name: info.os_name,
+        os_version: info.os_version,
+        mac_addresses: info.mac_addresses,
+        internal_ips: info.internal_ips,
+        public_ip: info.public_ip,
+        cpu: info.cpu,
+        memory: info.memory,
+    };
+    let mut envelope = RunnerEnvelope::new(
+        HEARTBEAT,
+        Some(serde_json::to_value(&payload).unwrap_or_default()),
+    );
+    if let Some(secret) = &identity.runner_secret {
+        sign_envelope(&mut envelope, secret);
+    }
+    envelope
+}
+
+fn sign_envelope(envelope: &mut RunnerEnvelope, runner_secret: &str) {
+    let secret_hash = signature::hash_secret(runner_secret);
+    envelope.signature = signature::sign(&secret_hash, &envelope.msg_id, &envelope.timestamp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_url_converts_https_to_wss() {
+        assert_eq!(
+            ws_url("https://monihub.example.com").unwrap(),
+            "wss://monihub.example.com/runner_ws"
+        );
+    }
+
+    #[test]
+    fn ws_url_converts_http_to_ws_and_strips_trailing_slash() {
+        assert_eq!(
+            ws_url("http://127.0.0.1:20001/").unwrap(),
+            "ws://127.0.0.1:20001/runner_ws"
+        );
+    }
+
+    #[test]
+    fn ws_url_rejects_unknown_scheme() {
+        assert!(ws_url("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn sign_envelope_sets_a_hex_signature() {
+        let mut envelope = RunnerEnvelope::new(HEARTBEAT, None);
+        sign_envelope(&mut envelope, "plaintext-secret");
+        let signature = envelope.signature.expect("signature set");
+        assert_eq!(signature.len(), 64);
+    }
+}

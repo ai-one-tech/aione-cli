@@ -13,6 +13,7 @@ mod port_probe;
 mod probe;
 mod process;
 mod realtime;
+mod runner;
 mod runs_event;
 mod runtime;
 mod server;
@@ -120,6 +121,62 @@ enum Commands {
     },
     /// Print resolved local paths used by the service.
     Paths,
+    /// Runner 客户端：连接 aione-monihub 并上报本机信息。
+    Runner {
+        #[command(subcommand)]
+        command: RunnerCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RunnerCommands {
+    /// 把本机安装为 Runner 常驻系统服务（Linux systemd --user / Windows
+    /// 服务），安装完成后服务进程即等价于常驻运行 `runner start`。
+    Install {
+        #[arg(long)]
+        workspace_id: String,
+        #[arg(long)]
+        server_url: String,
+        /// 一次性安装令牌；全新机器首次安装必填。
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// 安装完成后立即启动服务。
+        #[arg(long)]
+        start: bool,
+    },
+    /// 常驻运行 Runner 客户端（阻塞，直到进程被终止）。
+    Start {
+        /// aione-monihub workspace ID，必须与本机已持久化的 workspace 一致。
+        #[arg(long)]
+        workspace_id: String,
+        /// aione-monihub 服务端地址，例如 https://monihub.example.com。
+        #[arg(long)]
+        server_url: String,
+        /// 一次性安装令牌。只有本机从未成功注册过时才需要；已注册过的机器
+        /// 重连不需要传（忽略多余的 token）。
+        #[arg(long)]
+        token: Option<String>,
+        /// Override the YAML command configuration path.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// 检测并安装 GitHub Releases 上的新版本（停服务→替换二进制→启动）。
+    Upgrade {
+        /// 可选 GitHub token，提高匿名速率限制。
+        #[arg(long, env = "GITHUB_TOKEN")]
+        github_token: Option<String>,
+    },
+    /// 供安装脚本调用的一机一 workspace 预检（design.md D2）：本地没有身份
+    /// 记录或 workspace 一致 → 退出码 0；不一致 → 打印错误、退出码 1。
+    /// 不发起任何网络请求、不下载、不写配置。
+    Precheck {
+        #[arg(long)]
+        workspace_id: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -128,8 +185,7 @@ enum EnvCommands {
     Sync,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -137,7 +193,34 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // 仅 Windows 有意义：若当前进程是被 Windows Service Control Manager
+    // 启动的，`try_dispatch_as_service` 会阻塞直到服务停止再返回
+    // `Some(result)`；其它所有情况（包括全部非 Windows 平台）返回 `None`，
+    // 原样落回下面的普通 CLI 流程。必须在创建 tokio runtime **之前**调用
+    // ——`StartServiceCtrlDispatcherW` 需要在进程早期、未进入其它事件循环
+    // 时从主线程发起。
+    if let Some(result) = service::try_dispatch_as_service() {
+        return result;
+    }
+
     let cli = Cli::parse();
+    run_command_blocking_with(cli)
+}
+
+/// 供 `service.rs` 的 Windows 服务回调复用：构建一个新的 tokio runtime，
+/// 解析**当前进程**的真实命令行（SCM 启动时已经把安装时固定的参数拼进了
+/// 进程的 `ImagePath`，等价于普通 CLI 调用，见 service.rs 顶部模块文档），
+/// 然后跑一次完整的命令分发。
+pub fn run_command_blocking() -> anyhow::Result<()> {
+    run_command_blocking_with(Cli::parse())
+}
+
+fn run_command_blocking_with(cli: Cli) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new().context("building tokio runtime")?;
+    runtime.block_on(run_command(cli))
+}
+
+async fn run_command(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Commands::Serve {
             host,
@@ -167,11 +250,13 @@ async fn main() -> anyhow::Result<()> {
                 println!("api auth: Authorization: Bearer {token}");
             }
             service::install(service::ServiceInstallOptions {
-                host,
-                port,
-                config,
-                database,
-                auth_token,
+                command: service::ServiceCommand::Serve {
+                    host,
+                    port,
+                    config,
+                    database,
+                    auth_token,
+                },
             })?;
             if start {
                 service::start()?;
@@ -205,6 +290,51 @@ async fn main() -> anyhow::Result<()> {
             println!("home: {}", paths.home.display());
             println!("service_env: {}", service::service_env_path()?.display());
         }
+        Commands::Runner { command } => match command {
+            RunnerCommands::Install {
+                workspace_id,
+                server_url,
+                token,
+                config,
+                start,
+            } => {
+                runner::identity::precheck_workspace(
+                    &config::Paths::resolve(config.clone(), None)?,
+                    &workspace_id,
+                )?;
+                service::install(service::ServiceInstallOptions {
+                    command: service::ServiceCommand::Runner {
+                        workspace_id,
+                        server_url,
+                        token,
+                        config,
+                    },
+                })?;
+                if start {
+                    service::start()?;
+                }
+            }
+            RunnerCommands::Start {
+                workspace_id,
+                server_url,
+                token,
+                config,
+            } => {
+                let paths = config::Paths::resolve(config, None)?;
+                runner::client::run(paths, workspace_id, server_url, token).await?;
+            }
+            RunnerCommands::Upgrade { github_token } => {
+                runner::upgrade::run(github_token.as_deref()).await?;
+            }
+            RunnerCommands::Precheck {
+                workspace_id,
+                config,
+            } => {
+                let paths = config::Paths::resolve(config, None)?;
+                runner::identity::precheck_workspace(&paths, &workspace_id)?;
+                println!("ok");
+            }
+        },
     }
     Ok(())
 }
