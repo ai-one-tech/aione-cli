@@ -72,28 +72,77 @@ fn format_memory(total_bytes: u64) -> String {
     format!("{gib:.1} GiB")
 }
 
+/// 接口类型优先级：数值越小排序越靠前。按「物理网卡优先于虚拟网卡」的
+/// 期望，顺序为：有线网卡 < 无线网卡 < 其他未识别接口 < 虚拟/隧道接口。
+/// 仅依据接口名的常见命名习惯判断（Linux `eth*`/`en*`/`wlan*`、macOS
+/// `en*`/`utun*`、Windows "Ethernet"/"Wi-Fi"/"vEthernet" 等），没有可靠的
+/// 跨平台 API 直接查询"是否物理网卡"，因此只能是启发式、非绝对准确。
+fn interface_priority(name: &str) -> u8 {
+    let lower = name.to_lowercase();
+
+    const VIRTUAL_HINTS: &[&str] = &[
+        "docker", "veth", "virbr", "br-", "vmnet", "vboxnet", "vmware", "tun", "tap", "utun",
+        "wg", "zt", "tailscale", "ppp", "bridge", "vethernet", "hyper-v", "npcap", "loopback",
+        "isatap", "teredo", "virtual",
+    ];
+    if VIRTUAL_HINTS.iter().any(|hint| lower.contains(hint)) {
+        return 3;
+    }
+
+    // Linux predictable network interface names（systemd）里，`wl` 前缀固定
+    // 代表无线网卡，涵盖 `wlan0`、`wlp2s0`，以及基于 MAC 地址生成的
+    // `wlx<mac>`（如 `wlx90de80c66485`）等所有形式，因此优先用前缀判断，
+    // 再兜底匹配 macOS/Windows 的描述性命名。
+    const WIFI_HINTS: &[&str] = &["wifi", "wi-fi", "airport"];
+    if lower.starts_with("wl") || WIFI_HINTS.iter().any(|hint| lower.contains(hint)) {
+        return 1;
+    }
+
+    // 同理，`en`/`eth` 前缀固定代表有线以太网（`eno`、`ens`、`enp`、`enx`，
+    // 以及 macOS 的 `en0`/`en1`），兜底匹配描述性命名。
+    const ETHERNET_HINTS: &[&str] = &["ethernet", "lan"];
+    if lower.starts_with("en") || lower.starts_with("eth") || ETHERNET_HINTS.iter().any(|hint| lower.contains(hint))
+    {
+        return 0;
+    }
+
+    2
+}
+
 /// 从网络接口列表提取 MAC 地址（去重、排除全零地址）与内网 IPv4 地址
 /// （排除回环 `127.0.0.1`）。两者都以逗号分隔拼成单个字符串，对齐服务端
 /// `mac_addresses` / `internal_ips` 字段（均为自由格式 `Option<String>`）。
+///
+/// 排序规则：先按 [`interface_priority`]（物理有线 < 物理无线 < 其他 <
+/// 虚拟/隧道）分组，组内再按接口名排序，保证同一台机器每次采集的顺序
+/// 稳定一致，且物理网卡排在虚拟网卡之前。
 fn network_addresses(networks: &Networks) -> (Option<String>, Option<String>) {
-    let mut macs = Vec::new();
-    let mut ips = Vec::new();
+    let mut macs: Vec<(u8, String, String)> = Vec::new();
+    let mut ips: Vec<(u8, String, String)> = Vec::new();
 
-    for (_name, data) in networks.iter() {
+    for (name, data) in networks.iter() {
+        let priority = interface_priority(name);
+
         let mac = data.mac_address().to_string();
-        if mac != "00:00:00:00:00:00" && !macs.contains(&mac) {
-            macs.push(mac);
+        if mac != "00:00:00:00:00:00" && !macs.iter().any(|(_, _, m)| m == &mac) {
+            macs.push((priority, name.clone(), mac));
         }
         for ip_network in data.ip_networks() {
             let addr = ip_network.addr;
             if addr.is_ipv4() && !addr.is_loopback() {
                 let ip = addr.to_string();
-                if !ips.contains(&ip) {
-                    ips.push(ip);
+                if !ips.iter().any(|(_, _, i)| i == &ip) {
+                    ips.push((priority, name.clone(), ip));
                 }
             }
         }
     }
+
+    macs.sort();
+    ips.sort();
+
+    let macs: Vec<String> = macs.into_iter().map(|(_, _, mac)| mac).collect();
+    let ips: Vec<String> = ips.into_iter().map(|(_, _, ip)| ip).collect();
 
     (
         (!macs.is_empty()).then(|| macs.join(",")),

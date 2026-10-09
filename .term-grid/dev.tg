@@ -8,7 +8,7 @@ cells:
         curl -fsSL https://static.ai-one.org/scripts/kill-process.sh  | bash -s
         -- --port 37891
 
-        npm run dev
+        npm run dev:runner
     cwd: .
     delay: 0
     env: {}

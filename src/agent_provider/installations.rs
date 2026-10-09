@@ -412,7 +412,8 @@ pub fn verify_terminal_status_with_reason(
         }
         Some(now_ver) => {
             // 探测到的真实版本一律写回（无论成败判定如何）。
-            if let Err(e) = super::agents::persist_installed_version(db, &agent_id, Some(&now_ver)) {
+            if let Err(e) = super::agents::persist_installed_version(db, &agent_id, Some(&now_ver))
+            {
                 tracing::warn!(agent_id = %agent_id, error = %e, "verify_terminal_status: persist installed_version failed");
             }
 

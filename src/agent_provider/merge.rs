@@ -143,7 +143,11 @@ pub fn claude_code_model_env(res: &ModelResolution) -> Vec<(String, String)> {
             (base, r.supports_1m, disp)
         } else {
             // 继承默认模型 + 默认 1M；显示名取默认模型名。
-            (default_model.to_string(), res.default_1m, default_model.to_string())
+            (
+                default_model.to_string(),
+                res.default_1m,
+                default_model.to_string(),
+            )
         };
         if base_model.is_empty() {
             continue;
@@ -303,28 +307,29 @@ pub fn merge_into_baseline_json(
     let mut base: Value = serde_json::from_str(baseline)
         .with_context(|| format!("baseline is not valid JSON: {baseline:?}"))?;
     let Some(obj) = base.as_object_mut() else {
-        anyhow::bail!(
-            "baseline must be a JSON object, got: {}",
-            type_of(&base)
-        );
+        anyhow::bail!("baseline must be a JSON object, got: {}", type_of(&base));
     };
 
-    set_json_pointer(obj, &paths.base_url, Value::String(provider_base_url.to_string()))?;
+    set_json_pointer(
+        obj,
+        &paths.base_url,
+        Value::String(provider_base_url.to_string()),
+    )?;
     // api_key 路径为 None 时跳过 —— 例: codex/auth 的 OPENAI_API_KEY 是
     // 用户在终端手设的鉴权凭证, 属于基线的一部分, 切 provider 时不该被覆盖。
     if let Some(api_key_path) = &paths.api_key {
-        set_json_pointer(obj, api_key_path, Value::String(provider_api_key.to_string()))?;
+        set_json_pointer(
+            obj,
+            api_key_path,
+            Value::String(provider_api_key.to_string()),
+        )?;
     }
     // 顶层 model 字段 (path = Some 且 resolved_model 非空时才写)。
     // Claude Code paths.model = None, 主模型走下面的 extra_env; 空 model
     // (官方 provider) 时跳过, 不写空串污染基线。
     if !resolved_model.is_empty() {
         if let Some(model_path) = &paths.model {
-            set_json_pointer(
-                obj,
-                model_path,
-                Value::String(resolved_model.to_string()),
-            )?;
+            set_json_pointer(obj, model_path, Value::String(resolved_model.to_string()))?;
         }
     }
     // extra_env: 逐对写入 (pointer, value) —— value 已由调用方 (claude-code
@@ -398,9 +403,12 @@ pub fn merge_into_baseline_toml(
     let alias_table = providers_table
         .entry(paths.model_provider_alias)
         .or_insert_with(|| Item::Table(Table::new()));
-    let alias_table = alias_table
-        .as_table_mut()
-        .with_context(|| format!("model_providers.{} exists but is not a table", paths.model_provider_alias))?;
+    let alias_table = alias_table.as_table_mut().with_context(|| {
+        format!(
+            "model_providers.{} exists but is not a table",
+            paths.model_provider_alias
+        )
+    })?;
 
     // 段内字段: 覆盖 provider 核心字段, 其它键原样保留 (用户手设项不动
     // —— toml_edit 的 `insert` 只替换同名键, 不会动兄弟键)。
@@ -418,10 +426,7 @@ pub fn merge_into_baseline_toml(
         alias_table.insert("wire_api", Item::Value(Value::from("responses")));
     }
     if !alias_table.contains_key("requires_openai_auth") {
-        alias_table.insert(
-            "requires_openai_auth",
-            Item::Value(Value::from(false)),
-        );
+        alias_table.insert("requires_openai_auth", Item::Value(Value::from(false)));
     }
 
     Ok(doc.to_string())
@@ -433,10 +438,7 @@ pub fn merge_into_baseline_toml(
 /// 当前不处理数组下标(没有用到 `/foo/0/bar` 这种 path); path 段非空字符串就
 /// 视为 object key。**纯 JSON Pointer 工具**, 不做语义校验。
 fn set_json_pointer(root: &mut Map<String, Value>, pointer: &str, value: Value) -> Result<()> {
-    let segments: Vec<&str> = pointer
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = pointer.split('/').filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
         anyhow::bail!("empty JSON pointer");
     }
@@ -454,9 +456,7 @@ fn set_json_pointer(root: &mut Map<String, Value>, pointer: &str, value: Value) 
             // provider 字段写入优先级高于"保留现有非 object 值"。
             *entry = Value::Object(Map::new());
         }
-        cursor = entry
-            .as_object_mut()
-            .expect("just ensured object above");
+        cursor = entry.as_object_mut().expect("just ensured object above");
     }
 
     cursor.insert((*last).to_string(), value);

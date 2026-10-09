@@ -11,19 +11,25 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::config::{Paths, RunnerIdentity};
 
 use super::protocol::{
-    RunnerAgentScanPayload, RunnerEnvelope, RunnerHeartbeatPayload, RunnerRegisterPayload, ACK,
-    AGENT_SCAN_RESULT, HEARTBEAT, NACK, PING, PONG, REGISTER, REGISTER_ACK, REGISTER_NACK,
-    SCAN_AGENTS_REQUEST,
+    AgentTaskDispatchPayload, RunnerAgentScanPayload, RunnerEnvelope, RunnerHeartbeatPayload,
+    RunnerRegisterPayload, ACK, AGENT_SCAN_RESULT, HEARTBEAT, NACK, PING, PONG, REGISTER,
+    REGISTER_ACK, REGISTER_NACK, SCAN_AGENTS_REQUEST,
 };
-use super::{agent_scan, signature, sysinfo_collector, HEARTBEAT_INTERVAL};
+use super::{
+    agent_scan, signature, sysinfo_collector, task_executor::TaskExecutor, HEARTBEAT_INTERVAL,
+};
 
 const REGISTER_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -43,6 +49,9 @@ pub async fn run(
 
     let http_client = reqwest::Client::new();
     let ws_endpoint = ws_url(&server_url)?;
+    // 任务执行器跨 WS 重连共享：本地 execution_id 状态与待重传结果保存在
+    // 进程内存中，只有 Runner 进程本身重启才会丢失（已接受的已知局限）。
+    let task_executor = TaskExecutor::new(http_client.clone(), &server_url);
     let mut backoff = INITIAL_BACKOFF;
     // 一次性安装令牌只在"本地从未成功注册过"（没有 runner_id）时才需要携带；
     // 一旦拿到过 runner_id，后续所有重连都走签名校验，不再消耗/需要 token。
@@ -54,7 +63,8 @@ pub async fn run(
             &ws_endpoint,
             &mut identity,
             &http_client,
-            pending_token.take(),
+            &task_executor,
+            &mut pending_token,
         )
         .await
         {
@@ -82,20 +92,40 @@ fn ws_url(server_url: &str) -> anyhow::Result<String> {
     }
 }
 
+async fn connect_websocket(
+    ws_endpoint: String,
+) -> anyhow::Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response)> {
+    tracing::info!(endpoint = %ws_endpoint, "connecting runner websocket");
+    let connection = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async(ws_endpoint.as_str()),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out connecting to {ws_endpoint} after {CONNECT_TIMEOUT:?}"))?;
+    let (ws_stream, response) =
+        connection.with_context(|| format!("connecting to {ws_endpoint}"))?;
+    tracing::info!(endpoint = %ws_endpoint, "runner websocket connected");
+    Ok((ws_stream, response))
+}
+
 async fn run_single_connection(
     paths: &Paths,
     ws_endpoint: &str,
     identity: &mut RunnerIdentity,
     http_client: &reqwest::Client,
-    install_token: Option<String>,
+    task_executor: &TaskExecutor,
+    install_token: &mut Option<String>,
 ) -> anyhow::Result<()> {
-    let (ws_stream, _response) = tokio_tungstenite::connect_async(ws_endpoint)
+    // 建连在本任务中异步进行，本地系统信息/公网 IP 探测可并行完成。
+    let connect_task = tokio::spawn(connect_websocket(ws_endpoint.to_string()));
+    let register_envelope =
+        build_register_envelope(identity, http_client, install_token.clone()).await;
+    let (ws_stream, _response) = connect_task
         .await
-        .with_context(|| format!("connecting to {ws_endpoint}"))?;
+        .context("runner websocket connect task failed")??;
     let (mut ws_write, mut ws_read) = ws_stream.split();
 
     // ---- Register 握手 ----
-    let register_envelope = build_register_envelope(identity, http_client, install_token).await;
     let register_msg_id = register_envelope.msg_id.clone();
     ws_write
         .send(Message::Text(register_envelope.to_json()?))
@@ -147,7 +177,9 @@ async fn run_single_connection(
     super::identity::persist_registration(paths, &runner_id, &runner_secret)
         .context("persisting runner registration")?;
     identity.runner_id = Some(runner_id.clone());
-    identity.runner_secret = Some(runner_secret);
+    identity.runner_secret = Some(runner_secret.clone());
+    task_executor.set_identity(&runner_id, &runner_secret).await;
+    *install_token = None;
     tracing::info!(runner_id = %runner_id, msg_id = %register_msg_id, "runner registered");
 
     // ---- 主循环：心跳 + 下行指令 + 后台扫描结果回传 ----
@@ -177,7 +209,7 @@ async fn run_single_connection(
             incoming = ws_read.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_incoming(&text, identity, &outbound_tx, &mut ws_write).await?;
+                        handle_incoming(&text, identity, &outbound_tx, task_executor, &mut ws_write).await?;
                     }
                     Some(Ok(Message::Ping(bytes))) => {
                         let _ = ws_write.send(Message::Pong(bytes)).await;
@@ -197,6 +229,7 @@ async fn handle_incoming(
     text: &str,
     identity: &RunnerIdentity,
     outbound_tx: &mpsc::UnboundedSender<Message>,
+    task_executor: &TaskExecutor,
     ws_write: &mut (impl SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
 ) -> anyhow::Result<()> {
     let Ok(envelope) = RunnerEnvelope::from_json(text) else {
@@ -212,6 +245,21 @@ async fn handle_incoming(
         }
         SCAN_AGENTS_REQUEST => {
             spawn_scan(outbound_tx.clone(), identity.clone());
+        }
+        super::protocol::AGENT_TASK_DISPATCH => {
+            match envelope
+                .payload
+                .as_ref()
+                .map(|value| serde_json::from_value::<AgentTaskDispatchPayload>(value.clone()))
+            {
+                Some(Ok(payload)) => task_executor.handle_dispatch(payload),
+                _ => {
+                    tracing::warn!(
+                        msg_id = %envelope.msg_id,
+                        "AgentTaskDispatch payload missing or invalid"
+                    );
+                }
+            }
         }
         ACK => {
             tracing::trace!(ref_msg_id = ?envelope.ref_msg_id, "server acknowledged a message");

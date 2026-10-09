@@ -25,7 +25,6 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
 use crate::action::{ActionRunManager, ActionRunRequest};
-use anyhow::Context;
 use crate::command::{run_defined_command, RunRequest};
 use crate::config::{
     self, ActionType, AppConfig, AppSettings, CommandDefinition, ParserDefinition, Paths,
@@ -35,6 +34,7 @@ use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::probe::{IngestProbeEventRequest, ProbeEventManager};
 use crate::session::{CreateSessionRequest, SendCommandRequest, SessionManager, SetEnvRequest};
 use crate::term_grid::TermGridLinkSummary;
+use anyhow::Context;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 
@@ -364,8 +364,10 @@ impl AppState {
             pm2.clone(),
         );
         ports.spawn_probe_loop(port_probe_interval);
-        let intranet_tunnels =
-            crate::tools::intranet_tunnel::IntranetTunnelManager::new(Arc::clone(&config_lock), db.clone());
+        let intranet_tunnels = crate::tools::intranet_tunnel::IntranetTunnelManager::new(
+            Arc::clone(&config_lock),
+            db.clone(),
+        );
         Ok(Self {
             inner: Arc::new(AppStateInner {
                 paths,
@@ -1190,8 +1192,7 @@ async fn list_port_tunnels(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<crate::db::PortTunnel>>, ApiError> {
     let db = state.inner.db.clone();
-    let entries =
-        tokio::task::spawn_blocking(move || db.list_all_port_tunnels()).await??;
+    let entries = tokio::task::spawn_blocking(move || db.list_all_port_tunnels()).await??;
     Ok(Json(entries))
 }
 
@@ -1226,7 +1227,13 @@ async fn set_port_tunnel(
     let info = state
         .inner
         .ports
-        .set_tunnel_wait(&target_kind, &target_id, port, req.subdomain, req.auto_start)
+        .set_tunnel_wait(
+            &target_kind,
+            &target_id,
+            port,
+            req.subdomain,
+            req.auto_start,
+        )
         .await?;
     // lt 未安装 / spawn 失败 / 超时：回 4xx 让前端 toast 出明确原因（含安装指引）。
     if info.status == crate::tunnel::TunnelStatus::Error {
@@ -2111,9 +2118,7 @@ async fn verify_user(
                 Some(uname) => (Some(id.to_string()), uname),
                 None => match req.username.as_deref() {
                     Some(user) => (None, user.to_string()),
-                    None => {
-                        return Err(ApiError::not_found("credential not found"))
-                    }
+                    None => return Err(ApiError::not_found("credential not found")),
                 },
             }
         }
@@ -2459,7 +2464,11 @@ async fn stop_intranet_tunnel(
 
     match row.source.as_str() {
         "manual" => {
-            state.inner.intranet_tunnels.stop_manual(&row.binding_key).await?;
+            state
+                .inner
+                .intranet_tunnels
+                .stop_manual(&row.binding_key)
+                .await?;
         }
         "action" | "pm2" => {
             let target_kind = row
@@ -2506,7 +2515,11 @@ async fn delete_intranet_tunnel(
     ) {
         match row.source.as_str() {
             "manual" => {
-                state.inner.intranet_tunnels.stop_manual(&row.binding_key).await?;
+                state
+                    .inner
+                    .intranet_tunnels
+                    .stop_manual(&row.binding_key)
+                    .await?;
             }
             "action" | "pm2" => {
                 if let (Some(target_kind), Some(target_id)) =

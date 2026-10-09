@@ -821,9 +821,10 @@ impl Database {
         // `pragma table_info` 已经确认列不存在, ALTER 必然成功; 但 SQLite
         // 老版本(< 3.35)不支持 ALTER TABLE ADD COLUMN 时仍可能报错, 走
         // warning 兜底 (与 `drop_runs_legacy_log_columns` 同模式).
-        if let Err(err) =
-            conn.execute("alter table ap_config_backups add column target_user text", [])
-        {
+        if let Err(err) = conn.execute(
+            "alter table ap_config_backups add column target_user text",
+            [],
+        ) {
             tracing::warn!(
                 error = %err,
                 "ALTER TABLE ap_config_backups ADD COLUMN target_user failed; \
@@ -833,11 +834,23 @@ impl Database {
         Ok(())
     }
 
-    fn ensure_ap_backup_column(&self, conn: &Connection, name: &str, definition: &str) -> anyhow::Result<()> {
+    fn ensure_ap_backup_column(
+        &self,
+        conn: &Connection,
+        name: &str,
+        definition: &str,
+    ) -> anyhow::Result<()> {
         let exists: bool = conn.query_row(
             "select count(*) > 0 from pragma_table_info(\'ap_config_backups\') where name = ?1",
-            [name], |r| r.get(0))?;
-        if !exists { conn.execute(&format!("alter table ap_config_backups add column {name} {definition}"), [])?; }
+            [name],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            conn.execute(
+                &format!("alter table ap_config_backups add column {name} {definition}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -853,9 +866,10 @@ impl Database {
                 return Ok(());
             }
         }
-        if let Err(err) =
-            conn.execute("alter table ap_installations add column prev_version text", [])
-        {
+        if let Err(err) = conn.execute(
+            "alter table ap_installations add column prev_version text",
+            [],
+        ) {
             tracing::warn!(
                 error = %err,
                 "ALTER TABLE ap_installations ADD COLUMN prev_version failed; \
@@ -868,7 +882,10 @@ impl Database {
     /// 多协议支持：给 `ap_providers` 加 `supported_protocols` 列. 老行被
     /// default `'["openai"]'` 回填（等价于原本仅支持单协议）。读时仍由
     /// `map_provider` 在 JSON 解析失败时回退到 `protocol` 单值列。
-    fn ensure_ap_providers_supported_protocols_column(&self, conn: &Connection) -> anyhow::Result<()> {
+    fn ensure_ap_providers_supported_protocols_column(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<()> {
         let mut stmt = conn.prepare("pragma table_info(ap_providers)")?;
         let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
         for column in columns {
@@ -950,10 +967,7 @@ impl Database {
     /// Claude Code 会剥掉并加 `anthropic-beta: context-1m-2025-08-07` 头)。
     /// 老库回填 0 = 不启用, 与历史「不写 1M」行为一致。失败仅 warn:缺列时
     /// 绑定读取按 false 处理, 不阻断 Database::open。
-    fn ensure_ap_bindings_default_model_1m_column(
-        &self,
-        conn: &Connection,
-    ) -> anyhow::Result<()> {
+    fn ensure_ap_bindings_default_model_1m_column(&self, conn: &Connection) -> anyhow::Result<()> {
         let mut stmt = conn.prepare("pragma table_info(ap_agent_provider_bindings)")?;
         let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
         for column in columns {
@@ -1013,14 +1027,14 @@ impl Database {
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
-        let has: std::collections::HashSet<&str> =
-            columns.iter().map(|s| s.as_str()).collect();
+        let has: std::collections::HashSet<&str> = columns.iter().map(|s| s.as_str()).collect();
 
         // 本地安装版本：定时器跑 `binary --version` 探测得到。NULL = 未安装或探测失败。
         if !has.contains("installed_version") {
-            if let Err(err) =
-                conn.execute("alter table ap_agents add column installed_version text", [])
-            {
+            if let Err(err) = conn.execute(
+                "alter table ap_agents add column installed_version text",
+                [],
+            ) {
                 tracing::warn!(
                     error = %err,
                     "ALTER TABLE ap_agents ADD COLUMN installed_version failed; \

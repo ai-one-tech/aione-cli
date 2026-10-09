@@ -60,9 +60,7 @@ impl PortScan {
 
     #[cfg(target_os = "linux")]
     fn collect_linux() -> Self {
-        let output = std::process::Command::new("ss")
-            .args(["-ltnpH"])
-            .output();
+        let output = std::process::Command::new("ss").args(["-ltnpH"]).output();
         let stdout = match output {
             Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
             Ok(out) => {
@@ -180,8 +178,7 @@ mod tests {
 
     #[test]
     fn parses_ipv4_line() {
-        let line =
-            r#"LISTEN 0 511 0.0.0.0:3111 0.0.0.0:* users:(("node",pid=12345,fd=20))"#;
+        let line = r#"LISTEN 0 511 0.0.0.0:3111 0.0.0.0:* users:(("node",pid=12345,fd=20))"#;
         let (port, pids) = parse_ss_line(line).unwrap();
         assert_eq!(port, 3111);
         assert_eq!(pids, vec![12345]);

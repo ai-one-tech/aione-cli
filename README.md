@@ -181,6 +181,34 @@ cargo run -- serve --host 127.0.0.1 --port 37891 --auth-token
 http://127.0.0.1:37891
 ```
 
+### Runner 本地调试
+
+`serve` 子命令已经把 Web/API 服务和 Runner 客户端合并为同一个进程：只要额外传入 `--runner-workspace-id` / `--runner-server-url`，这一个进程就会同时提供 API/Web 服务，并在后台跑一份 Runner 客户端连接 aione-monihub 上报本机信息；不传这两个参数时 `serve` 行为和以前完全一样（纯 API/Web 服务）。
+
+```bash
+npm run dev:runner
+```
+
+该脚本已内置 `--runner-workspace-id 870968332413911040` 和 `--runner-server-url https://aione-monihub.d.cloudfame.com`。首次注册时追加一次性安装令牌；已注册机器重连不要传 `--runner-token`：
+
+```bash
+npm run dev:runner -- --runner-token <install-token>
+```
+
+### 本地联合调试
+
+`npm run dev:local` 同样只起一个进程，默认连的是本地 aione-monihub（`http://127.0.0.1:20001`）：
+
+```bash
+npm run dev:local
+```
+
+首次注册时通过环境变量传入一次性安装令牌；已注册机器重连不要设置该变量：
+
+```bash
+MONIHUB_RUNNER_TOKEN=<install-token> npm run dev:local
+```
+
 ### 前端开发模式
 
 如需单独运行 Web 开发服务器：

@@ -19,14 +19,8 @@ use std::time::Duration;
 pub fn router() -> Router<AppState> {
     Router::new()
         // agents
-        .route(
-            "/api/agent-provider/agents",
-            get(list_agents),
-        )
-        .route(
-            "/api/agent-provider/agents/refresh",
-            post(refresh_agents),
-        )
+        .route("/api/agent-provider/agents", get(list_agents))
+        .route("/api/agent-provider/agents/refresh", post(refresh_agents))
         .route(
             "/api/agent-provider/agents/:id/configs",
             get(list_agent_configs),
@@ -99,9 +93,18 @@ pub fn router() -> Router<AppState> {
             post(test_provider),
         )
         // backups
-        .route("/api/agent-provider/backups", get(list_backups).post(create_manual_backup))
-        .route("/api/agent-provider/backup-operations", get(list_backup_operations))
-        .route("/api/agent-provider/backup-operations/:id/backups", get(list_operation_backups))
+        .route(
+            "/api/agent-provider/backups",
+            get(list_backups).post(create_manual_backup),
+        )
+        .route(
+            "/api/agent-provider/backup-operations",
+            get(list_backup_operations),
+        )
+        .route(
+            "/api/agent-provider/backup-operations/:id/backups",
+            get(list_operation_backups),
+        )
         .route(
             "/api/agent-provider/backup-users",
             get(list_backup_target_users),
@@ -145,7 +148,14 @@ async fn refresh_agents(State(s): State<AppState>) -> Json<serde_json::Value> {
         // 立即扫一遍 4 个 builtin agent 的本地 + 远端版本写回 DB —— 与
         // scheduler 每小时一次的工作相同，但这里是手动触发。失败仅 warn
         // （内部对单 agent 失败有兜底），不影响响应。
-        let registry_url = s.inner.config.read().await.settings.npm_registry_url.clone();
+        let registry_url = s
+            .inner
+            .config
+            .read()
+            .await
+            .settings
+            .npm_registry_url
+            .clone();
         let github_token = s.inner.config.read().await.settings.github_token.clone();
         let _ = agent_provider::agents::scan_and_persist_agent_versions(
             db,
@@ -325,10 +335,7 @@ async fn apply_multi_binding(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<agent_provider::multi_user_apply::MultiApplyRequest>,
-) -> Result<
-    Json<agent_provider::multi_user_apply::MultiApplyResult>,
-    axum::http::StatusCode,
-> {
+) -> Result<Json<agent_provider::multi_user_apply::MultiApplyResult>, axum::http::StatusCode> {
     agent_provider::multi_user_apply::apply_for_users(&s.inner.db, &id, req)
         .map(Json)
         .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
@@ -409,7 +416,10 @@ async fn delete_provider(
     // 这里用 400 + 明确 error message 兜住, 让前端在「不允许删除」时给个友好提示.
     let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
-    if matches!(provider.kind, agent_provider::providers::ProviderKind::Official) {
+    if matches!(
+        provider.kind,
+        agent_provider::providers::ProviderKind::Official
+    ) {
         return Err(axum::http::StatusCode::BAD_REQUEST);
     }
     agent_provider::providers::delete_provider(&s.inner.db, &id)
@@ -430,8 +440,12 @@ async fn fetch_provider_models(
     ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
         (code, Json(json!({"error": msg})))
     }
-    let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
-        .map_err(|_| err(axum::http::StatusCode::NOT_FOUND, format!("provider {id} 不存在")))?;
+    let provider = agent_provider::providers::get_provider(&s.inner.db, &id).map_err(|_| {
+        err(
+            axum::http::StatusCode::NOT_FOUND,
+            format!("provider {id} 不存在"),
+        )
+    })?;
     // 官方 provider 缺省 base_url/api_key 为空串, 没有真上游可拉 —— 直接 400.
     // 用户在 UI 编辑过 base_url/api_key 后, 应允许 fetch (用户自配的"官方预设").
     if provider.api_key.trim().is_empty() && provider.base_url.trim().is_empty() {
@@ -532,10 +546,7 @@ async fn add_provider_model(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<AddProviderModelRequest>,
-) -> Result<
-    Json<agent_provider::provider_models::ProviderModel>,
-    axum::http::StatusCode,
-> {
+) -> Result<Json<agent_provider::provider_models::ProviderModel>, axum::http::StatusCode> {
     let provider = agent_provider::providers::get_provider(&s.inner.db, &id)
         .map_err(|_| axum::http::StatusCode::NOT_FOUND)?;
     // 官方 provider 缺省 base_url/api_key 为空串, 没真上游 —— 400.
@@ -548,7 +559,11 @@ async fn add_provider_model(
         return Err(axum::http::StatusCode::BAD_REQUEST);
     }
     // label / owned_by: trim 后空串归一为 None, 落库更干净.
-    let label = req.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let label = req
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let owned_by = req
         .owned_by
         .as_deref()
@@ -556,7 +571,12 @@ async fn add_provider_model(
         .filter(|s| !s.is_empty());
     // 协议解析优先级: 显式 protocol > 启发式 (claude→anthropic, gemini→gemini,
     // 其他→openai). 与 set_provider_model_enabled handler 保持一致.
-    let protocol = match req.protocol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let protocol = match req
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(s) => agent_provider::providers::Protocol::parse(s)
             .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?,
         None => agent_provider::provider_models::infer_protocol_from_model_id(model_id),
@@ -670,23 +690,38 @@ async fn test_provider(
     }
     // list + chat 双检改由 rig 处理，鉴权头 / URL 拼接 / 响应解析都由
     // rig 内部根据 protocol 分支走对应 provider 实现。
-    let report =
-        agent_provider::rig_provider::run_check(&provider, &protocol, &m.model_id).await;
+    let report = agent_provider::rig_provider::run_check(&provider, &protocol, &m.model_id).await;
     Ok(Json(report))
 }
 
 // ---------------- backups ----------------
 
-async fn list_operation_backups(State(s): State<AppState>, Path(id): Path<String>) -> Json<serde_json::Value> {
-    Json(json!(agent_provider::backups::list_operation_backups(&s.inner.db, &id).unwrap_or_default()))
+async fn list_operation_backups(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Json<serde_json::Value> {
+    Json(json!(agent_provider::backups::list_operation_backups(
+        &s.inner.db,
+        &id
+    )
+    .unwrap_or_default()))
 }
 
 async fn create_manual_backup(
     State(s): State<AppState>,
 ) -> Result<Json<agent_provider::backups::ManualBackupResult>, axum::http::StatusCode> {
-    let usernames: Vec<String> = s.inner.credentials.read().await
+    let usernames: Vec<String> = s
+        .inner
+        .credentials
+        .read()
+        .await
         .as_ref()
-        .map(|file| file.credentials.iter().map(|c| c.username.clone()).collect())
+        .map(|file| {
+            file.credentials
+                .iter()
+                .map(|c| c.username.clone())
+                .collect()
+        })
         .unwrap_or_default();
     if usernames.is_empty() {
         return Err(axum::http::StatusCode::PRECONDITION_FAILED);
@@ -705,9 +740,13 @@ async fn list_backup_operations(
 ) -> Json<serde_json::Value> {
     let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50);
     let offset = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
-    Json(json!(agent_provider::backups::list_operations(&s.inner.db, limit, offset).unwrap_or_default()))
+    Json(json!(agent_provider::backups::list_operations(
+        &s.inner.db,
+        limit,
+        offset
+    )
+    .unwrap_or_default()))
 }
-
 
 async fn list_backups(
     State(s): State<AppState>,
@@ -784,15 +823,19 @@ async fn restore_backup(
         let p = std::path::Path::new(&path);
         if b.file_state == "absent" {
             if p.exists() {
-                std::fs::remove_file(p).map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+                std::fs::remove_file(p)
+                    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
             }
         } else {
             if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent).map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
             }
-            let format = agent_provider::configs::ConfigFormat::parse(&b.format).map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+            let format = agent_provider::configs::ConfigFormat::parse(&b.format)
+                .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
             let payload = agent_provider::configs::sanitize_content_for_disk(&format, &b.content);
-            std::fs::write(p, payload).map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+            std::fs::write(p, payload)
+                .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
         }
         // 多用户快照不应覆盖全局配置基线；单用户快照仍同步 DB，保持旧行为。
         if b.target_user.is_none() {
@@ -806,9 +849,12 @@ async fn restore_backup(
                     expected_version: None,
                 },
                 false,
-            ).map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+            )
+            .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
         }
-        return Ok(Json(json!({"ok": true, "restored_path": path, "target_user": b.target_user})));
+        return Ok(Json(
+            json!({"ok": true, "restored_path": path, "target_user": b.target_user}),
+        ));
     }
 
     let cfg = agent_provider::configs::upsert_config(

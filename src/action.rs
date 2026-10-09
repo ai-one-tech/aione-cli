@@ -1087,8 +1087,8 @@ impl ActionRunManager {
             // `active_by_action[action_id]` 还指向旧 run_id、旧 run 的 status
             // 还是 Running——直接返回旧 snapshot，看起来"restart 没启动新
             // run"。超时窗口 = SIGTERM grace + 2s 兜底，应对子进程不响应。
-            let wait_budget = crate::process::DEFAULT_STOP_GRACE
-                + std::time::Duration::from_secs(2);
+            let wait_budget =
+                crate::process::DEFAULT_STOP_GRACE + std::time::Duration::from_secs(2);
             if tokio::time::timeout(wait_budget, run.stop_done.notified())
                 .await
                 .is_err()
@@ -1364,11 +1364,15 @@ fn spawn_tail_reader(
     path: PathBuf,
 ) -> (tokio::task::JoinHandle<()>, oneshot::Sender<()>) {
     let (stop_tx, stop_rx) = oneshot::channel();
-    let handle = crate::log_tail::spawn_tail(path, move |line: String| {
-        let run = Arc::clone(&run);
-        let manager = manager.clone();
-        async move { handle_log_line(&run, &manager, stream, line).await }
-    }, stop_rx);
+    let handle = crate::log_tail::spawn_tail(
+        path,
+        move |line: String| {
+            let run = Arc::clone(&run);
+            let manager = manager.clone();
+            async move { handle_log_line(&run, &manager, stream, line).await }
+        },
+        stop_rx,
+    );
     (handle, stop_tx)
 }
 
@@ -1516,10 +1520,28 @@ fn spawn_reattach_watcher(
         // run_log_chunks.
         let stdout_log = stdout_log_path(&log_file);
         let stderr_log = stderr_log_path(&log_file);
-        let stdout_offset = tokio::fs::metadata(&stdout_log).await.map(|m| m.len()).unwrap_or(0);
-        let stderr_offset = tokio::fs::metadata(&stderr_log).await.map(|m| m.len()).unwrap_or(0);
-        tail_tasks.push(spawn_tail_reader_from_offset(Arc::clone(&run), manager.clone(), "stdout", stdout_log, stdout_offset));
-        tail_tasks.push(spawn_tail_reader_from_offset(Arc::clone(&run), manager.clone(), "stderr", stderr_log, stderr_offset));
+        let stdout_offset = tokio::fs::metadata(&stdout_log)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let stderr_offset = tokio::fs::metadata(&stderr_log)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        tail_tasks.push(spawn_tail_reader_from_offset(
+            Arc::clone(&run),
+            manager.clone(),
+            "stdout",
+            stdout_log,
+            stdout_offset,
+        ));
+        tail_tasks.push(spawn_tail_reader_from_offset(
+            Arc::clone(&run),
+            manager.clone(),
+            "stderr",
+            stderr_log,
+            stderr_offset,
+        ));
 
         let poll_interval = std::time::Duration::from_millis(250);
         loop {

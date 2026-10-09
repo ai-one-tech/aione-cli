@@ -16,10 +16,10 @@ const WINDOWS_TASK_NAME: &str = "Aione CLI";
 
 /// 服务安装时要跑的具体命令行。本仓库只维护**一个**系统服务单元
 /// （Linux `aione-cli.service` / Windows "Aione CLI"），`install()` 把这个
-/// 单元的 `ExecStart` 指向 `Serve` 或 `Runner` 变体对应的子命令——同一台
-/// 机器上两者是互斥的部署形态（要么是 Web UI/API 服务端，要么是
-/// aione-monihub 的 Runner 客户端），这与现有"单服务单元"的基础设施保持
-/// 一致，不引入第二个并行的服务单元。
+/// 单元的 `ExecStart` 永远指向 `serve` 子命令——Web UI/API 服务端和
+/// aione-monihub 的 Runner 客户端合并为同一个进程：`runner_workspace_id` /
+/// `runner_server_url` 非空时，`serve` 在提供 API/Web 服务的同时额外跑一份
+/// Runner 客户端后台任务，不再是两个互斥的部署形态。
 #[derive(Debug, Clone)]
 pub enum ServiceCommand {
     Serve {
@@ -28,16 +28,14 @@ pub enum ServiceCommand {
         config: Option<PathBuf>,
         database: Option<PathBuf>,
         auth_token: Option<String>,
-    },
-    /// 对应 `aione-cli runner start`。`token` 只在首次安装到一台全新机器时
-    /// 需要（一次性安装令牌，用完即失效，重放也会被服务端拒绝，与现有
-    /// `Serve` 变体里 `auth_token` 同样以明文参数形式出现在服务单元文件中
-    /// 的做法一致，不在此另起新的密钥处理方式）。
-    Runner {
-        workspace_id: String,
-        server_url: String,
-        token: Option<String>,
-        config: Option<PathBuf>,
+        /// aione-monihub workspace ID。`None` 时 `serve` 纯跑 API/Web 服务，
+        /// 不启动 Runner 客户端。
+        runner_workspace_id: Option<String>,
+        runner_server_url: Option<String>,
+        /// 一次性安装令牌。只有本机从未成功注册过时才需要（用完即失效，
+        /// 重放也会被服务端拒绝，与 `auth_token` 同样以明文参数形式出现在
+        /// 服务单元文件中的做法一致，不在此另起新的密钥处理方式）。
+        runner_token: Option<String>,
     },
 }
 
@@ -139,6 +137,9 @@ fn command_args(options: &ServiceInstallOptions) -> Vec<OsString> {
             config,
             database,
             auth_token,
+            runner_workspace_id,
+            runner_server_url,
+            runner_token,
         } => {
             let mut args = vec![
                 OsString::from("serve"),
@@ -159,29 +160,17 @@ fn command_args(options: &ServiceInstallOptions) -> Vec<OsString> {
                 args.push(OsString::from("--auth-token"));
                 args.push(OsString::from(auth_token));
             }
-            args
-        }
-        ServiceCommand::Runner {
-            workspace_id,
-            server_url,
-            token,
-            config,
-        } => {
-            let mut args = vec![
-                OsString::from("runner"),
-                OsString::from("start"),
-                OsString::from("--workspace-id"),
-                OsString::from(workspace_id),
-                OsString::from("--server-url"),
-                OsString::from(server_url),
-            ];
-            if let Some(token) = token {
-                args.push(OsString::from("--token"));
-                args.push(OsString::from(token));
+            if let Some(runner_workspace_id) = runner_workspace_id {
+                args.push(OsString::from("--runner-workspace-id"));
+                args.push(OsString::from(runner_workspace_id));
             }
-            if let Some(config) = config {
-                args.push(OsString::from("--config"));
-                args.push(config.as_os_str().to_os_string());
+            if let Some(runner_server_url) = runner_server_url {
+                args.push(OsString::from("--runner-server-url"));
+                args.push(OsString::from(runner_server_url));
+            }
+            if let Some(runner_token) = runner_token {
+                args.push(OsString::from("--runner-token"));
+                args.push(OsString::from(runner_token));
             }
             args
         }

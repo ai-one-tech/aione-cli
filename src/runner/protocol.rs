@@ -17,6 +17,9 @@ pub const REGISTER_NACK: &str = "RegisterNack";
 pub const HEARTBEAT: &str = "Heartbeat";
 pub const AGENT_SCAN_RESULT: &str = "AgentScanResult";
 pub const SCAN_AGENTS_REQUEST: &str = "ScanAgentsRequest";
+/// 服务端 → Runner 下行指令：下发一次智能体任务执行。
+/// 首次下发与超时重试下发使用完全相同的消息结构与字段。
+pub const AGENT_TASK_DISPATCH: &str = "AgentTaskDispatch";
 pub const PING: &str = "Ping";
 pub const PONG: &str = "Pong";
 pub const ACK: &str = "Ack";
@@ -54,6 +57,14 @@ impl RunnerEnvelope {
     pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(text)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTaskDispatchPayload {
+    pub execution_id: String,
+    pub cli_provider: String,
+    pub resolved_prompt: String,
+    pub idle_timeout_seconds: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -168,6 +179,22 @@ mod tests {
             envelope_hmac_signing_string("msg-1", &timestamp),
             "msg-1|2026-10-08T10:00:00+00:00"
         );
+    }
+
+    #[test]
+    fn agent_task_dispatch_payload_round_trips() {
+        let payload = AgentTaskDispatchPayload {
+            execution_id: "exec-1".to_string(),
+            cli_provider: "codex".to_string(),
+            resolved_prompt: "请完成任务".to_string(),
+            idle_timeout_seconds: 300,
+        };
+        let value = serde_json::to_value(&payload).expect("serialize");
+        let parsed: AgentTaskDispatchPayload = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(parsed.execution_id, "exec-1");
+        assert_eq!(parsed.cli_provider, "codex");
+        assert_eq!(parsed.resolved_prompt, "请完成任务");
+        assert_eq!(parsed.idle_timeout_seconds, 300);
     }
 
     #[test]

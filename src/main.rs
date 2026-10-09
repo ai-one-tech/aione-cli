@@ -77,6 +77,19 @@ enum Commands {
         /// config value (defaulting to 4) is used.
         #[arg(long)]
         workers: Option<u32>,
+        /// aione-monihub workspace ID。传了这个参数后，本进程会在提供
+        /// API/Web 服务的同时，额外跑一份 Runner 客户端（同进程内的后台
+        /// 任务）连接 aione-monihub 并上报本机信息。
+        #[arg(long)]
+        runner_workspace_id: Option<String>,
+        /// aione-monihub 服务端地址，例如 https://monihub.example.com。
+        /// 必须与 `--runner-workspace-id` 一起传才会生效。
+        #[arg(long)]
+        runner_server_url: Option<String>,
+        /// 一次性安装令牌。只有本机从未成功注册过时才需要；已注册过的机器
+        /// 重连不需要传（忽略多余的 token）。
+        #[arg(long)]
+        runner_token: Option<String>,
     },
     /// Install and enable the local service for the current operating system.
     Install {
@@ -100,6 +113,17 @@ enum Commands {
             default_missing_value = GENERATE_AUTH_TOKEN
         )]
         auth_token: Option<String>,
+        /// aione-monihub workspace ID。传了这个参数后，安装出来的系统服务
+        /// 在提供 API/Web 服务的同时，也会跑 Runner 客户端上报本机信息。
+        #[arg(long)]
+        runner_workspace_id: Option<String>,
+        /// aione-monihub 服务端地址。必须与 `--runner-workspace-id` 一起传
+        /// 才会生效。
+        #[arg(long)]
+        runner_server_url: Option<String>,
+        /// 一次性安装令牌；全新机器首次安装 Runner 身份时必填。
+        #[arg(long)]
+        runner_token: Option<String>,
         /// Install完成后立即启动服务（等价于 install 之后再跑一次 start）。
         #[arg(long)]
         start: bool,
@@ -130,38 +154,6 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum RunnerCommands {
-    /// 把本机安装为 Runner 常驻系统服务（Linux systemd --user / Windows
-    /// 服务），安装完成后服务进程即等价于常驻运行 `runner start`。
-    Install {
-        #[arg(long)]
-        workspace_id: String,
-        #[arg(long)]
-        server_url: String,
-        /// 一次性安装令牌；全新机器首次安装必填。
-        #[arg(long)]
-        token: Option<String>,
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// 安装完成后立即启动服务。
-        #[arg(long)]
-        start: bool,
-    },
-    /// 常驻运行 Runner 客户端（阻塞，直到进程被终止）。
-    Start {
-        /// aione-monihub workspace ID，必须与本机已持久化的 workspace 一致。
-        #[arg(long)]
-        workspace_id: String,
-        /// aione-monihub 服务端地址，例如 https://monihub.example.com。
-        #[arg(long)]
-        server_url: String,
-        /// 一次性安装令牌。只有本机从未成功注册过时才需要；已注册过的机器
-        /// 重连不需要传（忽略多余的 token）。
-        #[arg(long)]
-        token: Option<String>,
-        /// Override the YAML command configuration path.
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
     /// 检测并安装 GitHub Releases 上的新版本（停服务→替换二进制→启动）。
     Upgrade {
         /// 可选 GitHub token，提高匿名速率限制。
@@ -229,8 +221,22 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
             database,
             auth_token,
             workers,
+            runner_workspace_id,
+            runner_server_url,
+            runner_token,
         } => {
-            serve(host, port, config, database, auth_token, workers).await?;
+            serve(
+                host,
+                port,
+                config,
+                database,
+                auth_token,
+                workers,
+                runner_workspace_id,
+                runner_server_url,
+                runner_token,
+            )
+            .await?;
         }
         Commands::Install {
             host,
@@ -238,6 +244,9 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
             config,
             database,
             auth_token,
+            runner_workspace_id,
+            runner_server_url,
+            runner_token,
             start,
         } => {
             let auth_token = resolve_auth_token(auth_token);
@@ -249,6 +258,12 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                 );
                 println!("api auth: Authorization: Bearer {token}");
             }
+            if let Some(workspace_id) = &runner_workspace_id {
+                runner::identity::precheck_workspace(
+                    &config::Paths::resolve(config.clone(), None)?,
+                    workspace_id,
+                )?;
+            }
             service::install(service::ServiceInstallOptions {
                 command: service::ServiceCommand::Serve {
                     host,
@@ -256,6 +271,9 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                     config,
                     database,
                     auth_token,
+                    runner_workspace_id,
+                    runner_server_url,
+                    runner_token,
                 },
             })?;
             if start {
@@ -291,38 +309,6 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
             println!("service_env: {}", service::service_env_path()?.display());
         }
         Commands::Runner { command } => match command {
-            RunnerCommands::Install {
-                workspace_id,
-                server_url,
-                token,
-                config,
-                start,
-            } => {
-                runner::identity::precheck_workspace(
-                    &config::Paths::resolve(config.clone(), None)?,
-                    &workspace_id,
-                )?;
-                service::install(service::ServiceInstallOptions {
-                    command: service::ServiceCommand::Runner {
-                        workspace_id,
-                        server_url,
-                        token,
-                        config,
-                    },
-                })?;
-                if start {
-                    service::start()?;
-                }
-            }
-            RunnerCommands::Start {
-                workspace_id,
-                server_url,
-                token,
-                config,
-            } => {
-                let paths = config::Paths::resolve(config, None)?;
-                runner::client::run(paths, workspace_id, server_url, token).await?;
-            }
             RunnerCommands::Upgrade { github_token } => {
                 runner::upgrade::run(github_token.as_deref()).await?;
             }
@@ -339,6 +325,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     host: String,
     port: u16,
@@ -346,6 +333,9 @@ async fn serve(
     database: Option<PathBuf>,
     auth_token: Option<String>,
     workers_override: Option<u32>,
+    runner_workspace_id: Option<String>,
+    runner_server_url: Option<String>,
+    runner_token: Option<String>,
 ) -> anyhow::Result<()> {
     config::ensure_home_layout(config.as_deref()).context("initializing ~/.aione-cli")?;
     if let Some(env_path) = service::load_synced_environment()? {
@@ -372,6 +362,27 @@ async fn serve(
         "aione-cli workers: {} (from {})",
         workers_value, workers_source
     );
+    // Runner 客户端只在"master"里起一份：workers==1 时当前进程本身就是
+    // master；workers>1 时 master 不走下面的 HTTP serving 代码（见下方
+    // `run_master` 分支），但在那之前会先 spawn 这个后台任务。worker 子
+    // 进程由 `run_master` 用固定参数拉起，那组参数里天然不带
+    // `--runner-*`，所以子进程解析出来的这三个值必然是 `None`，不会重复
+    // 起 Runner。
+    if !is_child {
+        if let (Some(workspace_id), Some(server_url)) =
+            (runner_workspace_id.clone(), runner_server_url.clone())
+        {
+            let runner_paths = config::Paths::resolve(config.clone(), None)?;
+            let token = runner_token.clone();
+            tokio::spawn(async move {
+                if let Err(err) =
+                    runner::client::run(runner_paths, workspace_id, server_url, token).await
+                {
+                    tracing::error!(error = %err, "runner client exited with error");
+                }
+            });
+        }
+    }
     if workers_value > 1 && !is_child {
         return run_master(
             host,
@@ -411,8 +422,22 @@ async fn serve(
         // 写回 ap_agents 的 5 个版本相关列（installed_version / latest_version /
         // latest_version_checked_at / latest_version_error / upgrade_available）。
         // 失败仅 warn 不阻断；单条 agent 失败由内部循环兜底，不影响其他三条。
-        let registry_url = state.inner.config.read().await.settings.npm_registry_url.clone();
-        let github_token = state.inner.config.read().await.settings.github_token.clone();
+        let registry_url = state
+            .inner
+            .config
+            .read()
+            .await
+            .settings
+            .npm_registry_url
+            .clone();
+        let github_token = state
+            .inner
+            .config
+            .read()
+            .await
+            .settings
+            .github_token
+            .clone();
         crate::agent_provider::scheduler::spawn_agent_version_scan_loop(
             db,
             registry_url,

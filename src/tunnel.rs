@@ -184,11 +184,7 @@ impl PortManager {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let db = self.db.clone();
-        let (k, i, s) = (
-            target_kind.to_string(),
-            target_id.to_string(),
-            sub.clone(),
-        );
+        let (k, i, s) = (target_kind.to_string(), target_id.to_string(), sub.clone());
         tokio::task::spawn_blocking(move || {
             db.upsert_port_tunnel(&k, &i, port, s.as_deref(), auto_start)
         })
@@ -290,9 +286,7 @@ impl PortManager {
                     subdomain: sub,
                     url: None,
                     status: TunnelStatus::Error,
-                    error: Some(
-                        "等待分配动态域名超时，请稍后在端口列表查看隧道状态".to_string(),
-                    ),
+                    error: Some("等待分配动态域名超时，请稍后在端口列表查看隧道状态".to_string()),
                     auto_start,
                 });
             }
@@ -426,7 +420,8 @@ impl PortManager {
                         active.contains_key(&(kind.to_string(), id.to_string(), port))
                     };
                     if !already {
-                        self.ensure_tunnel(kind, id, port, cfg.subdomain, true).await;
+                        self.ensure_tunnel(kind, id, port, cfg.subdomain, true)
+                            .await;
                     }
                 }
             }
@@ -674,8 +669,8 @@ impl PortManager {
         }
         let db = self.db.clone();
         let (k, i, u) = (kind.clone(), id.clone(), url.clone());
-        let _ = tokio::task::spawn_blocking(move || db.update_port_tunnel_url(&k, &i, port, &u))
-            .await;
+        let _ =
+            tokio::task::spawn_blocking(move || db.update_port_tunnel_url(&k, &i, port, &u)).await;
         let db2 = self.db.clone();
         let (binding_key, u2) = (format!("{kind}:{id}:{port}"), url.clone());
         let _ = tokio::task::spawn_blocking(move || {
@@ -910,13 +905,9 @@ struct Target {
 
 /// 从 lt 的输出行里抽出公网 URL。lt 打印形如 `your url is: https://xxx.loca.lt`。
 fn extract_url(line: &str) -> Option<String> {
-    let idx = line
-        .find("https://")
-        .or_else(|| line.find("http://"))?;
+    let idx = line.find("https://").or_else(|| line.find("http://"))?;
     let rest = &line[idx..];
-    let end = rest
-        .find(|c: char| c.is_whitespace())
-        .unwrap_or(rest.len());
+    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
     let url = rest[..end].trim_end_matches(|c| matches!(c, '.' | ',' | ')' | '"'));
     if url.len() > "https://".len() {
         Some(url.to_string())

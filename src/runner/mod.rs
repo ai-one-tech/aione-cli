@@ -8,6 +8,7 @@
 //! - [`signature`]：与服务端一致的 HMAC-SHA256 签名实现。
 //! - [`sysinfo_collector`]：硬件/软件信息采集，填充 Register/Heartbeat payload。
 //! - [`agent_scan`]：Agent / Skills / MCP 只读发现，产出 `AgentScanResult`。
+//! - [`task_executor`]：智能体任务执行（AgentTaskDispatch → 子进程 → HTTP 结果回传）。
 //! - [`client`]：WebSocket 客户端本体（连接、握手、心跳、下行指令分发）。
 //! - [`upgrade`]：`aione-cli runner upgrade` 子命令的自更新流程。
 
@@ -17,6 +18,7 @@ pub mod identity;
 pub mod protocol;
 pub mod signature;
 pub mod sysinfo_collector;
+pub mod task_executor;
 pub mod upgrade;
 
 /// 客户端心跳间隔。design.md D4：远小于服务端 `RUNNER_HEARTBEAT_TIMEOUT`

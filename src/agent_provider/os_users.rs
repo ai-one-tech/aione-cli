@@ -186,9 +186,7 @@ fn resolve_home_dir_windows(username: &str) -> Result<PathBuf, HomeLookupError> 
     // - level 4 → `USER_INFO_4` whose first wide-string field is
     //   `usri4_home_dir`.
     // - `buf` is an out-param we own after the call returns success.
-    let rc = unsafe {
-        netapi32_sys::NetUserGetInfo(server.as_ptr(), wide.as_ptr(), 4, &mut buf)
-    };
+    let rc = unsafe { netapi32_sys::NetUserGetInfo(server.as_ptr(), wide.as_ptr(), 4, &mut buf) };
 
     if rc != 0 {
         // `NERR_UserNotFound` (2221) is the canonical "no such
@@ -286,7 +284,11 @@ fn current_username_windows() -> Option<String> {
     }
     // `len` includes the trailing NUL on success.
     let usable = if len > 0 { (len - 1) as usize } else { 0 };
-    Some(OsString::from_wide(&buf[..usable]).to_string_lossy().into_owned())
+    Some(
+        OsString::from_wide(&buf[..usable])
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 // ---------------------------------------------------------------------------

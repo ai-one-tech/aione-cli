@@ -136,8 +136,7 @@ fn map_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<Provider> {
     let kind_str: Option<String> = row.get(2)?;
     let protocol_str: String = row.get(3)?;
     let supported_json: String = row.get(4)?;
-    let mut supported_protocols =
-        Protocol::parse_list(&supported_json).unwrap_or_default();
+    let mut supported_protocols = Protocol::parse_list(&supported_json).unwrap_or_default();
     if supported_protocols.is_empty() {
         let parsed = Protocol::parse(&protocol_str).map_err(|e| {
             let msg = format!("invalid protocol in ap_providers row: {e}");

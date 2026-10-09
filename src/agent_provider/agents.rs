@@ -206,7 +206,10 @@ pub fn compute_upgrade_available(installed: Option<&str>, latest: Option<&str>) 
     let (Some(i), Some(l)) = (installed, latest) else {
         return false;
     };
-    let (Ok(iv), Ok(lv)) = (semver::Version::parse(i.trim()), semver::Version::parse(l.trim())) else {
+    let (Ok(iv), Ok(lv)) = (
+        semver::Version::parse(i.trim()),
+        semver::Version::parse(l.trim()),
+    ) else {
         return false;
     };
     iv < lv
@@ -394,11 +397,10 @@ async fn scan_one_agent(
     // 1) 本地探测 —— 同步阻塞操作走 spawn_blocking 避免阻塞 tokio worker。
     let binary_name = spec.binary_name.to_string();
     let version_arg = "--version".to_string();
-    let installed_version: Option<String> = tokio::task::spawn_blocking(move || {
-        probe_version(&binary_name, &version_arg)
-    })
-    .await
-    .unwrap_or(None);
+    let installed_version: Option<String> =
+        tokio::task::spawn_blocking(move || probe_version(&binary_name, &version_arg))
+            .await
+            .unwrap_or(None);
 
     // 2) 远端拉取。
     let now = chrono::Utc::now().to_rfc3339();
@@ -491,10 +493,7 @@ fn outcome_to_persisted(
 /// Delete / Unsupported 分支，与 seed 语义不符。
 ///
 /// 未覆盖的 (agent_id, role) 返回 `None`。
-pub fn builtin_default_content(
-    agent_id: &str,
-    role: &str,
-) -> Option<(String, ConfigFormat)> {
+pub fn builtin_default_content(agent_id: &str, role: &str) -> Option<(String, ConfigFormat)> {
     use crate::agent_provider::official;
     match (agent_id, role) {
         ("claude-code", "settings") => Some((

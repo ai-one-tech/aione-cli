@@ -124,10 +124,9 @@ pub fn render_official_config(agent_id: &str, role: &str) -> OfficialRender {
             OFFICIAL_DEFAULT_CODEX_CONFIG.to_string(),
             ConfigFormat::Toml,
         ),
-        ("codex", "auth") => OfficialRender::Write(
-            OFFICIAL_DEFAULT_CODEX_AUTH.to_string(),
-            ConfigFormat::Json,
-        ),
+        ("codex", "auth") => {
+            OfficialRender::Write(OFFICIAL_DEFAULT_CODEX_AUTH.to_string(), ConfigFormat::Json)
+        }
         ("gemini-cli", "settings") => OfficialRender::Delete,
         ("hermes", "config") => OfficialRender::Write(
             OFFICIAL_DEFAULT_HERMES_CONFIG.to_string(),
