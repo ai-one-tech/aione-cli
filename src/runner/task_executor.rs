@@ -71,6 +71,11 @@ pub struct ExecutionResult {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub duration_ms: i64,
+    /// `cli_invoker` 里这次调用对应的 `cli_invocations.id`，仅供本地在
+    /// `report_result` 成功/失败后反查更新回传状态，不随 HTTP body 发给
+    /// 服务端（协议不需要、也不应该知道这个内部实现细节）。
+    #[serde(skip_serializing)]
+    pub invocation_id: String,
 }
 
 impl From<InvocationOutcome> for ExecutionResult {
@@ -97,6 +102,7 @@ impl From<InvocationOutcome> for ExecutionResult {
             started_at: outcome.started_at,
             finished_at: outcome.finished_at,
             duration_ms: outcome.duration_ms,
+            invocation_id: outcome.invocation_id,
         }
     }
 }
@@ -186,9 +192,17 @@ impl TaskExecutor {
     /// WS 读循环。
     pub fn handle_dispatch(&self, payload: AgentTaskDispatchPayload) {
         let executor = self.clone();
+        // payload 会被 move 进下面的 async 闭包；先 clone 出 execution_id
+        // 给 catch-all 错误日志用，否则这条最外层兜底日志会丢失关联 ID，
+        // 早期失败时完全不知道是哪个任务出的问题。
+        let execution_id = payload.execution_id.clone();
         tokio::spawn(async move {
             if let Err(error) = executor.handle_dispatch_inner(payload).await {
-                tracing::warn!(%error, "agent task dispatch handling failed");
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    %error,
+                    "agent task dispatch handling failed"
+                );
             }
         });
     }
@@ -285,6 +299,12 @@ impl TaskExecutor {
 
     async fn execute_payload(&self, payload: AgentTaskDispatchPayload) -> anyhow::Result<()> {
         let execution_id = payload.execution_id.clone();
+        tracing::info!(
+            execution_id = %execution_id,
+            cli_provider = %payload.cli_provider,
+            prompt_len = payload.resolved_prompt.len(),
+            "starting agent task execution"
+        );
         {
             // 调用方（handle_dispatch_inner / drain_queue）已在锁内置为 Running，
             // 这里只做防御性校验。
@@ -310,6 +330,12 @@ impl TaskExecutor {
             })
             .await;
         let result: ExecutionResult = outcome.into();
+        tracing::info!(
+            execution_id = %execution_id,
+            status = result.status.as_str(),
+            duration_ms = result.duration_ms,
+            "agent task execution finished"
+        );
         {
             let mut core = self.core.lock().await;
             core.states.insert(
@@ -342,6 +368,8 @@ impl TaskExecutor {
     ) -> anyhow::Result<()> {
         let identity = self.identity.lock().await.clone();
         let Some(identity) = identity else {
+            self.cli_invoker
+                .mark_report_failed(&result.invocation_id, "runner identity not ready");
             bail!("runner identity not ready; cannot report execution result");
         };
 
@@ -370,8 +398,13 @@ impl TaskExecutor {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
+            self.cli_invoker.mark_report_failed(
+                &result.invocation_id,
+                &format!("HTTP {status}, body={body}"),
+            );
             bail!("execution result rejected by server: HTTP {status}, body={body}");
         }
+        self.cli_invoker.mark_report_accepted(&result.invocation_id);
 
         // 回传成功后清除本地 FinishedPendingAck 缓存。
         let mut core = self.core.lock().await;
@@ -466,6 +499,7 @@ mod tests {
             started_at: Utc::now(),
             finished_at: Utc::now(),
             duration_ms: 10,
+            invocation_id: "test-invocation-id".to_string(),
         }
     }
 

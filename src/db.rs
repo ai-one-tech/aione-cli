@@ -420,7 +420,16 @@ create table if not exists cli_invocations (
     error_message  text,
     started_at     text not null,
     finished_at    text not null,
-    created_at     text not null
+    created_at     text not null,
+    -- 下发时约定的空闲超时阈值，便于和 duration_ms 对比排查是否卡在超时边界。
+    idle_timeout_seconds integer,
+    -- 结果是否成功回传给 monihub server：'pending' | 'accepted' | 'failed'。
+    -- 与 duration_ms/status 是两个独立维度——CLI 跑成功不代表结果传回去了，
+    -- 这正是 2026-10-10 一次 404 排查里缺失的信息。
+    report_status  text not null default 'pending',
+    -- 最近一次回传尝试完成的时间（成功/失败都更新，不是只记成功）。
+    reported_at    text,
+    report_error   text
 );
 create index if not exists idx_cli_invocations_correlation
     on cli_invocations(correlation_id);
@@ -702,6 +711,16 @@ impl Database {
         // upstream /v1/models 返回的 owned_by 字段 (例如 "openai" / "deepmind")
         // 落库, 前端列表第二行展示. 缺省为 NULL 表示该上游没返回此字段或老行.
         self.ensure_ap_provider_models_owned_by_column(&conn)?;
+        // `cli_invocations` 结果回传可观测性：下发超时阈值 + 回传状态/时间/错误。
+        // 老库走 ALTER 平滑升级；MIGRATION_SQL 已覆盖全新建库。
+        self.ensure_cli_invocations_column(&conn, "idle_timeout_seconds", "integer")?;
+        self.ensure_cli_invocations_column(
+            &conn,
+            "report_status",
+            "text not null default 'pending'",
+        )?;
+        self.ensure_cli_invocations_column(&conn, "reported_at", "text")?;
+        self.ensure_cli_invocations_column(&conn, "report_error", "text")?;
         conn.execute_batch(
             "create index if not exists idx_ap_backups_dedup
                  on ap_config_backups(agent_id, role, target_user, content_hash);",
@@ -1217,6 +1236,37 @@ impl Database {
                 "ALTER TABLE ap_provider_models ADD COLUMN owned_by failed; \
                  upstream owned_by metadata will be unavailable"
             );
+        }
+        Ok(())
+    }
+
+    /// `cli_invocations` 的 4 个结果回传可观测性列（`idle_timeout_seconds`/
+    /// `report_status`/`reported_at`/`report_error`）共用同一套老库升级套路：
+    /// `pragma_table_info` 判断是否存在, 缺失则 ALTER。表名固定, 按
+    /// `ensure_ap_backup_column` 的模式抽成单个按列名/定义入参的通用函数。
+    fn ensure_cli_invocations_column(
+        &self,
+        conn: &Connection,
+        name: &str,
+        definition: &str,
+    ) -> anyhow::Result<()> {
+        let exists: bool = conn.query_row(
+            "select count(*) > 0 from pragma_table_info('cli_invocations') where name = ?1",
+            [name],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            if let Err(err) = conn.execute(
+                &format!("alter table cli_invocations add column {name} {definition}"),
+                [],
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    column = name,
+                    "ALTER TABLE cli_invocations ADD COLUMN failed; \
+                     result-report observability for this column will be unavailable"
+                );
+            }
         }
         Ok(())
     }

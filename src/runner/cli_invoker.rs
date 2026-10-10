@@ -167,6 +167,12 @@ pub struct InvocationOutcome {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub duration_ms: i64,
+    /// `cli_invocations` 表这一行的主键，由 [`CliInvoker::invoke`] 生成并
+    /// 同步落库。调用方（`task_executor`/`model_test_executor`）在结果
+    /// 回传成功/失败后用它调 [`CliInvoker::mark_report_accepted`]/
+    /// [`CliInvoker::mark_report_failed`]，把"结果有没有传回 server"也记进
+    /// 同一行，不必单独去翻日志。
+    pub invocation_id: String,
 }
 
 impl InvocationOutcome {
@@ -181,6 +187,7 @@ impl InvocationOutcome {
             started_at: now,
             finished_at: now,
             duration_ms: 0,
+            invocation_id: String::new(),
         }
     }
 }
@@ -208,30 +215,37 @@ impl CliInvoker {
     }
 
     pub async fn invoke(&self, request: InvocationRequest) -> InvocationOutcome {
+        // 提前生成，贯穿本次调用的日志、落库主键、以及调用方后续回传结果时
+        // 用来反查/更新这一行——三处必须是同一个值。
+        let invocation_id = Uuid::new_v4().to_string();
+
         let Some(spec) = lookup(&request.provider) else {
-            let outcome = InvocationOutcome::immediate_failure(
+            let mut outcome = InvocationOutcome::immediate_failure(
                 InvocationStatus::UnknownProvider,
                 format!("不支持的 cli_provider：{}", request.provider),
             );
-            self.log_and_persist(&request, &[], &outcome);
+            outcome.invocation_id = invocation_id.clone();
+            self.log_and_persist(&invocation_id, &request, &[], &outcome);
             return outcome;
         };
 
         if request.model.is_some() && spec.model_flag.is_none() {
-            let outcome = InvocationOutcome::immediate_failure(
+            let mut outcome = InvocationOutcome::immediate_failure(
                 InvocationStatus::Failed,
                 format!("{} 不支持指定模型覆盖，无法测试", spec.id),
             );
-            self.log_and_persist(&request, &[], &outcome);
+            outcome.invocation_id = invocation_id.clone();
+            self.log_and_persist(&invocation_id, &request, &[], &outcome);
             return outcome;
         }
 
         let Ok(binary_path) = resolve_binary_path(spec.binary) else {
-            let outcome = InvocationOutcome::immediate_failure(
+            let mut outcome = InvocationOutcome::immediate_failure(
                 InvocationStatus::BinaryNotFound,
                 format!("未找到可执行文件：{}（PATH 中不存在）", spec.binary),
             );
-            self.log_and_persist(&request, &[], &outcome);
+            outcome.invocation_id = invocation_id.clone();
+            self.log_and_persist(&invocation_id, &request, &[], &outcome);
             return outcome;
         };
 
@@ -245,7 +259,7 @@ impl CliInvoker {
         // 本来就该快速失败的调用占着排队名额。
         let _permit = self.semaphore.acquire().await;
 
-        let outcome = run_process(
+        let mut outcome = run_process(
             &binary_path,
             &args,
             &request.prompt,
@@ -253,13 +267,56 @@ impl CliInvoker {
             &request.extra_env,
         )
         .await;
+        outcome.invocation_id = invocation_id.clone();
 
-        self.log_and_persist(&request, &args, &outcome);
+        self.log_and_persist(&invocation_id, &request, &args, &outcome);
         outcome
+    }
+
+    /// 结果已成功回传给 monihub server；更新 `cli_invocations.report_status`
+    /// 为 `accepted`。落库失败只警告，不影响调用方主流程（与
+    /// `log_and_persist` 现有的"落库失败不阻断业务"原则一致）。
+    pub fn mark_report_accepted(&self, invocation_id: &str) {
+        self.mark_report_result(invocation_id, "accepted", None);
+    }
+
+    /// 结果回传失败（HTTP 非 2xx、网络错误、或 identity 未就绪等）；更新
+    /// `cli_invocations.report_status` 为 `failed` 并记录错误信息。
+    pub fn mark_report_failed(&self, invocation_id: &str, error_message: &str) {
+        self.mark_report_result(invocation_id, "failed", Some(error_message.to_string()));
+    }
+
+    fn mark_report_result(&self, invocation_id: &str, status: &'static str, error: Option<String>) {
+        if invocation_id.is_empty() {
+            // immediate_failure 分支之外的异常路径理论上不会出现空 id；
+            // 防御性跳过而不是 panic，避免可观测性代码反过来影响主流程。
+            return;
+        }
+        let db = self.db.clone();
+        let id = invocation_id.to_string();
+        tokio::spawn(async move {
+            // spawn_blocking 的闭包要 move 走一份 id；外层的 id 之后还要用在
+            // 两条 warn 日志里，所以这里专门 clone 一份给内部闭包用。
+            let task_id = id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                update_invocation_report_status(&db, &task_id, status, error)
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, invocation_id = %id, "cli_invocations report-status update failed")
+                }
+                Err(error) => {
+                    tracing::warn!(%error, invocation_id = %id, "cli_invocations report-status update task panicked")
+                }
+            }
+        });
     }
 
     fn log_and_persist(
         &self,
+        invocation_id: &str,
         request: &InvocationRequest,
         args: &[String],
         outcome: &InvocationOutcome,
@@ -298,7 +355,9 @@ impl CliInvoker {
         }
 
         let record = HistoryRecord {
-            id: Uuid::new_v4().to_string(),
+            // 与 outcome.invocation_id 是同一个值（invoke() 里生成并统一写回
+            // outcome），调用方后续 mark_report_accepted/failed 按这个 id 反查。
+            id: invocation_id.to_string(),
             correlation_id: request.correlation_id.clone(),
             purpose: request.purpose.as_str().to_string(),
             provider: request.provider.clone(),
@@ -316,6 +375,7 @@ impl CliInvoker {
             error_message: outcome.error_message.clone(),
             started_at: outcome.started_at,
             finished_at: outcome.finished_at,
+            idle_timeout_seconds: request.idle_timeout_seconds,
         };
         let db = self.db.clone();
         tokio::spawn(async move {
@@ -506,6 +566,9 @@ async fn run_process(
         started_at,
         finished_at,
         duration_ms,
+        // run_process 本身不知道 invocation_id；invoke() 拿到这个返回值后
+        // 会统一写回真实值，这里只是满足字段初始化要求的占位。
+        invocation_id: String::new(),
     }
 }
 
@@ -618,6 +681,7 @@ struct HistoryRecord {
     error_message: Option<String>,
     started_at: DateTime<Utc>,
     finished_at: DateTime<Utc>,
+    idle_timeout_seconds: u64,
 }
 
 fn insert_history(db: &Database, record: &HistoryRecord) -> anyhow::Result<()> {
@@ -626,8 +690,8 @@ fn insert_history(db: &Database, record: &HistoryRecord) -> anyhow::Result<()> {
         "insert into cli_invocations (
             id, correlation_id, purpose, provider, binary, args, env_keys,
             model_id, status, exit_code, duration_ms, stdout_tail, stderr_tail,
-            error_message, started_at, finished_at, created_at
-        ) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            error_message, started_at, finished_at, created_at, idle_timeout_seconds
+        ) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         rusqlite::params![
             record.id,
             record.correlation_id,
@@ -646,6 +710,7 @@ fn insert_history(db: &Database, record: &HistoryRecord) -> anyhow::Result<()> {
             record.started_at.to_rfc3339(),
             record.finished_at.to_rfc3339(),
             Utc::now().to_rfc3339(),
+            record.idle_timeout_seconds,
         ],
     )?;
     Ok(())
@@ -657,6 +722,31 @@ fn delete_history_older_than(db: &Database, days: i64) -> anyhow::Result<()> {
     conn.execute(
         "delete from cli_invocations where created_at < ?1",
         rusqlite::params![cutoff],
+    )?;
+    Ok(())
+}
+
+/// `report_status`/`reported_at`/`report_error` 的统一写入点：无论回传
+/// 成功还是失败都更新 `reported_at`（"最近一次回传尝试完成的时间"），
+/// 配合 `report_status` 判断这次尝试的结果；失败时 `report_error` 记最近
+/// 一次错误，成功时清空（避免残留上一次失败的错误信息造成误判）。
+fn update_invocation_report_status(
+    db: &Database,
+    invocation_id: &str,
+    status: &str,
+    error_message: Option<String>,
+) -> anyhow::Result<()> {
+    let conn = db.conn()?;
+    conn.execute(
+        "update cli_invocations
+         set report_status = ?1, reported_at = ?2, report_error = ?3
+         where id = ?4",
+        rusqlite::params![
+            status,
+            Utc::now().to_rfc3339(),
+            error_message,
+            invocation_id
+        ],
     )?;
     Ok(())
 }

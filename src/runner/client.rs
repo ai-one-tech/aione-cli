@@ -52,6 +52,10 @@ pub async fn run(
 
     let http_client = reqwest::Client::new();
     let ws_endpoint = ws_url(&server_url)?;
+    // 公网 IP 在进程生命周期内基本不变，只在启动时探测一次并缓存在内存里，
+    // 避免每次 Register/Heartbeat（每 15s 一次）都重新请求公网回显服务。
+    let public_ip = sysinfo_collector::probe_public_ip(&http_client).await;
+    tracing::info!(public_ip = ?public_ip, "probed public ip once at startup");
     // cli_invoker 的历史落库指向与主程序相同的 sqlite 文件（WAL 模式下多个
     // Database/连接池实例访问同一文件是项目已验证的安全模式，见
     // docs/superpowers/specs/2026-10-09-cli-invoker-design.md）。
@@ -68,11 +72,12 @@ pub async fn run(
     let mut pending_token = install_token.filter(|_| identity.runner_id.is_none());
 
     loop {
+        let connected_at = std::time::Instant::now();
         match run_single_connection(
             &paths,
             &ws_endpoint,
             &mut identity,
-            &http_client,
+            public_ip.as_deref(),
             &task_executor,
             &model_test_executor,
             &mut pending_token,
@@ -80,13 +85,21 @@ pub async fn run(
         .await
         {
             Ok(()) => {
-                tracing::info!("runner connection closed cleanly; reconnecting");
+                tracing::info!(
+                    connection_alive_secs = connected_at.elapsed().as_secs(),
+                    "runner connection closed cleanly; reconnecting"
+                );
                 backoff = INITIAL_BACKOFF;
             }
             Err(error) => {
-                tracing::warn!(%error, "runner connection failed; retrying with backoff");
+                tracing::warn!(
+                    %error,
+                    connection_alive_secs = connected_at.elapsed().as_secs(),
+                    "runner connection failed; retrying with backoff"
+                );
             }
         }
+        tracing::debug!(backoff_secs = backoff.as_secs(), "waiting before reconnect");
         tokio::time::sleep(backoff).await;
         backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
     }
@@ -123,15 +136,15 @@ async fn run_single_connection(
     paths: &Paths,
     ws_endpoint: &str,
     identity: &mut RunnerIdentity,
-    http_client: &reqwest::Client,
+    public_ip: Option<&str>,
     task_executor: &TaskExecutor,
     model_test_executor: &ModelTestExecutor,
     install_token: &mut Option<String>,
 ) -> anyhow::Result<()> {
-    // 建连在本任务中异步进行，本地系统信息/公网 IP 探测可并行完成。
+    // 建连在本任务中异步进行，本地系统信息采集可并行完成（公网 IP 已在
+    // 启动时探测一次并缓存，这里直接复用，不再重复请求）。
     let connect_task = tokio::spawn(connect_websocket(ws_endpoint.to_string()));
-    let register_envelope =
-        build_register_envelope(identity, http_client, install_token.clone()).await;
+    let register_envelope = build_register_envelope(identity, public_ip, install_token.clone());
     let (ws_stream, _response) = connect_task
         .await
         .context("runner websocket connect task failed")??;
@@ -199,6 +212,7 @@ async fn run_single_connection(
 
     // ---- 主循环：心跳 + 下行指令 + 后台扫描结果回传 ----
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Message>();
+    tracing::info!("registration complete; triggering initial agent scan");
     spawn_scan(outbound_tx.clone(), identity.clone());
 
     let mut heartbeat_timer = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -207,7 +221,8 @@ async fn run_single_connection(
     loop {
         tokio::select! {
             _ = heartbeat_timer.tick() => {
-                let envelope = build_heartbeat_envelope(identity, http_client).await;
+                let envelope = build_heartbeat_envelope(identity, public_ip);
+                tracing::debug!(msg_id = %envelope.msg_id, "sending heartbeat");
                 ws_write
                     .send(Message::Text(envelope.to_json()?))
                     .await
@@ -257,8 +272,17 @@ async fn handle_incoming(
     ws_write: &mut (impl SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
 ) -> anyhow::Result<()> {
     let Ok(envelope) = RunnerEnvelope::from_json(text) else {
+        tracing::warn!(
+            raw_len = text.len(),
+            "failed to parse incoming runner envelope; dropping message"
+        );
         return Ok(());
     };
+    tracing::debug!(
+        msg_type = %envelope.msg_type,
+        msg_id = %envelope.msg_id,
+        "received runner envelope"
+    );
     match envelope.msg_type.as_str() {
         PING => {
             let pong = RunnerEnvelope::new(PONG, None);
@@ -268,6 +292,7 @@ async fn handle_incoming(
                 .context("sending Pong")?;
         }
         SCAN_AGENTS_REQUEST => {
+            tracing::info!(msg_id = %envelope.msg_id, "received scan agents request");
             spawn_scan(outbound_tx.clone(), identity.clone());
         }
         super::protocol::AGENT_TASK_DISPATCH => {
@@ -276,7 +301,14 @@ async fn handle_incoming(
                 .as_ref()
                 .map(|value| serde_json::from_value::<AgentTaskDispatchPayload>(value.clone()))
             {
-                Some(Ok(payload)) => task_executor.handle_dispatch(payload),
+                Some(Ok(payload)) => {
+                    tracing::info!(
+                        execution_id = %payload.execution_id,
+                        cli_provider = %payload.cli_provider,
+                        "received agent task dispatch"
+                    );
+                    task_executor.handle_dispatch(payload)
+                }
                 _ => {
                     tracing::warn!(
                         msg_id = %envelope.msg_id,
@@ -291,7 +323,15 @@ async fn handle_incoming(
                 .as_ref()
                 .map(|value| serde_json::from_value::<ModelTestDispatchPayload>(value.clone()))
             {
-                Some(Ok(payload)) => model_test_executor.handle_dispatch(payload),
+                Some(Ok(payload)) => {
+                    tracing::info!(
+                        test_id = %payload.test_id,
+                        cli_provider = %payload.cli_provider,
+                        model_id = %payload.model_id,
+                        "received model test dispatch"
+                    );
+                    model_test_executor.handle_dispatch(payload)
+                }
                 _ => {
                     tracing::warn!(
                         msg_id = %envelope.msg_id,
@@ -301,12 +341,22 @@ async fn handle_incoming(
             }
         }
         ACK => {
-            tracing::trace!(ref_msg_id = ?envelope.ref_msg_id, "server acknowledged a message");
+            tracing::debug!(ref_msg_id = ?envelope.ref_msg_id, "server acknowledged a message");
         }
         NACK => {
-            tracing::warn!(?envelope.payload, "server rejected a message");
+            tracing::warn!(
+                ref_msg_id = ?envelope.ref_msg_id,
+                payload = ?envelope.payload,
+                "server rejected a message"
+            );
         }
-        _ => {}
+        other => {
+            tracing::warn!(
+                msg_type = other,
+                msg_id = %envelope.msg_id,
+                "received unknown runner envelope msg_type; ignoring"
+            );
+        }
     }
     Ok(())
 }
@@ -334,24 +384,32 @@ fn spawn_scan(outbound_tx: mpsc::UnboundedSender<Message>, identity: RunnerIdent
             }
         };
 
+        let agent_count = payload.agents.len();
         let Ok(payload_value) = serde_json::to_value(&payload) else {
+            tracing::warn!("failed to serialize agent scan payload; dropping scan result");
             return;
         };
         let mut envelope = RunnerEnvelope::new(AGENT_SCAN_RESULT, Some(payload_value));
         sign_envelope(&mut envelope, &secret);
-        if let Ok(json) = envelope.to_json() {
-            let _ = outbound_tx.send(Message::Text(json));
+        match envelope.to_json() {
+            Ok(json) => {
+                tracing::info!(agent_count, "agent scan completed; reporting result");
+                let _ = outbound_tx.send(Message::Text(json));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to serialize agent scan envelope to json");
+            }
         }
     });
 }
 
-async fn build_register_envelope(
+fn build_register_envelope(
     identity: &RunnerIdentity,
-    http_client: &reqwest::Client,
+    public_ip: Option<&str>,
     install_token: Option<String>,
 ) -> RunnerEnvelope {
     let mut info = sysinfo_collector::collect_local_system_info();
-    info.public_ip = sysinfo_collector::probe_public_ip(http_client).await;
+    info.public_ip = public_ip.map(str::to_string);
 
     let payload = RunnerRegisterPayload {
         machine_id: identity.machine_id.clone(),
@@ -382,12 +440,9 @@ async fn build_register_envelope(
     envelope
 }
 
-async fn build_heartbeat_envelope(
-    identity: &RunnerIdentity,
-    http_client: &reqwest::Client,
-) -> RunnerEnvelope {
+fn build_heartbeat_envelope(identity: &RunnerIdentity, public_ip: Option<&str>) -> RunnerEnvelope {
     let mut info = sysinfo_collector::collect_local_system_info();
-    info.public_ip = sysinfo_collector::probe_public_ip(http_client).await;
+    info.public_ip = public_ip.map(str::to_string);
 
     let payload = RunnerHeartbeatPayload {
         runner_id: identity.runner_id.clone().unwrap_or_default(),

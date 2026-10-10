@@ -64,14 +64,23 @@ impl ModelTestExecutor {
     /// 不阻塞 WS 读循环。
     pub fn handle_dispatch(&self, payload: ModelTestDispatchPayload) {
         let executor = self.clone();
+        // payload 会被 move 进下面的 async 闭包；先 clone 出 test_id 给
+        // catch-all 错误日志用，否则这条最外层兜底日志会丢失关联 ID。
+        let test_id = payload.test_id.clone();
         tokio::spawn(async move {
             if let Err(error) = executor.handle_dispatch_inner(payload).await {
-                tracing::warn!(%error, "model test dispatch handling failed");
+                tracing::warn!(test_id = %test_id, %error, "model test dispatch handling failed");
             }
         });
     }
 
     async fn handle_dispatch_inner(&self, payload: ModelTestDispatchPayload) -> anyhow::Result<()> {
+        tracing::info!(
+            test_id = %payload.test_id,
+            cli_provider = %payload.cli_provider,
+            model_id = %payload.model_id,
+            "starting model test execution"
+        );
         let outcome = self
             .cli_invoker
             .invoke(InvocationRequest {
@@ -84,6 +93,7 @@ impl ModelTestExecutor {
                 extra_env: Vec::new(),
             })
             .await;
+        let invocation_id = outcome.invocation_id.clone();
 
         let (status, message) = match outcome.status {
             InvocationStatus::Success => ("available", Some(outcome.stdout)),
@@ -92,17 +102,27 @@ impl ModelTestExecutor {
                 outcome.error_message.or(Some(outcome.stdout)),
             ),
         };
-        self.report_result(&payload.test_id, status, message).await
+        tracing::info!(
+            test_id = %payload.test_id,
+            model_id = %payload.model_id,
+            status,
+            "model test execution finished"
+        );
+        self.report_result(&payload.test_id, &invocation_id, status, message)
+            .await
     }
 
     async fn report_result(
         &self,
         test_id: &str,
+        invocation_id: &str,
         status: &'static str,
         message: Option<String>,
     ) -> anyhow::Result<()> {
         let identity = self.identity.lock().await.clone();
         let Some(identity) = identity else {
+            self.cli_invoker
+                .mark_report_failed(invocation_id, "runner identity not ready");
             bail!("runner identity not ready; cannot report model test result");
         };
 
@@ -114,6 +134,9 @@ impl ModelTestExecutor {
             .ok_or_else(|| anyhow!("failed to sign runner http request"))?;
         let url = format!("{}/runner/model-tests/{}/result", self.server_url, test_id);
 
+        // 构造 payload 会 move 掉 message；先 clone 一份给成功日志用，这样
+        // 即使判定为 unavailable，日志里也能直接看到原因，不用再翻 HTTP body。
+        let message_for_log = message.clone();
         let response = self
             .http_client
             .post(&url)
@@ -128,9 +151,19 @@ impl ModelTestExecutor {
         let response_status = response.status();
         if !response_status.is_success() {
             let body = response.text().await.unwrap_or_default();
+            self.cli_invoker.mark_report_failed(
+                invocation_id,
+                &format!("HTTP {response_status}, body={body}"),
+            );
             bail!("model test result rejected by server: HTTP {response_status}, body={body}");
         }
-        tracing::info!(test_id, status, "model test result accepted by server");
+        self.cli_invoker.mark_report_accepted(invocation_id);
+        tracing::info!(
+            test_id,
+            status,
+            message = ?message_for_log,
+            "model test result accepted by server"
+        );
         Ok(())
     }
 }
