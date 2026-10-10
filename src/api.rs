@@ -49,6 +49,9 @@ pub struct AppStateInner {
     pub paths: Paths,
     pub config: Arc<RwLock<AppConfig>>,
     pub db: Database,
+    /// 本地 CLI 直连测试/执行共享调用器；与 runner 后台使用同一套
+    /// 超时、并发与历史落库逻辑。
+    pub cli_invoker: crate::runner::cli_invoker::CliInvoker,
     pub sessions: SessionManager,
     pub action_runs: ActionRunManager,
     pub probe: ProbeEventManager,
@@ -284,6 +287,8 @@ impl AppState {
         }
         let auth = AuthSettings::from_config(&config, auth_token)?;
         let db = Database::open(&paths.database)?;
+        let cli_invoker = crate::runner::cli_invoker::CliInvoker::new(db.clone());
+        cli_invoker.cleanup_old_history();
         let heartbeats = diagnostics::Heartbeats::new();
         // 共享 reqwest::Client，连接池复用；8s 单次超时由 PER_REQUEST_TIMEOUT 覆盖。
         // `Client::builder().build()` 在网络栈初始化失败时返回 Err —— 我们 bail!
@@ -373,6 +378,7 @@ impl AppState {
                 paths,
                 config: config_lock,
                 db,
+                cli_invoker,
                 sessions,
                 action_runs,
                 probe,

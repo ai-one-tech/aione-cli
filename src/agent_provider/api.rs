@@ -13,8 +13,10 @@ use axum::{
     Json, Router,
 };
 use futures_util::Stream;
+use serde::Serialize;
 use serde_json::json;
 use std::time::Duration;
+use uuid::Uuid;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -49,6 +51,7 @@ pub fn router() -> Router<AppState> {
             "/api/agent-provider/agents/:id/upgrade",
             post(upgrade_agent),
         )
+        .route("/api/agent-provider/agents/:id/test", post(test_agent))
         .route(
             "/api/agent-provider/agents/:id/binding",
             get(get_binding).put(set_binding),
@@ -281,6 +284,91 @@ async fn upgrade_agent(
     .await
     .map(Json)
     .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+const AGENT_CLI_TEST_IDLE_TIMEOUT_SECONDS: u64 = 60;
+const AGENT_CLI_TEST_OUTPUT_MAX_CHARS: usize = 2_000;
+
+#[derive(Debug, Serialize)]
+struct AgentCliTestReport {
+    agent_id: String,
+    status: &'static str,
+    exit_code: Option<i32>,
+    duration_ms: i64,
+    stdout_tail: String,
+    stderr_tail: String,
+    error: Option<String>,
+}
+
+fn clip_cli_output(value: &str) -> String {
+    let char_count = value.chars().count();
+    if char_count <= AGENT_CLI_TEST_OUTPUT_MAX_CHARS {
+        value.to_string()
+    } else {
+        value
+            .chars()
+            .skip(char_count - AGENT_CLI_TEST_OUTPUT_MAX_CHARS)
+            .collect()
+    }
+}
+
+async fn test_agent(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<AgentCliTestReport>, axum::http::StatusCode> {
+    let binding = agent_provider::bindings::get_binding(&s.inner.db, &id)
+        .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)?;
+    let model = binding.as_ref().and_then(|binding| {
+        let model_id = binding.default_model_id.trim();
+        if model_id.is_empty() || model_id == "official-default" {
+            None
+        } else if binding.default_model_1m {
+            Some(format!("{model_id}[1m]"))
+        } else {
+            Some(model_id.to_string())
+        }
+    });
+
+    let outcome = s
+        .inner
+        .cli_invoker
+        .invoke(crate::runner::cli_invoker::InvocationRequest {
+            correlation_id: Uuid::new_v4().to_string(),
+            purpose: crate::runner::cli_invoker::InvocationPurpose::ModelTest,
+            provider: id.clone(),
+            model,
+            prompt: crate::runner::cli_invoker::PROBE_PROMPT.to_string(),
+            idle_timeout_seconds: AGENT_CLI_TEST_IDLE_TIMEOUT_SECONDS,
+            extra_env: Vec::new(),
+        })
+        .await;
+
+    let success = outcome.status == crate::runner::cli_invoker::InvocationStatus::Success;
+    let error = if success {
+        None
+    } else {
+        outcome
+            .error_message
+            .clone()
+            .or_else(|| {
+                let stderr = outcome.stderr.trim();
+                (!stderr.is_empty()).then(|| clip_cli_output(stderr))
+            })
+            .or_else(|| {
+                let stdout = outcome.stdout.trim();
+                (!stdout.is_empty()).then(|| clip_cli_output(stdout))
+            })
+    };
+
+    Ok(Json(AgentCliTestReport {
+        agent_id: id,
+        status: outcome.status.as_str(),
+        exit_code: outcome.exit_code,
+        duration_ms: outcome.duration_ms,
+        stdout_tail: clip_cli_output(&outcome.stdout),
+        stderr_tail: clip_cli_output(&outcome.stderr),
+        error,
+    }))
 }
 
 async fn get_binding(State(s): State<AppState>, Path(id): Path<String>) -> Json<serde_json::Value> {

@@ -395,6 +395,37 @@ create table if not exists ap_installations (
 );
 -- list_installations(db, agent_id) 按 agent_id 过滤时用得到。
 create index if not exists idx_ap_installations_agent on ap_installations(agent_id);
+
+-- ----------------------------------------------------------------------------
+-- runner::cli_invoker 统一 CLI 调用历史（design: 2026-10-09-cli-invoker-design.md）
+-- ----------------------------------------------------------------------------
+-- 每次调用 claude/codex/gemini/hermes 等本地 CLI 子进程落一行，供事后排查。
+-- correlation_id 对应 monihub 下发协议里的 execution_id / test_id。
+-- args 不含敏感信息（prompt 本身不落库，只落 flag）；env_keys 只记注入的
+-- 环境变量 key，不记 value，避免把 api_key 等敏感值写进日志/数据库。
+create table if not exists cli_invocations (
+    id             text primary key,
+    correlation_id text not null,
+    purpose        text not null,              -- 'agent_task' | 'model_test'
+    provider       text not null,
+    binary         text not null,
+    args           text not null,               -- JSON 数组
+    env_keys       text not null default '[]',  -- JSON 数组，只含 key
+    model_id       text,
+    status         text not null,
+    exit_code      integer,
+    duration_ms    integer not null,
+    stdout_tail    text not null default '',
+    stderr_tail    text not null default '',
+    error_message  text,
+    started_at     text not null,
+    finished_at    text not null,
+    created_at     text not null
+);
+create index if not exists idx_cli_invocations_correlation
+    on cli_invocations(correlation_id);
+create index if not exists idx_cli_invocations_created
+    on cli_invocations(created_at desc);
 "#;
 
 /// Build the SQLite connection pool. WAL is enabled per-connection

@@ -4,6 +4,7 @@ import type {
   AddProviderModelRequest,
   Agent,
   AgentConfig,
+  AgentTestReport,
   ApplyBindingRequest,
   ApplyBindingResult,
   BackupPage,
@@ -56,6 +57,10 @@ export const agentProviderApi = {
     api<Installation[]>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/installations`),
   upgradeAgent: (agentId: string) =>
     api<Installation>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/upgrade`, { method: 'POST' }),
+  testAgent: (agentId: string) =>
+    api<AgentTestReport>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/test`, {
+      method: 'POST',
+    }),
 
   getBinding: (agentId: string) =>
     api<Binding | null>(`/api/agent-provider/agents/${encodeURIComponent(agentId)}/binding`),

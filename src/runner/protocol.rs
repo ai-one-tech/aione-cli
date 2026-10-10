@@ -20,6 +20,10 @@ pub const SCAN_AGENTS_REQUEST: &str = "ScanAgentsRequest";
 /// 服务端 → Runner 下行指令：下发一次智能体任务执行。
 /// 首次下发与超时重试下发使用完全相同的消息结构与字段。
 pub const AGENT_TASK_DISPATCH: &str = "AgentTaskDispatch";
+/// 服务端 → Runner 下行指令：下发一次模型可用性测试。
+/// Runner 用指定 `cli_provider` + `model_id` 跑一次极简探测 prompt，
+/// 完成后通过 HTTP 回传 `/runner/model-tests/{test_id}/result`。
+pub const MODEL_TEST_DISPATCH: &str = "ModelTestDispatch";
 pub const PING: &str = "Ping";
 pub const PONG: &str = "Pong";
 pub const ACK: &str = "Ack";
@@ -64,6 +68,15 @@ pub struct AgentTaskDispatchPayload {
     pub execution_id: String,
     pub cli_provider: String,
     pub resolved_prompt: String,
+    pub idle_timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelTestDispatchPayload {
+    pub test_id: String,
+    pub cli_provider: String,
+    /// 待测试的模型标识，Runner 据此覆盖 CLI 默认模型。
+    pub model_id: String,
     pub idle_timeout_seconds: u64,
 }
 

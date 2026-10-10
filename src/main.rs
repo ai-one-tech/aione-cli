@@ -372,7 +372,7 @@ async fn serve(
         if let (Some(workspace_id), Some(server_url)) =
             (runner_workspace_id.clone(), runner_server_url.clone())
         {
-            let runner_paths = config::Paths::resolve(config.clone(), None)?;
+            let runner_paths = config::Paths::resolve(config.clone(), database.clone())?;
             let token = runner_token.clone();
             tokio::spawn(async move {
                 if let Err(err) =

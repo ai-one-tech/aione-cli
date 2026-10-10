@@ -18,6 +18,9 @@ cells:
     title: run dev
   - command:
       default: >-
+        npm i
+
+
         curl -fsSL https://static.ai-one.org/scripts/kill-process.sh  | bash -s
         -- --port 5173
 

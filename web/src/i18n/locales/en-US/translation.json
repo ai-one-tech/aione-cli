@@ -171,7 +171,13 @@
       "notInstalled": "Not installed",
       "latestVersion": "Latest version {version}",
       "latestVersionLoading": "Latest version ···",
-      "latestVersionError": "⚠️ Failed to parse version"
+      "latestVersionError": "⚠️ Failed to parse version",
+      "test": "Test",
+      "testing": "Testing",
+      "testOk": "Test passed in {ms} ms",
+      "testFailed": "Test failed: {error}",
+      "testDetail": "status: {status} · exit_code: {exitCode}",
+      "testOutput": "CLI output: {output}"
     },
     "installations": {
       "title": "Installation Logs",

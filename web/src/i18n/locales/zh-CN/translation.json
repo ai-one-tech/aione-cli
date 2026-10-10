@@ -171,7 +171,13 @@
       "notInstalled": "未安装",
       "latestVersion": "最新版本 {version}",
       "latestVersionLoading": "最新版本 ···",
-      "latestVersionError": "⚠️ 版本号解析异常"
+      "latestVersionError": "⚠️ 版本号解析异常",
+      "test": "测试",
+      "testing": "测试中",
+      "testOk": "测试通过，耗时 {ms} ms",
+      "testFailed": "测试失败：{error}",
+      "testDetail": "status: {status} · exit_code: {exitCode}",
+      "testOutput": "CLI 输出：{output}"
     },
     "installations": {
       "title": "安装日志",

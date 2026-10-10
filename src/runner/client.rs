@@ -18,14 +18,17 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::config::{Paths, RunnerIdentity};
+use crate::db::Database;
 
 use super::protocol::{
-    AgentTaskDispatchPayload, RunnerAgentScanPayload, RunnerEnvelope, RunnerHeartbeatPayload,
-    RunnerRegisterPayload, ACK, AGENT_SCAN_RESULT, HEARTBEAT, NACK, PING, PONG, REGISTER,
-    REGISTER_ACK, REGISTER_NACK, SCAN_AGENTS_REQUEST,
+    AgentTaskDispatchPayload, ModelTestDispatchPayload, RunnerAgentScanPayload, RunnerEnvelope,
+    RunnerHeartbeatPayload, RunnerRegisterPayload, ACK, AGENT_SCAN_RESULT, HEARTBEAT,
+    MODEL_TEST_DISPATCH, NACK, PING, PONG, REGISTER, REGISTER_ACK, REGISTER_NACK,
+    SCAN_AGENTS_REQUEST,
 };
 use super::{
-    agent_scan, signature, sysinfo_collector, task_executor::TaskExecutor, HEARTBEAT_INTERVAL,
+    agent_scan, cli_invoker::CliInvoker, model_test_executor::ModelTestExecutor, signature,
+    sysinfo_collector, task_executor::TaskExecutor, HEARTBEAT_INTERVAL,
 };
 
 const REGISTER_ACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,9 +52,16 @@ pub async fn run(
 
     let http_client = reqwest::Client::new();
     let ws_endpoint = ws_url(&server_url)?;
+    // cli_invoker 的历史落库指向与主程序相同的 sqlite 文件（WAL 模式下多个
+    // Database/连接池实例访问同一文件是项目已验证的安全模式，见
+    // docs/superpowers/specs/2026-10-09-cli-invoker-design.md）。
+    let cli_db = Database::open(&paths.database).context("opening runner cli_invoker database")?;
+    let cli_invoker = CliInvoker::new(cli_db);
+    cli_invoker.cleanup_old_history();
     // 任务执行器跨 WS 重连共享：本地 execution_id 状态与待重传结果保存在
     // 进程内存中，只有 Runner 进程本身重启才会丢失（已接受的已知局限）。
-    let task_executor = TaskExecutor::new(http_client.clone(), &server_url);
+    let task_executor = TaskExecutor::new(http_client.clone(), &server_url, cli_invoker.clone());
+    let model_test_executor = ModelTestExecutor::new(http_client.clone(), &server_url, cli_invoker);
     let mut backoff = INITIAL_BACKOFF;
     // 一次性安装令牌只在"本地从未成功注册过"（没有 runner_id）时才需要携带；
     // 一旦拿到过 runner_id，后续所有重连都走签名校验，不再消耗/需要 token。
@@ -64,6 +74,7 @@ pub async fn run(
             &mut identity,
             &http_client,
             &task_executor,
+            &model_test_executor,
             &mut pending_token,
         )
         .await
@@ -114,6 +125,7 @@ async fn run_single_connection(
     identity: &mut RunnerIdentity,
     http_client: &reqwest::Client,
     task_executor: &TaskExecutor,
+    model_test_executor: &ModelTestExecutor,
     install_token: &mut Option<String>,
 ) -> anyhow::Result<()> {
     // 建连在本任务中异步进行，本地系统信息/公网 IP 探测可并行完成。
@@ -179,6 +191,9 @@ async fn run_single_connection(
     identity.runner_id = Some(runner_id.clone());
     identity.runner_secret = Some(runner_secret.clone());
     task_executor.set_identity(&runner_id, &runner_secret).await;
+    model_test_executor
+        .set_identity(&runner_id, &runner_secret)
+        .await;
     *install_token = None;
     tracing::info!(runner_id = %runner_id, msg_id = %register_msg_id, "runner registered");
 
@@ -209,7 +224,15 @@ async fn run_single_connection(
             incoming = ws_read.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_incoming(&text, identity, &outbound_tx, task_executor, &mut ws_write).await?;
+                        handle_incoming(
+                            &text,
+                            identity,
+                            &outbound_tx,
+                            task_executor,
+                            model_test_executor,
+                            &mut ws_write,
+                        )
+                        .await?;
                     }
                     Some(Ok(Message::Ping(bytes))) => {
                         let _ = ws_write.send(Message::Pong(bytes)).await;
@@ -230,6 +253,7 @@ async fn handle_incoming(
     identity: &RunnerIdentity,
     outbound_tx: &mpsc::UnboundedSender<Message>,
     task_executor: &TaskExecutor,
+    model_test_executor: &ModelTestExecutor,
     ws_write: &mut (impl SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
 ) -> anyhow::Result<()> {
     let Ok(envelope) = RunnerEnvelope::from_json(text) else {
@@ -257,6 +281,21 @@ async fn handle_incoming(
                     tracing::warn!(
                         msg_id = %envelope.msg_id,
                         "AgentTaskDispatch payload missing or invalid"
+                    );
+                }
+            }
+        }
+        MODEL_TEST_DISPATCH => {
+            match envelope
+                .payload
+                .as_ref()
+                .map(|value| serde_json::from_value::<ModelTestDispatchPayload>(value.clone()))
+            {
+                Some(Ok(payload)) => model_test_executor.handle_dispatch(payload),
+                _ => {
+                    tracing::warn!(
+                        msg_id = %envelope.msg_id,
+                        "ModelTestDispatch payload missing or invalid"
                     );
                 }
             }

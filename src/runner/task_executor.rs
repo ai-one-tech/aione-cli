@@ -3,44 +3,39 @@
 //! 职责：
 //! - 接收 `/runner_ws` 下行的 `AgentTaskDispatch`，按 `execution_id` 做本地
 //!   幂等去重（三态：运行中 / 已完成未确认 / 未见过）。
-//! - 按 `cli_provider` 选择本地 CLI（claude / codex 等），以
-//!   `resolved_prompt` 作为 stdin 启动子进程。
-//! - 基于“最后一次 stdout/stderr 输出时间”判定空闲超时（不是任务开始
-//!   时间），超时强制终止进程并以 `status=timeout` 上报。
+//! - 调用 [`super::cli_invoker`] 统一执行层按 `cli_provider` 跑本地 CLI
+//!   （claude / codex 等），以 `resolved_prompt` 作为 stdin。
 //! - 通过 HTTP `POST /runner/executions/{execution_id}/result` 回传结果；
 //!   回传成功后清除本地缓存，失败则保留并周期性重试（不丢结果）。
 //!
 //! 简化约定（与 design.md 一致）：同一时刻只执行一个任务，后续下发进入
 //! 内存队列串行执行；Runner 进程重启会丢失内存态，这是已接受的已知局限。
+//! （并发限流在更底层的 `cli_invoker` 里统一做，这里的串行队列是业务语义
+//! 约束，不是资源保护手段。）
 
 use std::collections::{HashMap, VecDeque};
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
+use tokio::time::Duration;
 
+use super::cli_invoker::{
+    CliInvoker, InvocationOutcome, InvocationPurpose, InvocationRequest, InvocationStatus,
+};
 use super::protocol::AgentTaskDispatchPayload;
 use super::signature;
 
 /// 未确认结果的 HTTP 回传重试间隔。
 const RESULT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-/// 空闲超时检查间隔。
-const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// 进程退出轮询间隔。
-const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// 每条输出流最多保留的字节数（防止 result_data 无限膨胀）。
-const OUTPUT_CAP_BYTES: usize = 256 * 1024;
 /// result_summary 的最大字符数。
 const SUMMARY_MAX_CHARS: usize = 500;
 
-/// CLI 子进程执行结果状态；`timeout` 与 `success`/`failed` 并列。
+/// CLI 子进程执行结果状态；`timeout` 与 `success`/`failed` 并列。这是
+/// monihub 协议上的三态，比 `cli_invoker::InvocationStatus` 粗——细分的失败
+/// 原因折进 `error_message` 文本里，不改变对外协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionResultStatus {
     Success,
@@ -78,17 +73,30 @@ pub struct ExecutionResult {
     pub duration_ms: i64,
 }
 
-impl ExecutionResult {
-    fn terminal_failure(message: String) -> Self {
-        let now = Utc::now();
-        Self {
-            status: ExecutionResultStatus::Failed,
-            result_summary: message.clone(),
-            result_data: serde_json::json!({}),
-            error_message: Some(message),
-            started_at: now,
-            finished_at: now,
-            duration_ms: 0,
+impl From<InvocationOutcome> for ExecutionResult {
+    fn from(outcome: InvocationOutcome) -> Self {
+        let status = match outcome.status {
+            InvocationStatus::Success => ExecutionResultStatus::Success,
+            InvocationStatus::IdleTimeout | InvocationStatus::TotalTimeout => {
+                ExecutionResultStatus::Timeout
+            }
+            InvocationStatus::Failed
+            | InvocationStatus::UnknownProvider
+            | InvocationStatus::BinaryNotFound
+            | InvocationStatus::SpawnFailed => ExecutionResultStatus::Failed,
+        };
+        let result_summary = summarize_output(&outcome.stdout, &outcome.stderr);
+        ExecutionResult {
+            status,
+            result_summary,
+            result_data: serde_json::json!({
+                "stdout": outcome.stdout,
+                "stderr": outcome.stderr,
+            }),
+            error_message: outcome.error_message,
+            started_at: outcome.started_at,
+            finished_at: outcome.finished_at,
+            duration_ms: outcome.duration_ms,
         }
     }
 }
@@ -130,30 +138,6 @@ pub fn decide_dispatch_action(
     }
 }
 
-/// 空闲超时判定（纯函数，便于单测）：基于最后输出时间，而非任务开始时间。
-pub fn is_idle_timed_out(last_output_ms: u64, now_ms: u64, idle_timeout_seconds: u64) -> bool {
-    now_ms.saturating_sub(last_output_ms) > idle_timeout_seconds.saturating_mul(1000)
-}
-
-/// 按 cli_provider 映射本地 CLI 命令。命名对齐 AGENT_REGISTRY：
-/// claude-code / codex / gemini-cli / hermes。
-pub fn cli_command_for_provider(provider: &str) -> Option<(String, Vec<String>)> {
-    match provider.trim() {
-        "claude-code" | "claude" => Some(("claude".to_string(), vec!["-p".to_string()])),
-        "codex" => Some(("codex".to_string(), vec!["exec".to_string()])),
-        "gemini-cli" | "gemini" => Some(("gemini".to_string(), Vec::new())),
-        "hermes" => Some(("hermes".to_string(), Vec::new())),
-        _ => None,
-    }
-}
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 #[derive(Debug, Clone)]
 struct ExecutorIdentity {
     runner_id: String,
@@ -173,15 +157,17 @@ pub struct TaskExecutor {
     http_client: reqwest::Client,
     server_url: String,
     identity: Arc<Mutex<Option<ExecutorIdentity>>>,
+    cli_invoker: CliInvoker,
 }
 
 impl TaskExecutor {
-    pub fn new(http_client: reqwest::Client, server_url: &str) -> Self {
+    pub fn new(http_client: reqwest::Client, server_url: &str, cli_invoker: CliInvoker) -> Self {
         let executor = Self {
             core: Arc::new(Mutex::new(ExecutorCore::default())),
             http_client,
             server_url: server_url.trim().trim_end_matches('/').to_string(),
             identity: Arc::new(Mutex::new(None)),
+            cli_invoker,
         };
         executor.start_result_retry_ticker();
         executor
@@ -311,7 +297,19 @@ impl TaskExecutor {
             }
         }
 
-        let result = run_cli_process(&payload).await;
+        let outcome = self
+            .cli_invoker
+            .invoke(InvocationRequest {
+                correlation_id: execution_id.clone(),
+                purpose: InvocationPurpose::AgentTask,
+                provider: payload.cli_provider.clone(),
+                model: None,
+                prompt: payload.resolved_prompt.clone(),
+                idle_timeout_seconds: payload.idle_timeout_seconds,
+                extra_env: Vec::new(),
+            })
+            .await;
+        let result: ExecutionResult = outcome.into();
         {
             let mut core = self.core.lock().await;
             core.states.insert(
@@ -426,193 +424,6 @@ impl TaskExecutor {
     }
 }
 
-/// 启动 CLI 子进程并运行到终态。空闲超时基于 last_output_ts 判定。
-async fn run_cli_process(payload: &AgentTaskDispatchPayload) -> ExecutionResult {
-    let started_at = Utc::now();
-
-    let Some((binary, args)) = cli_command_for_provider(&payload.cli_provider) else {
-        let message = format!("不支持的 cli_provider：{}", payload.cli_provider);
-        return ExecutionResult::terminal_failure(message);
-    };
-
-    let mut command = Command::new(&binary);
-    command
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use tokio::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            let message = format!("启动 CLI 子进程失败：{binary}，错误：{error}");
-            return ExecutionResult::terminal_failure(message);
-        }
-    };
-
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let child = Arc::new(Mutex::new(child));
-
-    if let Some(mut stdin) = stdin {
-        let prompt = payload.resolved_prompt.clone();
-        tokio::spawn(async move {
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        });
-    }
-
-    let last_output_ms = Arc::new(AtomicU64::new(now_millis()));
-    let timed_out = Arc::new(AtomicBool::new(false));
-
-    let stdout_handle = spawn_output_reader(stdout, last_output_ms.clone());
-    let stderr_handle = spawn_output_reader(stderr, last_output_ms.clone());
-    let watchdog = spawn_idle_watchdog(
-        child.clone(),
-        last_output_ms.clone(),
-        payload.idle_timeout_seconds,
-        timed_out.clone(),
-    );
-
-    let exit_status = loop {
-        let status = {
-            let mut guard = child.lock().await;
-            match guard.try_wait() {
-                Ok(status) => status,
-                Err(error) => break Err(error),
-            }
-        };
-        match status {
-            Some(exit_status) => break Ok(exit_status),
-            None => tokio::time::sleep(EXIT_POLL_INTERVAL).await,
-        }
-    };
-    watchdog.abort();
-
-    let stdout_text = stdout_handle.await.unwrap_or_default();
-    let stderr_text = stderr_handle.await.unwrap_or_default();
-
-    let finished_at = Utc::now();
-    let duration_ms = (finished_at - started_at).num_milliseconds();
-
-    let status = if timed_out.load(Ordering::Relaxed) {
-        ExecutionResultStatus::Timeout
-    } else if matches!(exit_status, Ok(status) if status.success()) {
-        ExecutionResultStatus::Success
-    } else {
-        ExecutionResultStatus::Failed
-    };
-
-    let (result_summary, error_message) = match status {
-        ExecutionResultStatus::Timeout => {
-            let message = format!(
-                "任务空闲超过 {} 秒无新输出，已强制终止子进程",
-                payload.idle_timeout_seconds
-            );
-            (summarize_output(&stdout_text, &stderr_text), Some(message))
-        }
-        ExecutionResultStatus::Failed => {
-            let exit_detail = match &exit_status {
-                Ok(status) => format!("退出码：{status}"),
-                Err(error) => format!("等待进程退出失败：{error}"),
-            };
-            let message = format!(
-                "CLI 子进程未成功退出（{exit_detail}）；stderr：{}",
-                tail_chars(&stderr_text, 200)
-            );
-            (summarize_output(&stdout_text, &stderr_text), Some(message))
-        }
-        ExecutionResultStatus::Success => (summarize_output(&stdout_text, &stderr_text), None),
-    };
-
-    ExecutionResult {
-        status,
-        result_summary,
-        result_data: serde_json::json!({
-            "stdout": stdout_text,
-            "stderr": stderr_text,
-        }),
-        error_message,
-        started_at,
-        finished_at,
-        duration_ms,
-    }
-}
-
-fn spawn_output_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
-    reader: Option<R>,
-    last_output_ms: Arc<AtomicU64>,
-) -> tokio::task::JoinHandle<String> {
-    tokio::spawn(async move {
-        let mut text = String::new();
-        let Some(mut reader) = reader else {
-            return text;
-        };
-        let mut buffer = [0u8; 4096];
-        loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read_bytes) => {
-                    last_output_ms.store(now_millis(), Ordering::Relaxed);
-                    append_capped(&mut text, &buffer[..read_bytes]);
-                }
-            }
-        }
-        text
-    })
-}
-
-fn spawn_idle_watchdog(
-    child: Arc<Mutex<Child>>,
-    last_output_ms: Arc<AtomicU64>,
-    idle_timeout_seconds: u64,
-    timed_out: Arc<AtomicBool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(IDLE_CHECK_INTERVAL).await;
-            if is_idle_timed_out(
-                last_output_ms.load(Ordering::Relaxed),
-                now_millis(),
-                idle_timeout_seconds,
-            ) {
-                timed_out.store(true, Ordering::Relaxed);
-                if let Ok(mut guard) = child.try_lock() {
-                    let _ = guard.kill().await;
-                } else {
-                    let mut guard = child.lock().await;
-                    let _ = guard.kill().await;
-                }
-                tracing::warn!(
-                    idle_timeout_seconds,
-                    "agent task idle timeout reached; killed CLI process"
-                );
-                return;
-            }
-        }
-    })
-}
-
-fn append_capped(text: &mut String, bytes: &[u8]) {
-    if text.len() >= OUTPUT_CAP_BYTES {
-        return;
-    }
-    let available = OUTPUT_CAP_BYTES - text.len();
-    let slice = &bytes[..available.min(bytes.len())];
-    // 容忍多字节 UTF-8 被截断：用 from_utf8_lossy 兜底。
-    text.push_str(&String::from_utf8_lossy(slice));
-    if text.len() >= OUTPUT_CAP_BYTES {
-        text.push_str("\n...（输出已截断）");
-    }
-}
-
 fn summarize_output(stdout: &str, stderr: &str) -> String {
     let source = if !stdout.trim().is_empty() {
         stdout
@@ -696,143 +507,5 @@ mod tests {
             decide_dispatch_action(None, true),
             DispatchAction::QueueForSerialExecution
         );
-    }
-
-    #[test]
-    fn idle_timeout_uses_last_output_time_not_start_time() {
-        // 距最后输出 1.2s，阈值 1s → 判定超时。
-        assert!(is_idle_timed_out(1000, 2200, 1));
-        // 距最后输出 0.8s，阈值 1s → 未超时（即使总耗时更久也不误杀）。
-        assert!(!is_idle_timed_out(1000, 1800, 1));
-        // 持续有输出：每次检查点都刚刷新过。
-        assert!(!is_idle_timed_out(5000, 5400, 1));
-    }
-
-    #[test]
-    fn maps_known_providers_to_local_cli_commands() {
-        assert_eq!(
-            cli_command_for_provider("claude-code"),
-            Some(("claude".to_string(), vec!["-p".to_string()]))
-        );
-        assert_eq!(
-            cli_command_for_provider("codex"),
-            Some(("codex".to_string(), vec!["exec".to_string()]))
-        );
-        assert!(cli_command_for_provider("unknown").is_none());
-    }
-
-    #[tokio::test]
-    async fn idle_timeout_kills_silent_process() {
-        // 直接调用 run_cli_process 的内部路径不可行（其按 provider 选命令），
-        // 这里绕过 provider 映射，用相同执行内核验证超时行为。
-        // exec 让 sh 被替换为 sleep，kill 直接命中目标进程，管道随之关闭。
-        let result =
-            run_test_process("sh", &["-c", "echo start; exec sleep 10"], "unused", 1).await;
-        assert_eq!(result.status, ExecutionResultStatus::Timeout);
-        assert!(result.error_message.unwrap().contains("强制终止"));
-        assert!(result.duration_ms < 5000, "should be killed quickly");
-    }
-
-    #[tokio::test]
-    async fn continuous_output_is_not_killed() {
-        // 每 0.3s 输出一次，总时长约 1.8s，超过 1s 的空闲阈值，
-        // 但输出间隔始终小于阈值 → 不应被判定超时。
-        let script = "for i in 1 2 3 4 5 6; do echo tick-$i; sleep 0.3; done";
-        let result = run_test_process("sh", &["-c", script], "unused", 1).await;
-        assert_eq!(result.status, ExecutionResultStatus::Success);
-        assert!(result.error_message.is_none());
-        assert!(
-            result.duration_ms >= 1500,
-            "process should run to completion"
-        );
-    }
-
-    #[tokio::test]
-    async fn prompt_is_written_to_child_stdin() {
-        let result = run_test_process("sh", &["-c", "read line; echo got:$line"], "hello", 5).await;
-        assert_eq!(result.status, ExecutionResultStatus::Success);
-        assert_eq!(result.result_summary, "got:hello");
-        assert!(result.duration_ms < 5000);
-    }
-
-    /// 与 run_cli_process 相同的执行内核，但允许测试注入任意命令。
-    async fn run_test_process(
-        binary: &str,
-        args: &[&str],
-        prompt: &str,
-        idle_timeout_seconds: u64,
-    ) -> ExecutionResult {
-        let started_at = Utc::now();
-        let mut command = Command::new(binary);
-        command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().expect("spawn test child");
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let child = Arc::new(Mutex::new(child));
-
-        if let Some(mut stdin) = stdin {
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-
-        let last_output_ms = Arc::new(AtomicU64::new(now_millis()));
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let stdout_handle = spawn_output_reader(stdout, last_output_ms.clone());
-        let stderr_handle = spawn_output_reader(stderr, last_output_ms.clone());
-        let watchdog = spawn_idle_watchdog(
-            child.clone(),
-            last_output_ms.clone(),
-            idle_timeout_seconds,
-            timed_out.clone(),
-        );
-
-        let exit_status = loop {
-            let status = {
-                let mut guard = child.lock().await;
-                guard.try_wait().expect("try_wait")
-            };
-            match status {
-                Some(exit_status) => break exit_status,
-                None => tokio::time::sleep(EXIT_POLL_INTERVAL).await,
-            }
-        };
-        watchdog.abort();
-        let stdout_text = stdout_handle.await.unwrap_or_default();
-        let stderr_text = stderr_handle.await.unwrap_or_default();
-        let finished_at = Utc::now();
-
-        let status = if timed_out.load(Ordering::Relaxed) {
-            ExecutionResultStatus::Timeout
-        } else if exit_status.success() {
-            ExecutionResultStatus::Success
-        } else {
-            ExecutionResultStatus::Failed
-        };
-
-        let error_message = if status == ExecutionResultStatus::Timeout {
-            Some(format!(
-                "任务空闲超过 {idle_timeout_seconds} 秒无新输出，已强制终止子进程"
-            ))
-        } else {
-            None
-        };
-
-        ExecutionResult {
-            status,
-            result_summary: summarize_output(&stdout_text, &stderr_text),
-            result_data: serde_json::json!({
-                "stdout": stdout_text,
-                "stderr": stderr_text,
-            }),
-            error_message,
-            started_at,
-            finished_at,
-            duration_ms: (finished_at - started_at).num_milliseconds(),
-        }
     }
 }

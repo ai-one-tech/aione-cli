@@ -48,6 +48,12 @@ export function useUpgradeAgent() {
   })
 }
 
+export function useTestAgent() {
+  return useMutation({
+    mutationFn: (agentId: string) => agentProviderApi.testAgent(agentId),
+  })
+}
+
 export function useAgentConfigs(agentId: string | null) {
   return useQuery({
     queryKey: agentId ? agentKeys.configs(agentId) : (['agent-provider', 'agents', 'noop'] as const),

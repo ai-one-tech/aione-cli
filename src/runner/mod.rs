@@ -8,13 +8,19 @@
 //! - [`signature`]：与服务端一致的 HMAC-SHA256 签名实现。
 //! - [`sysinfo_collector`]：硬件/软件信息采集，填充 Register/Heartbeat payload。
 //! - [`agent_scan`]：Agent / Skills / MCP 只读发现，产出 `AgentScanResult`。
-//! - [`task_executor`]：智能体任务执行（AgentTaskDispatch → 子进程 → HTTP 结果回传）。
+//! - [`cli_invoker`]：统一 CLI 调用层（注册表 + 预检 + 并发上限 + 双重超时 +
+//!   结构化日志/历史落库），供 `task_executor` / `model_test_executor` 共用。
+//!   设计见 `docs/superpowers/specs/2026-10-09-cli-invoker-design.md`。
+//! - [`task_executor`]：智能体任务执行（AgentTaskDispatch → cli_invoker → HTTP 结果回传）。
+//! - [`model_test_executor`]：模型可用性测试（ModelTestDispatch → cli_invoker → HTTP 结果回传）。
 //! - [`client`]：WebSocket 客户端本体（连接、握手、心跳、下行指令分发）。
 //! - [`upgrade`]：`aione-cli runner upgrade` 子命令的自更新流程。
 
 pub mod agent_scan;
+pub mod cli_invoker;
 pub mod client;
 pub mod identity;
+pub mod model_test_executor;
 pub mod protocol;
 pub mod signature;
 pub mod sysinfo_collector;
