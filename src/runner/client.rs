@@ -36,6 +36,66 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
+/// 服务端明确拒绝了 Register（区别于网络/超时类错误）。
+#[derive(Debug)]
+struct RegisterRejected(String);
+
+impl std::fmt::Display for RegisterRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Register rejected by server: {}", self.0)
+    }
+}
+
+impl std::error::Error for RegisterRejected {}
+
+/// 安装令牌的使用策略。
+///
+/// 已有 `runner_id` 时默认走签名重连、不带令牌（`service install` 会把令牌永久写进
+/// 服务启动参数，每次重启都带令牌必被"已使用"拒绝）。只有签名注册被服务端拒绝
+/// （例如服务端已轮换密钥而本地没来得及保存）时，才回退使用传入的令牌重新注册；
+/// 令牌也被拒绝则丢弃，之后只走签名路径。
+struct TokenFallback {
+    pending: Option<String>,
+    use_token: bool,
+}
+
+impl TokenFallback {
+    fn new(install_token: Option<String>, has_runner_id: bool) -> Self {
+        let use_token = install_token.is_some() && !has_runner_id;
+        Self {
+            pending: install_token,
+            use_token,
+        }
+    }
+
+    fn token_for_attempt(&self) -> Option<String> {
+        if self.use_token {
+            self.pending.clone()
+        } else {
+            None
+        }
+    }
+
+    /// 一次连接尝试结束后更新状态；返回 true 表示应立刻用令牌重试。
+    fn on_attempt_finished(
+        &mut self,
+        used_token: bool,
+        token_consumed: bool,
+        rejected: bool,
+    ) -> bool {
+        if used_token && (token_consumed || rejected) {
+            self.pending = None;
+            self.use_token = false;
+            return false;
+        }
+        if rejected && !used_token && self.pending.is_some() {
+            self.use_token = true;
+            return true;
+        }
+        false
+    }
+}
+
 /// Runner 客户端常驻主循环：一机一 workspace 预检 → 加载/生成身份 →
 /// 不断重连直到进程被终止。供 `aione-cli runner start` 调用，不会自己返回
 /// （除非预检失败）。
@@ -67,23 +127,26 @@ pub async fn run(
     let task_executor = TaskExecutor::new(http_client.clone(), &server_url, cli_invoker.clone());
     let model_test_executor = ModelTestExecutor::new(http_client.clone(), &server_url, cli_invoker);
     let mut backoff = INITIAL_BACKOFF;
-    // 一次性安装令牌只在"本地从未成功注册过"（没有 runner_id）时才需要携带；
-    // 一旦拿到过 runner_id，后续所有重连都走签名校验，不再消耗/需要 token。
-    let mut pending_token = install_token.filter(|_| identity.runner_id.is_none());
+    let mut token_fallback = TokenFallback::new(install_token, identity.runner_id.is_some());
 
     loop {
         let connected_at = std::time::Instant::now();
-        match run_single_connection(
+        let mut attempt_token = token_fallback.token_for_attempt();
+        let used_token = attempt_token.is_some();
+        let result = run_single_connection(
             &paths,
             &ws_endpoint,
             &mut identity,
             public_ip.as_deref(),
             &task_executor,
             &model_test_executor,
-            &mut pending_token,
+            &mut attempt_token,
         )
-        .await
-        {
+        .await;
+        let rejected = matches!(&result, Err(e) if e.downcast_ref::<RegisterRejected>().is_some());
+        let retry_with_token =
+            token_fallback.on_attempt_finished(used_token, attempt_token.is_none(), rejected);
+        match result {
             Ok(()) => {
                 tracing::info!(
                     connection_alive_secs = connected_at.elapsed().as_secs(),
@@ -98,6 +161,13 @@ pub async fn run(
                     "runner connection failed; retrying with backoff"
                 );
             }
+        }
+        if retry_with_token {
+            tracing::warn!("signature register rejected; retrying with the provided install token");
+            continue;
+        }
+        if used_token && rejected {
+            tracing::warn!("install token was rejected by server; falling back to signature only");
         }
         tracing::debug!(backoff_secs = backoff.as_secs(), "waiting before reconnect");
         tokio::time::sleep(backoff).await;
@@ -183,7 +253,7 @@ async fn run_single_connection(
             .and_then(|p| p.get("error_message"))
             .and_then(|v| v.as_str())
             .unwrap_or("Register rejected");
-        bail!("Register rejected by server: {message}");
+        return Err(RegisterRejected(message.to_string()).into());
     }
     let payload = ack_envelope
         .payload
@@ -476,6 +546,54 @@ fn sign_envelope(envelope: &mut RunnerEnvelope, runner_secret: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_fallback_ignores_token_when_runner_id_exists() {
+        let state = TokenFallback::new(Some("tok".into()), true);
+        assert_eq!(state.token_for_attempt(), None);
+    }
+
+    #[test]
+    fn token_fallback_uses_token_for_first_install() {
+        let state = TokenFallback::new(Some("tok".into()), false);
+        assert_eq!(state.token_for_attempt().as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn token_fallback_switches_to_token_after_signature_rejected() {
+        let mut state = TokenFallback::new(Some("tok".into()), true);
+        assert!(state.on_attempt_finished(false, false, true));
+        assert_eq!(state.token_for_attempt().as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn token_fallback_without_token_never_retries() {
+        let mut state = TokenFallback::new(None, true);
+        assert!(!state.on_attempt_finished(false, false, true));
+        assert_eq!(state.token_for_attempt(), None);
+    }
+
+    #[test]
+    fn token_fallback_drops_token_once_rejected() {
+        let mut state = TokenFallback::new(Some("tok".into()), true);
+        assert!(state.on_attempt_finished(false, false, true));
+        assert!(!state.on_attempt_finished(true, false, true));
+        assert_eq!(state.token_for_attempt(), None);
+    }
+
+    #[test]
+    fn token_fallback_drops_token_once_consumed() {
+        let mut state = TokenFallback::new(Some("tok".into()), false);
+        assert!(!state.on_attempt_finished(true, true, false));
+        assert_eq!(state.token_for_attempt(), None);
+    }
+
+    #[test]
+    fn token_fallback_keeps_token_on_network_error() {
+        let mut state = TokenFallback::new(Some("tok".into()), false);
+        assert!(!state.on_attempt_finished(true, false, false));
+        assert_eq!(state.token_for_attempt().as_deref(), Some("tok"));
+    }
 
     #[test]
     fn ws_url_converts_https_to_wss() {
