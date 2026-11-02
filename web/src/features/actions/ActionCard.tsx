@@ -315,7 +315,7 @@ export function ActionCard({
             )}
             {autoStart && (
               <Badge
-                className="shrink-0"
+                className="h-5 shrink-0 px-1.5 text-[11px]"
                 tone="warning"
                 title={t('autoStart.badgeTooltip')}
                 aria-label={t('autoStart.badgeTooltip')}
@@ -323,10 +323,10 @@ export function ActionCard({
                 {t('autoStart.badge')}
               </Badge>
             )}
-            <Badge className="shrink-0" tone="default" title={action.group}>
+            <Badge className="h-5 shrink-0 px-1.5 text-[11px]" tone="default" title={action.group}>
               {action.group}
             </Badge>
-            <h2 className="truncate text-base font-semibold">{action.name}</h2>
+            <h2 className="truncate text-sm font-semibold">{action.name}</h2>
           </div>
           {shortcutSelected && (
             <div
@@ -377,34 +377,34 @@ export function ActionCard({
               {runningForLabel}
             </span>
           )}
-          <Badge tone={statusTone(status)}>{statusLabel(t, status)}</Badge>
+          <Badge className="h-5 px-1.5 text-[11px]" tone={statusTone(status)}>{statusLabel(t, status)}</Badge>
           <PortsBar targetKind="action" targetId={action.id} />
-          <Button variant="ghost" className="h-6 w-6 px-0" onClick={(event) => { event.stopPropagation(); onView(action) }} aria-label={t('action.view')} title={t('action.view')}>
-            <Eye className="h-4 w-4" />
+          <Button variant="ghost" className="h-5 w-5 px-0" onClick={(event) => { event.stopPropagation(); onView(action) }} aria-label={t('action.view')} title={t('action.view')}>
+            <Eye className="h-3.5 w-3.5" />
           </Button>
           {!readOnly && (
             <>
               <Button
                 variant="ghost"
-                className="h-6 w-6 px-0"
+                className="h-5 w-5 px-0"
                 onClick={(event) => {
                   event.stopPropagation()
                   onEdit(action)
                 }}
                 aria-label={t('action.edit')}
               >
-                <Pencil className="h-4 w-4" />
+                <Pencil className="h-3.5 w-3.5" />
               </Button>
               <Button
                 variant="ghost"
-                className="h-6 w-6 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+                className="h-5 w-5 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
                 onClick={(event) => {
                   event.stopPropagation()
                   onDelete(action)
                 }}
                 aria-label={t('action.delete')}
               >
-                <Trash2 className="h-4 w-4" />
+                <Trash2 className="h-3.5 w-3.5" />
               </Button>
             </>
           )}
@@ -413,41 +413,44 @@ export function ActionCard({
       <div className="flex shrink-0 flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Button
+            className="h-8 px-2.5 text-xs"
             onClick={(event) => {
               event.stopPropagation()
               onRun(action.id)
             }}
             disabled={isLive}
           >
-            <Play className="h-4 w-4" />
+            <Play className="h-3.5 w-3.5" />
             {t('action.run')}
           </Button>
           <Button
             variant="secondary"
+            className="h-8 px-2.5 text-xs"
             onClick={(event) => {
               event.stopPropagation()
               onRestart(action, run)
             }}
           >
-            <RefreshCw className="h-4 w-4" />
+            <RefreshCw className="h-3.5 w-3.5" />
             {t('action.restart')}
           </Button>
           <Button
             variant="outline"
+            className="h-8 px-2.5 text-xs"
             onClick={(event) => {
               event.stopPropagation()
               if (run) onStop(run.id)
             }}
             disabled={!isLive || !run}
           >
-            <Square className="h-4 w-4" />
+            <Square className="h-3.5 w-3.5" />
             {t('action.stop')}
           </Button>
         </div>
         <div className="ml-auto flex items-center gap-2">
           <Button
             variant="outline"
-            className="h-9 w-9 px-0"
+            className="h-8 w-8 px-0"
             onClick={(event) => {
               event.stopPropagation()
               onOpenHistory(action)
@@ -455,11 +458,11 @@ export function ActionCard({
             aria-label={t('action.history')}
             title={t('action.history')}
           >
-            <History className="h-4 w-4" />
+            <History className="h-3.5 w-3.5" />
           </Button>
           <Button
             variant="outline"
-            className="h-9 w-9 px-0"
+            className="h-8 w-8 px-0"
             onClick={(event) => {
               event.stopPropagation()
               onScrollLogToBottom(action.id)
@@ -468,11 +471,11 @@ export function ActionCard({
             aria-label={t('action.scrollLogBottom')}
             title={t('action.scrollLogBottom')}
           >
-            <ArrowDownToLine className="h-4 w-4" />
+            <ArrowDownToLine className="h-3.5 w-3.5" />
           </Button>
           <Button
             variant="outline"
-            className="h-9 w-9 px-0"
+            className="h-8 w-8 px-0"
             onClick={(event) => {
               event.stopPropagation()
               if (run) onClearLogs(action.id, run.id)
@@ -481,11 +484,11 @@ export function ActionCard({
             aria-label={t('action.clearLogs')}
             title={t('action.clearLogs')}
           >
-            <Eraser className="h-4 w-4" />
+            <Eraser className="h-3.5 w-3.5" />
           </Button>
           <Button
             variant="outline"
-            className="h-9 w-9 px-0"
+            className="h-8 w-8 px-0"
             onClick={(event) => {
               event.stopPropagation()
               if (run) onExpandLogs(run.id)
@@ -494,7 +497,7 @@ export function ActionCard({
             aria-label={t('action.expandLogs')}
             title={t('action.expandLogs')}
           >
-            <Maximize2 className="h-4 w-4" />
+            <Maximize2 className="h-3.5 w-3.5" />
           </Button>
         </div>
       </div>
@@ -512,7 +515,7 @@ export function ActionCard({
         onScroll={(event) => {
           stickyLogRefs.current[action.id] = isScrolledToBottom(event.currentTarget)
         }}
-        className="min-h-0 flex-1 overflow-auto rounded-md border bg-black p-1 font-mono text-xs dark:bg-slate-950"
+        className="min-h-0 flex-1 overflow-auto rounded-md border bg-black p-1 font-mono text-[11px] dark:bg-slate-950"
       >
         <div className="mb-2 flex items-center gap-2 text-slate-500">
           <Terminal className="h-3.5 w-3.5 text-primary" />

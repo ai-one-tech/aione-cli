@@ -395,12 +395,12 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
         {/* Header */}
         <div className="flex items-start justify-between border-b px-5 py-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-md bg-gradient-to-br from-rose-500 to-orange-400 text-sm font-bold text-white">
+            <div className="flex h-9 w-10 items-center justify-center rounded-md bg-gradient-to-br from-rose-500 to-orange-400 text-xs font-bold text-white">
               {(name || initial?.name || '?').slice(0, 2).toUpperCase()}
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-base font-semibold">
+                <h3 className="text-sm font-semibold">
                   {isEditing ? name || initial?.name : t('agentProvider.providers.editTitle')}
                 </h3>
                 {isOfficial && (
@@ -431,7 +431,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
             className="rounded-md p-1 text-muted-foreground hover:bg-muted"
             aria-label={t('agentProvider.common.cancel')}
           >
-            <X className="h-4 w-4" />
+            <X className="h-3.5 w-3.5" />
           </button>
         </div>
 
@@ -439,10 +439,10 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {/* API 代理地址 */}
           <div>
-            <label className="mb-1 block text-sm font-medium">
+            <label className="mb-1 block text-xs font-medium">
               {t('agentProvider.providers.fields.baseUrl')}
             </label>
-            <Input
+            <Input className="h-8 text-xs"
               value={baseUrl}
               onChange={(e) => handleBaseUrlChange(e.target.value)}
               placeholder="https://your-api-endpoint.com/v1"
@@ -455,7 +455,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
           {/* API Key */}
           <div>
             <div className="mb-1 flex items-center justify-between">
-              <label className="block text-sm font-medium">
+              <label className="block text-xs font-medium">
                 {t('agentProvider.providers.fields.apiKey')}
               </label>
               <button
@@ -466,7 +466,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                 {showApiKey ? '隐藏' : '显示'}
               </button>
             </div>
-            <Input
+            <Input className="h-8 text-xs"
               type={showApiKey ? 'text' : 'password'}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
@@ -476,7 +476,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
 
           {/* 连通性检查 — 始终渲染; 无 providerId 时按钮禁用 + 提示条 */}
           <div>
-            <label className="mb-1 block text-sm font-medium">
+            <label className="mb-1 block text-xs font-medium">
               {t('agentProvider.providers.checkTitle')}
             </label>
             <p className="mb-2 text-xs text-muted-foreground">
@@ -486,7 +486,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
               <select
                 value={checkModelId}
                 onChange={(e) => setCheckModelId(e.target.value)}
-                className="flex h-10 flex-1 rounded-md border bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex h-9 flex-1 rounded-md border bg-background px-3 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                 disabled={!providerId || enabledModels.length === 0}
               >
                 <option value="">
@@ -506,7 +506,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                 type="button"
                 onClick={handleCheck}
                 disabled={!providerId || !checkModelId || checking}
-                className="h-10 rounded-md border px-4 text-sm transition-colors hover:border-emerald-500 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-50"
+                className="h-9 rounded-md border px-4 text-xs transition-colors hover:border-emerald-500 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {checking
                   ? t('agentProvider.common.loading')
@@ -534,17 +534,17 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
 
           {/* 二级字段：名称 / 协议 / 官网 / 备注（与其他字段一样平铺，不再使用折叠区） */}
           <div>
-            <label className="mb-1 block text-sm font-medium">
+            <label className="mb-1 block text-xs font-medium">
               {t('agentProvider.providers.fields.name')}
             </label>
-            <Input
+            <Input className="h-8 text-xs"
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="留空将自动从请求地址域名推断"
             />
           </div>
           <div>
-            <label className="mb-1 block text-sm font-medium">
+            <label className="mb-1 block text-xs font-medium">
               {t('agentProvider.providers.fields.supportedProtocols')}
             </label>
             <div className="grid grid-cols-3 gap-2 rounded-md border p-2">
@@ -563,11 +563,11 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
             </div>
           </div>
           <div>
-            <label className="mb-1 block text-sm font-medium">
+            <label className="mb-1 block text-xs font-medium">
               {t('agentProvider.providers.fields.website')}
             </label>
             <div className="flex items-center gap-2">
-              <Input
+              <Input className="h-8 text-xs"
                 value={website ?? ''}
                 onChange={(e) => setWebsite(e.target.value)}
                 placeholder="https://example.com"
@@ -579,7 +579,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                   rel="noreferrer"
                   className="text-muted-foreground hover:text-primary"
                 >
-                  <ExternalLink className="h-4 w-4" />
+                  <ExternalLink className="h-3.5 w-3.5" />
                 </a>
               )}
             </div>
@@ -595,7 +595,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                   左侧 RefreshCw → 批量拉取 (handleFetchModels).
                   右侧 Plus → 展开 inline 新增单条面板 (setAddOpen). */}
               <div className="mb-2 flex items-center gap-2">
-                <div className="text-sm font-medium">
+                <div className="text-xs font-medium">
                   {t('agentProvider.providers.modelsTitle')}{' '}
                   <span className="text-xs text-muted-foreground">({models.length})</span>
                 </div>
@@ -633,7 +633,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                     {fetchMut.isPending ? (
                       <span className="text-[10px]">···</span>
                     ) : (
-                      <RefreshCw className="h-4 w-4" />
+                      <RefreshCw className="h-3.5 w-3.5" />
                     )}
                   </button>
                   {/* 新增: 展开 inline 面板手动加一条模型 */}
@@ -651,7 +651,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                     }
                     className="flex h-8 w-8 items-center justify-center rounded-md border text-muted-foreground transition-colors hover:border-emerald-500 hover:text-emerald-600 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <Plus className="h-4 w-4" />
+                    <Plus className="h-3.5 w-3.5" />
                   </button>
                 </div>
               </div>
@@ -815,7 +815,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                                 {(m.label ?? m.model_id).slice(0, 2).toUpperCase()}
                               </div>
                               <div>
-                                <div className="text-sm font-medium">
+                                <div className="text-xs font-medium">
                                   {m.label ?? m.model_id}
                                 </div>
                                 <div className="text-xs text-muted-foreground">
@@ -831,7 +831,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                               disabled={toggleMut.isPending}
                               className="relative h-5 w-9 rounded-full bg-emerald-500 transition-colors disabled:opacity-50"
                             >
-                              <span className="absolute right-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow" />
+                              <span className="absolute right-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow" />
                             </button>
                           </li>
                         ))}
@@ -858,7 +858,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                                 {(m.label ?? m.model_id).slice(0, 2).toUpperCase()}
                               </div>
                               <div>
-                                <div className="text-sm font-medium">
+                                <div className="text-xs font-medium">
                                   {m.label ?? m.model_id}
                                 </div>
                                 <div className="text-xs text-muted-foreground">
@@ -874,7 +874,7 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
                               disabled={toggleMut.isPending}
                               className="relative h-5 w-9 rounded-full bg-muted transition-colors disabled:opacity-50"
                             >
-                              <span className="absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow" />
+                              <span className="absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow" />
                             </button>
                           </li>
                         ))}
@@ -888,12 +888,12 @@ const isEditing = mode === 'edit' || (mode === 'create' && !!createdProvider)
 
         {/* Footer */}
         <div className="flex justify-end gap-2 border-t px-5 py-3">
-          <Button variant="ghost" onClick={onClose} disabled={submitting}>
+          <Button className="h-8 px-2.5 text-xs" variant="ghost" onClick={onClose} disabled={submitting}>
           {mode !== 'edit' && !createdProvider
               ? t('agentProvider.common.cancel')
               : t('agentProvider.common.close')}
           </Button>
-          <Button
+          <Button className="h-8 px-2.5 text-xs"
             onClick={handleSubmit}
             disabled={submitting || !baseUrl || !protocol || !(name.trim() || inferNameFromBaseUrl(baseUrl))}
           >

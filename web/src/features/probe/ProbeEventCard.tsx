@@ -30,7 +30,7 @@ export function ProbeEventCard({ event, onOpenDetail }: { event: ProbeEvent; onO
           {new Date(event.created_at).toLocaleString(language)}
         </span>
       </div>
-      <p className="line-clamp-2 break-words text-sm font-medium">{event.message || t('probe.noMessage')}</p>
+      <p className="line-clamp-2 break-words text-xs font-medium">{event.message || t('probe.noMessage')}</p>
     </Card>
   )
 }

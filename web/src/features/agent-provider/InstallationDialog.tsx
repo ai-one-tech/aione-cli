@@ -208,7 +208,7 @@ export function InstallationDialog({
     <Dialog open={open} title={title} onClose={handleClose}>
       <div className="space-y-3">
         {stopError && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-sm text-destructive">
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
             {stopError}
           </div>
         )}
@@ -231,9 +231,9 @@ export function InstallationDialog({
         </div>
 
         {status === 'failed' && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
             <div className="flex items-center gap-2 font-medium">
-              <AlertCircle className="h-4 w-4 shrink-0" />
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
               <span>
                 {installation?.kind === 'upgrade'
                   ? t('agentProvider.installations.upgradeFailed')
@@ -252,7 +252,7 @@ export function InstallationDialog({
 
       <div className="mt-4 flex items-center justify-end gap-2 border-t pt-3">
         {status === 'running' && (
-          <Button
+          <Button className="h-8 px-2.5 text-xs"
             type="button"
             variant="destructive"
             onClick={handleCancel}
@@ -262,18 +262,18 @@ export function InstallationDialog({
           </Button>
         )}
         {status === 'failed' && onRetry && (
-          <Button
+          <Button className="h-8 px-2.5 text-xs"
             type="button"
             onClick={onRetry}
             disabled={retryPending}
           >
             {retryPending && (
-              <Loader2 className="mr-1.5 h-4 w-4 animate-spin" aria-hidden="true" />
+              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
             )}
             {t('agentProvider.installations.retry')}
           </Button>
         )}
-        <Button type="button" variant="ghost" onClick={handleClose}>
+        <Button className="h-8 px-2.5 text-xs" type="button" variant="ghost" onClick={handleClose}>
           {t('agentProvider.installations.close')}
         </Button>
       </div>

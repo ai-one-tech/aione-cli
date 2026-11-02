@@ -136,7 +136,7 @@ export function LocalToolsPanel({
                 <button
                   type="button"
                   className={
-                    'flex w-full flex-col items-start gap-0.5 rounded-md border px-3 py-2 text-left text-sm transition-colors ' +
+                    'flex w-full flex-col items-start gap-0.5 rounded-md border px-3 py-2 text-left text-xs transition-colors ' +
                     (selected
                       ? 'border-primary bg-primary/10 text-foreground'
                       : 'border-transparent text-muted-foreground hover:bg-accent hover:text-accent-foreground')
@@ -157,7 +157,7 @@ export function LocalToolsPanel({
       <section className="min-w-0 space-y-3">
         {active === null ? (
           <div className="flex items-center justify-center rounded-md border bg-card py-12">
-            <p className="text-sm text-muted-foreground">
+            <p className="text-xs text-muted-foreground">
               {t('localTools.selectPrompt')}
             </p>
           </div>
@@ -169,7 +169,7 @@ export function LocalToolsPanel({
           <IntranetTunnelTool onJumpToLinkedRecord={onJumpToLinkedRecord} />
         ) : (
           <div className="flex items-center justify-center rounded-md border bg-card py-12">
-            <p className="text-sm text-muted-foreground">
+            <p className="text-xs text-muted-foreground">
               {t('probe.subMenu.comingSoon')}
             </p>
           </div>
@@ -341,22 +341,22 @@ function LocalProcessesTool() {
     <div className="space-y-3">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="space-y-1">
-          <h3 className="text-base font-semibold">{t('localProcesses.title')}</h3>
+          <h3 className="text-sm font-semibold">{t('localProcesses.title')}</h3>
           <p className="text-xs text-muted-foreground">{t('localProcesses.description')}</p>
         </div>
         <Button
           type="button"
           variant="outline"
-          className="h-9 gap-1.5 px-3 text-sm"
+          className="h-8 gap-1.5 px-3 text-xs"
           onClick={() => void refresh()}
           disabled={loading}
           aria-label={t('localProcesses.refresh')}
           title={t('localProcesses.refresh')}
         >
           {loading ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
-            <RefreshCw className="h-4 w-4" />
+            <RefreshCw className="h-3.5 w-3.5" />
           )}
           {t('localProcesses.refresh')}
         </Button>
@@ -364,15 +364,15 @@ function LocalProcessesTool() {
 
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative flex-1 min-w-[16rem]">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
             value={filter}
             onChange={(event) => setFilter(event.target.value)}
             placeholder={t('localProcesses.searchPlaceholder')}
-            className="h-10 pl-9 pr-3"
+            className="h-9 pl-9 pr-3"
           />
         </div>
-        <label className="flex h-10 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm">
+        <label className="flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-xs">
           <Checkbox
             checked={onlyListening}
             onChange={(event) => setOnlyListening(event.target.checked)}
@@ -385,7 +385,7 @@ function LocalProcessesTool() {
         <div
           role="status"
           className={
-            'flex items-start justify-between gap-2 rounded-md border p-3 text-sm ' +
+            'flex items-start justify-between gap-2 rounded-md border p-3 text-xs ' +
             (stopMessage.kind === 'success'
               ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
               : 'border-destructive/40 bg-destructive/10 text-destructive')
@@ -405,7 +405,7 @@ function LocalProcessesTool() {
       )}
 
       <div className="overflow-hidden rounded-md border">
-        <table className="w-full text-sm">
+        <table className="w-full text-xs">
           <thead className="bg-muted/50 text-xs uppercase tracking-wide text-muted-foreground">
             <tr>
               <th className="px-3 py-2 text-left font-medium">{t('localProcesses.col.pid')}</th>
@@ -417,7 +417,7 @@ function LocalProcessesTool() {
           <tbody>
             {filtered.length === 0 && (
               <tr>
-                <td colSpan={4} className="px-3 py-6 text-center text-sm text-muted-foreground">
+                <td colSpan={4} className="px-3 py-6 text-center text-xs text-muted-foreground">
                   {loadFailed
                     ? t('localProcesses.loadFailed')
                     : loading
@@ -492,7 +492,7 @@ function LocalProcessesTool() {
             <Button
               type="button"
               variant="outline"
-              className="h-9 px-3 text-sm"
+              className="h-8 px-3 text-xs"
               onClick={() => {
                 setPendingStop(null)
                 setForceKill(false)
@@ -504,12 +504,12 @@ function LocalProcessesTool() {
             <Button
               type="button"
               variant="destructive"
-              className="h-9 px-3 text-sm"
+              className="h-8 px-3 text-xs"
               onClick={() => void handleConfirmStop()}
               disabled={stopping}
             >
               {stopping ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : null}
               {t('localProcesses.confirmStop')}
             </Button>
@@ -517,7 +517,7 @@ function LocalProcessesTool() {
         }
       >
         {pendingStop && (
-          <div className="space-y-3 text-sm">
+          <div className="space-y-3 text-xs">
             <p>
               {pendingStop.ports.length > 0
                 ? t('localProcesses.confirmBodyWithPorts', {
@@ -540,7 +540,7 @@ function LocalProcessesTool() {
                 onChange={(event) => setForceKill(event.target.checked)}
               />
               <div className="space-y-0.5">
-                <span className="text-sm font-medium">
+                <span className="text-xs font-medium">
                   {t('localProcesses.forceLabel')}
                 </span>
                 <p className="text-xs text-muted-foreground">

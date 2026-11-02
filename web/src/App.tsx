@@ -2197,6 +2197,10 @@ export function App() {
             }}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
+            onRefresh={() => {
+              void queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
+              void queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
+            }}
             actions={activeTermGridActions}
             runs={runs}
             visibleActions={visibleTermGridActions}

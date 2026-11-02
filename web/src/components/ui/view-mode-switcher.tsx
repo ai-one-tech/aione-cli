@@ -54,15 +54,15 @@ export function ViewModeSwitcher<T extends string>({
       <Button
         type="button"
         variant="outline"
-        className="h-8 gap-1 px-2"
+        className="h-7 gap-1 px-1.5"
         onClick={() => setOpen((prev) => !prev)}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={label}
         title={label}
       >
-        {CurrentIcon && <CurrentIcon className="h-4 w-4" />}
-        <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+        {CurrentIcon && <CurrentIcon className="h-3.5 w-3.5" />}
+        <ChevronDown className="h-3 w-3 text-muted-foreground" />
       </Button>
       {open && (
         <div
@@ -80,7 +80,7 @@ export function ViewModeSwitcher<T extends string>({
                 role="option"
                 aria-selected={active}
                 className={cn(
-                  'flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground',
+                  'flex w-full items-center gap-2 rounded-sm px-2 py-1 text-left text-xs transition-colors hover:bg-accent hover:text-accent-foreground',
                   active && 'bg-accent/60 font-medium text-accent-foreground',
                 )}
                 onClick={() => {
@@ -88,7 +88,7 @@ export function ViewModeSwitcher<T extends string>({
                   setOpen(false)
                 }}
               >
-                <Icon className="h-4 w-4" />
+                <Icon className="h-3.5 w-3.5" />
                 {option.label}
               </button>
             )

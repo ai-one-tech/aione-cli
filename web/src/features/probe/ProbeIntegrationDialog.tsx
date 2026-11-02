@@ -85,7 +85,7 @@ export function ProbeIntegrationDialog({
       className="max-w-4xl"
     >
       <div className="space-y-4">
-        <p className="text-sm text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           {t('tools.integrationSubtitle')}
         </p>
 
@@ -161,7 +161,7 @@ function BaseUrlPanel({
           {copied ? '已复制' : '复制'}
         </Button>
       </div>
-      <Input readOnly value={baseUrl} className="font-mono text-xs" />
+      <Input readOnly value={baseUrl} className="h-8 text-xs font-mono text-xs" />
       <p className="text-[11px] text-muted-foreground">{t('tools.baseUrlHint')}</p>
     </div>
   )
@@ -189,7 +189,7 @@ function EndpointsTab({
   return (
     <div className="space-y-4">
       <div className="overflow-hidden rounded-md border">
-        <table className="w-full text-sm">
+        <table className="w-full text-xs">
           <thead className="bg-muted/50 text-left text-xs uppercase tracking-wide text-muted-foreground">
             <tr>
               <th className="px-3 py-2">方法</th>
@@ -227,10 +227,10 @@ function SectionBlock({
 }) {
   return (
     <section className="space-y-3">
-      <h3 className="text-base font-semibold">{section.title}</h3>
-      <p className="text-sm leading-relaxed text-muted-foreground">{section.body}</p>
+      <h3 className="text-sm font-semibold">{section.title}</h3>
+      <p className="text-xs leading-relaxed text-muted-foreground">{section.body}</p>
       {section.bullets?.length ? (
-        <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+        <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
           {section.bullets.map((bullet, index) => (
             <li key={index}>{bullet}</li>
           ))}
@@ -279,7 +279,7 @@ function EndpointBlock({
       <p className="text-xs text-muted-foreground">鉴权：{endpoint.auth}</p>
       {endpoint.requestParams?.length ? (
         <div className="overflow-hidden rounded-md border">
-          <table className="w-full text-sm">
+          <table className="w-full text-xs">
             <thead className="bg-muted/40 text-left text-[11px] uppercase tracking-wide text-muted-foreground">
               <tr>
                 <th className="px-2 py-1.5">参数</th>

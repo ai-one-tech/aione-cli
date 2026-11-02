@@ -66,7 +66,7 @@ export function RenderedPreview({
           与下方 tabs 同行 — tabs 是切换 active file 的导航, 不是新的一行;
           整行始终可见, 即便为空 / 正在 loading, 用户也能立即手动重拉。 */}
       <div className="flex items-center justify-between gap-2">
-        <span className="text-sm font-medium">{t('agentProvider.settings.roles')}</span>
+        <span className="text-xs font-medium">{t('agentProvider.settings.roles')}</span>
         <button
           type="button"
           onClick={onRefresh}
@@ -95,7 +95,7 @@ export function RenderedPreview({
               key={cfg.role}
               type="button"
               onClick={() => setActiveRole(cfg.role)}
-              className={`flex items-center gap-2 rounded-t-md px-3 py-1 text-sm ${isActive ? 'bg-muted' : 'hover:bg-muted/50'}`}
+              className={`flex items-center gap-2 rounded-t-md px-3 py-1 text-xs ${isActive ? 'bg-muted' : 'hover:bg-muted/50'}`}
             >
               <span>{cfg.role}</span>
               <span className="text-xs text-muted-foreground">({fmt})</span>
@@ -105,11 +105,11 @@ export function RenderedPreview({
       </div>
 
       {error ? (
-        <p className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-sm text-destructive">
+        <p className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
           {t('agentProvider.settings.preview.errorTitle')}: {error.message}
         </p>
       ) : noInput ? (
-        <p className="text-sm text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           {t('agentProvider.settings.preview.empty')}
         </p>
       ) : (

@@ -17,7 +17,7 @@ export function ProbeEventDetailDialog({ event, onClose }: { event: ProbeEvent |
             {event.source && <Badge tone="default">{event.source}</Badge>}
             <span className="text-xs text-muted-foreground">{new Date(event.created_at).toLocaleString(language)}</span>
           </div>
-          <dl className="grid gap-2 text-sm sm:grid-cols-2">
+          <dl className="grid gap-2 text-xs sm:grid-cols-2">
             <div>
               <dt className="text-xs text-muted-foreground">{t('probe.appId')}</dt>
               <dd className="break-all font-mono text-xs">{event.app_id}</dd>
@@ -35,7 +35,7 @@ export function ProbeEventDetailDialog({ event, onClose }: { event: ProbeEvent |
           </dl>
           <div className="space-y-1">
             <p className="text-xs text-muted-foreground">{t('probe.message')}</p>
-            <p className="whitespace-pre-wrap rounded-md border bg-muted px-3 py-2 text-sm">{event.message || t('probe.noMessage')}</p>
+            <p className="whitespace-pre-wrap rounded-md border bg-muted px-3 py-2 text-xs">{event.message || t('probe.noMessage')}</p>
           </div>
           <div className="space-y-1">
             <p className="text-xs text-muted-foreground">{t('probe.payload')}</p>

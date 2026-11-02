@@ -423,10 +423,10 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
         // justify-end / gap-2 包了一层,这里用 Fragment 直传按钮即可,
         // 与 SettingsDialog / BackupsPanel 风格一致。
         <>
-          <Button variant="ghost" onClick={onClose} disabled={applyMut.isPending}>
+          <Button className="h-8 px-2.5 text-xs" variant="ghost" onClick={onClose} disabled={applyMut.isPending}>
             {t('agentProvider.settings.cancel')}
           </Button>
-          <Button onClick={handleApply} disabled={!canApply}>
+          <Button className="h-8 px-2.5 text-xs" onClick={handleApply} disabled={!canApply}>
             {applyMut.isPending
               ? t('agentProvider.settings.apply.running')
               : isOfficialSelected
@@ -438,7 +438,7 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
     >
       <div className="space-y-4">
         {unsupportedPlatform && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-sm text-destructive">
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
             {t('agentProvider.settings.users.unsupportedPlatform')}
           </div>
         )}
@@ -449,7 +449,7 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
         )}
 
         <div className="grid gap-3 sm:grid-cols-2">
-          <label className="space-y-1 text-sm">
+          <label className="space-y-1 text-xs">
             <span className="block font-medium">{t('agentProvider.settings.provider')}</span>
             {sortedProviders.length === 0 ? (
               <p className="text-xs text-muted-foreground">
@@ -459,7 +459,7 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
               <select
                 value={providerId}
                 onChange={(e) => setProviderId(e.target.value)}
-                className="w-full rounded-md border bg-background px-2 py-1 text-sm"
+                className="w-full rounded-md border bg-background px-2 py-1 text-xs"
               >
                 <option value="">{t('agentProvider.settings.providerPlaceholder')}</option>
                 {sortedProviders.map((p) => {
@@ -492,12 +492,12 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
               </div>
             )}
           </label>
-          <label className="space-y-1 text-sm">
+          <label className="space-y-1 text-xs">
             <span className="block font-medium">{t('agentProvider.settings.model')}</span>
             <select
               value={modelId}
               onChange={(e) => setModelId(e.target.value)}
-              className="w-full rounded-md border bg-background px-2 py-1 text-sm"
+              className="w-full rounded-md border bg-background px-2 py-1 text-xs"
               // 官方 provider 没有模型列表 —— 选中时禁用下拉, 把 modelId
               // 强制置空, 让预览 / 应用阶段拿到"无 modelId" → 后端走官方
               // 渲染策略而不是某条具体模型.
@@ -583,7 +583,7 @@ export function AgentSettingsDialog({ open, agentId, agent, onClose }: Props) {
             服务商 / 模型 / 基线配置任意变化都会自动重新生成。 */}
         <div className="border-t pt-3">
           <div className="mb-2 flex items-center gap-2">
-            <span className="text-sm font-medium">
+            <span className="text-xs font-medium">
               {t('agentProvider.settings.previewToggle')}
             </span>
             <span className="text-xs text-muted-foreground">
@@ -624,10 +624,10 @@ function CollapsibleSection({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between text-left text-sm font-medium hover:text-foreground"
+        className="flex w-full items-center justify-between text-left text-xs font-medium hover:text-foreground"
       >
         <span>{title}</span>
-        {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+        {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
       </button>
       {open && <div className="mt-2">{children}</div>}
     </div>

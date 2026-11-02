@@ -31,7 +31,7 @@ export function AgentProviderModulePage() {
               onClick={() => setTab(item.id)}
               aria-current={active ? 'page' : undefined}
               className={cn(
-                'relative rounded-t-md px-3 py-1.5 text-sm transition-colors',
+                'relative rounded-t-md px-3 py-1.5 text-xs transition-colors',
                 active
                   ? 'text-foreground font-medium'
                   : 'text-muted-foreground hover:text-foreground',

@@ -6,6 +6,8 @@
 //   `setsid()` 让 run 的 pid 成为新会话/进程组 leader）。真正 listen 的往往是
 //   它的子进程（node / vite / …），所以端口归属判定不能只看 pid 相等，还要看
 //   "拥有该端口的 pid 的进程组 (pgrp) 是否等于某个 root pid"。
+// - air / nodemon 等热重载工具会让被监控服务自立进程组（Setpgid），pgrp 规则
+//   命中不了，因此再加一条"祖先链（ppid）上有 root pid"的后代判定。
 // - pm2 的 root pid 是 node 进程自身的 pid，通常它自己就是 listener；用同样的
 //   "pid 相等 or pgrp 相等"判定同样成立。
 // - 仅 Linux 走 `ss` 真实探测；其它平台返回空 map（不报错），上层据此只是不显示
@@ -21,7 +23,13 @@ pub struct PortScan {
     ports_by_pid: HashMap<i32, BTreeSet<u16>>,
     /// pid -> 进程组 id（pgrp）。用于把子进程的端口归并到 root（进程组 leader）。
     pgrp_by_pid: HashMap<i32, i32>,
+    /// pid -> 父进程 pid。覆盖监听 pid 及其整条祖先链，用于识别 air / nodemon
+    /// 这类自己新建进程组（Setpgid）启动服务、pgrp 规则命中不了的场景。
+    ppid_by_pid: HashMap<i32, i32>,
 }
+
+/// 沿 ppid 链向上追溯的最大层数，防止异常环或超深进程树。
+const MAX_ANCESTOR_DEPTH: usize = 64;
 
 impl PortScan {
     /// 采集当前系统的一份端口快照。Linux 走 `ss -ltnpH`；其它平台返回空快照。
@@ -37,7 +45,8 @@ impl PortScan {
     }
 
     /// 计算归属于给定 root pids 的全部 LISTEN 端口（升序去重）。
-    /// 归属规则：某端口的持有 pid ∈ roots，或该 pid 的 pgrp ∈ roots。
+    /// 归属规则：某端口的持有 pid ∈ roots，或该 pid 的 pgrp ∈ roots，
+    /// 或该 pid 的祖先链（ppid）上存在 roots 中的 pid。
     pub fn ports_for_roots(&self, roots: &[i32]) -> Vec<u16> {
         if roots.is_empty() {
             return Vec::new();
@@ -50,12 +59,29 @@ impl PortScan {
                     .pgrp_by_pid
                     .get(pid)
                     .map(|pgrp| root_set.contains(pgrp))
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                || self.has_ancestor_in(*pid, &root_set);
             if owned {
                 out.extend(ports.iter().copied());
             }
         }
         out.into_iter().collect()
+    }
+
+    fn has_ancestor_in(&self, pid: i32, roots: &BTreeSet<i32>) -> bool {
+        let mut cur = pid;
+        for _ in 0..MAX_ANCESTOR_DEPTH {
+            match self.ppid_by_pid.get(&cur) {
+                Some(&ppid) if ppid > 1 => {
+                    if roots.contains(&ppid) {
+                        return true;
+                    }
+                    cur = ppid;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     #[cfg(target_os = "linux")]
@@ -94,25 +120,50 @@ impl PortScan {
             }
         }
 
+        // 沿 ppid 向上追溯每个监听 pid 的祖先链（只读链上的 pid，不全局扫 /proc）。
+        let mut ppid_by_pid: HashMap<i32, i32> = HashMap::new();
+        for pid in ports_by_pid.keys().copied().collect::<Vec<_>>() {
+            let mut cur = pid;
+            for _ in 0..MAX_ANCESTOR_DEPTH {
+                if ppid_by_pid.contains_key(&cur) {
+                    break;
+                }
+                let Some((ppid, _)) = stat_ppid_pgrp(cur) else {
+                    break;
+                };
+                ppid_by_pid.insert(cur, ppid);
+                if ppid <= 1 {
+                    break;
+                }
+                cur = ppid;
+            }
+        }
+
         Self {
             ports_by_pid,
             pgrp_by_pid,
+            ppid_by_pid,
         }
     }
 }
 
-/// 读 `/proc/<pid>/stat` 的第 5 个字段（pgrp）。stat 第 2 字段 comm 被括号包裹
+/// 读 `/proc/<pid>/stat` 的 (ppid, pgrp)。stat 第 2 字段 comm 被括号包裹
 /// 且可能含空格，故从最后一个 `)` 之后再按空格切分，避免 comm 内空格干扰。
 #[cfg(target_os = "linux")]
-pub fn pgrp_of(pid: i32) -> Option<i32> {
+fn stat_ppid_pgrp(pid: i32) -> Option<(i32, i32)> {
     let content = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = &content[content.rfind(')')? + 1..];
     // rest 形如 " S 1234 5678 ..."：field3=state, field4=ppid, field5=pgrp。
     let mut it = rest.split_whitespace();
     let _state = it.next()?;
-    let _ppid = it.next()?;
-    let pgrp = it.next()?;
-    pgrp.parse::<i32>().ok()
+    let ppid = it.next()?.parse::<i32>().ok()?;
+    let pgrp = it.next()?.parse::<i32>().ok()?;
+    Some((ppid, pgrp))
+}
+
+#[cfg(target_os = "linux")]
+pub fn pgrp_of(pid: i32) -> Option<i32> {
+    stat_ppid_pgrp(pid).map(|(_, pgrp)| pgrp)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -215,6 +266,7 @@ mod tests {
         let scan = PortScan {
             ports_by_pid,
             pgrp_by_pid,
+            ppid_by_pid: HashMap::new(),
         };
         // root 100 应通过 pgrp 命中 pid 200 的 5173
         assert_eq!(scan.ports_for_roots(&[100]), vec![5173]);

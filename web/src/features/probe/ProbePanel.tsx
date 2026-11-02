@@ -30,7 +30,7 @@ function FilterGroup({
   return (
     <div className="space-y-2">
       <div className="flex h-7 items-center justify-between gap-3">
-        <h3 className="text-sm font-medium">{title}</h3>
+        <h3 className="text-xs font-medium">{title}</h3>
         <Button
           variant="ghost"
           className={clearActive ? 'h-7 w-7 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-7 w-7 px-0'}
@@ -39,14 +39,14 @@ function FilterGroup({
           aria-label={clearLabel}
           title={clearLabel}
         >
-          <FilterX className="h-4 w-4" />
+          <FilterX className="h-3.5 w-3.5" />
         </Button>
       </div>
       <div className="flex flex-wrap gap-2">
         {values.map((value) => (
           <label
             key={value}
-            className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+            className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-xs transition-colors hover:bg-accent hover:text-accent-foreground"
           >
             <Checkbox checked={selected.includes(value)} onChange={() => onToggle(value)} />
             <span className="max-w-[16rem] truncate">{value}</span>
@@ -160,12 +160,12 @@ export function ProbePanel({
         </p>
         <Button
           variant="outline"
-          className="h-9 px-3 text-sm"
+          className="h-8 px-3 text-xs"
           onClick={onToggleSortOrder}
           aria-label={sortLabel}
           title={sortLabel}
         >
-          <SortIcon className="h-4 w-4" />
+          <SortIcon className="h-3.5 w-3.5" />
           {sortLabel}
         </Button>
       </div>
@@ -176,7 +176,7 @@ export function ProbePanel({
         ))}
         {!sortedEvents.length && (
           <Card>
-            <p className="text-sm text-muted-foreground">{t('probe.noMatches')}</p>
+            <p className="text-xs text-muted-foreground">{t('probe.noMatches')}</p>
           </Card>
         )}
       </section>
@@ -194,7 +194,7 @@ export function ProbePanel({
           <Button
             type="button"
             variant="ghost"
-            className="h-9 px-3 text-sm"
+            className="h-8 px-3 text-xs"
             onClick={onLoadMore}
           >
             {t('probe.loadMore')}
@@ -206,7 +206,7 @@ export function ProbePanel({
       </div>
 
       {loadFailed && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
           {t('probe.loadFailed')}
         </div>
       )}

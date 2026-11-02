@@ -67,6 +67,7 @@
     "scrollUpForMore": "向上滚动加载下一页",
     "noMoreHistory": "已加载全部日志",
     "scrollLogBottom": "滚动到日志底部",
+    "wrapLines": "换行",
     "clearLogs": "清空日志",
     "expandLogs": "展开日志",
     "runningFor": "已运行 {duration}",
@@ -828,6 +829,8 @@
     "pageTitle": "TermGrid",
     "pageDescription": "集中管理与运行已关联项目中的 .term-grid / 脚本。",
     "pluginEntry": "IDE 插件",
+    "refreshConfig": "重新读取 .term-grid 配置",
+    "reload": "重载",
     "pluginVscode": "VS Code 插件市场",
     "pluginOpenVsx": "Open VSX 插件市场",
     "pluginJetbrains": "JetBrains 插件市场"

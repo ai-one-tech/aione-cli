@@ -34,7 +34,7 @@ export function UserMultiSelect({ credentials, selected, onChange, disabled }: P
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
-        <span className="text-sm font-medium">{t('agentProvider.settings.users.title')}</span>
+        <span className="text-xs font-medium">{t('agentProvider.settings.users.title')}</span>
         {credentials.length > 0 && (
           <button
             type="button"
@@ -62,7 +62,7 @@ export function UserMultiSelect({ credentials, selected, onChange, disabled }: P
       )}
 
       {credentials.length === 0 ? (
-        <p className="text-sm text-muted-foreground">{t('agentProvider.settings.users.empty')}</p>
+        <p className="text-xs text-muted-foreground">{t('agentProvider.settings.users.empty')}</p>
       ) : (
         // 一行 4 列；窄屏自动退化为 2 列避免挤. 子项内部 truncate 防止长用户名撑破列宽.
         <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
@@ -72,7 +72,7 @@ export function UserMultiSelect({ credentials, selected, onChange, disabled }: P
             return (
               <label
                 key={c.id}
-                className="flex cursor-pointer items-center gap-2 rounded-md border border-border/60 px-2 py-1.5 text-sm hover:bg-muted/40"
+                className="flex cursor-pointer items-center gap-2 rounded-md border border-border/60 px-2 py-1.5 text-xs hover:bg-muted/40"
               >
                 <Checkbox
                   checked={checked}

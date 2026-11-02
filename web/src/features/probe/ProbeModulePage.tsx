@@ -78,13 +78,13 @@ export function ProbeModulePage({
           <h2 className="text-lg font-semibold">{t('probe.title')}</h2>
           <p className="text-xs text-muted-foreground">{t('probe.description')}</p>
         </div>
-        <Button
+        <Button className="h-8 px-2.5 text-xs"
           type="button"
           onClick={onOpenIntegrate}
           aria-label={t('app.toolsIntegrateHint')}
           title={t('app.toolsIntegrateHint')}
         >
-          <PlugZap className="h-4 w-4" />
+          <PlugZap className="h-3.5 w-3.5" />
           {t('app.toolsIntegrate')}
         </Button>
       </div>
@@ -97,7 +97,7 @@ export function ProbeModulePage({
             type="button"
             disabled={page.disabled}
             className={cn(
-              'rounded-md border px-4 py-2 text-sm font-medium transition-colors',
+              'rounded-md border px-4 py-2 text-xs font-medium transition-colors',
               activeSubPage === page.id && !page.disabled
                 ? 'border-primary bg-primary text-primary-foreground'
                 : page.disabled
@@ -128,19 +128,19 @@ export function ProbeModulePage({
 
       {activeSubPage === 'network' && (
         <div className="flex items-center justify-center py-12">
-          <p className="text-sm text-muted-foreground">{t('probe.subMenu.comingSoon')}</p>
+          <p className="text-xs text-muted-foreground">{t('probe.subMenu.comingSoon')}</p>
         </div>
       )}
 
       {activeSubPage === 'storage' && (
         <div className="flex items-center justify-center py-12">
-          <p className="text-sm text-muted-foreground">{t('probe.subMenu.comingSoon')}</p>
+          <p className="text-xs text-muted-foreground">{t('probe.subMenu.comingSoon')}</p>
         </div>
       )}
 
       {activeSubPage === 'system' && (
         <div className="flex items-center justify-center py-12">
-          <p className="text-sm text-muted-foreground">{t('probe.subMenu.comingSoon')}</p>
+          <p className="text-xs text-muted-foreground">{t('probe.subMenu.comingSoon')}</p>
         </div>
       )}
     </section>

@@ -143,7 +143,7 @@ export function BackupsPanel() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <h2 className="text-lg font-semibold">{t('agentProvider.backups.title')}</h2>
-          <Button
+          <Button className="h-8 px-2.5 text-xs"
             type="button"
             variant="secondary"
             onClick={() => manualBackupMut.mutate(undefined, {
@@ -163,14 +163,14 @@ export function BackupsPanel() {
           </Button>
         </div>
         <div className="flex items-center gap-2">
-          <label className="text-sm text-muted-foreground" htmlFor="backups-agent-select">
+          <label className="text-xs text-muted-foreground" htmlFor="backups-agent-select">
             Agent
           </label>
           <select
             id="backups-agent-select"
             value={agentId}
             onChange={(e) => setAgentId(e.target.value || ALL_AGENTS)}
-            className="rounded-md border bg-background px-2 py-1 text-sm"
+            className="rounded-md border bg-background px-2 py-1 text-xs"
           >
             <option value={ALL_AGENTS}>{t('agentProvider.backups.allAgents')}</option>
             {agents.map((a) => (
@@ -185,7 +185,7 @@ export function BackupsPanel() {
               备份都属于这一类) —— 只有"全部"一个选项用户也能立刻看到
               "这里有个用户筛选但暂时没数据", 比悄悄消失要好. */}
           <label
-            className="text-sm text-muted-foreground"
+            className="text-xs text-muted-foreground"
             htmlFor="backups-user-select"
           >
             {t('agentProvider.backups.userLabel')}
@@ -194,7 +194,7 @@ export function BackupsPanel() {
             id="backups-user-select"
             value={targetUser}
             onChange={(e) => setTargetUser(e.target.value || ALL_USERS)}
-            className="rounded-md border bg-background px-2 py-1 text-sm"
+            className="rounded-md border bg-background px-2 py-1 text-xs"
           >
             <option value={ALL_USERS}>{t('agentProvider.backups.allUsers')}</option>
             {targetUsers.map((u) => (
@@ -207,7 +207,7 @@ export function BackupsPanel() {
       </div>
 
       {backups.length === 0 ? (
-        <p className="text-sm text-muted-foreground">{t('agentProvider.common.empty')}</p>
+        <p className="text-xs text-muted-foreground">{t('agentProvider.common.empty')}</p>
       ) : (
         <ul className="space-y-2">
           {backups.map((b) => {
@@ -217,7 +217,7 @@ export function BackupsPanel() {
                 key={b.id}
                 className="flex items-center justify-between rounded-md border p-2"
               >
-                <div className="flex min-w-0 flex-col gap-1 text-sm">
+                <div className="flex min-w-0 flex-col gap-1 text-xs">
                   <div className="flex flex-wrap items-center gap-2">
                     {/* Tag 样式展示该备份属于哪个 agent。"全部" 视图下尤其重要.
                         tone 按 agent id 映射到对应品牌色 (Anthropic/OpenAI/Gemini), 与
@@ -247,7 +247,7 @@ export function BackupsPanel() {
                     )}
                   </div>
                 </div>
-                <Button
+                <Button className="h-8 px-2.5 text-xs"
                   type="button"
                   variant="outline"
                   onClick={() => setPreviewing(b)}
@@ -344,7 +344,7 @@ function BackupPreviewDialog({
           <div className="flex w-full flex-col gap-3">
             {backup && (
               <div className="space-y-2 rounded-md border border-amber-400/40 bg-amber-500/10 p-3">
-                <p className="text-sm font-medium text-foreground">
+                <p className="text-xs font-medium text-foreground">
                   {t('agentProvider.backups.restoreConfirmIntro')}
                 </p>
                 <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
@@ -380,13 +380,13 @@ function BackupPreviewDialog({
                     {t('agentProvider.backups.restoreConfirmAbsent')}
                   </p>
                 )}
-                <p className="text-sm font-medium text-foreground">
+                <p className="text-xs font-medium text-foreground">
                   {t('agentProvider.backups.restoreConfirmQuestion')}
                 </p>
               </div>
             )}
             <div className="flex items-center justify-end gap-2">
-              <Button
+              <Button className="h-8 px-2.5 text-xs"
                 type="button"
                 variant="outline"
                 onClick={() => setConfirming(false)}
@@ -394,7 +394,7 @@ function BackupPreviewDialog({
               >
                 {t('agentProvider.common.cancel')}
               </Button>
-              <Button
+              <Button className="h-8 px-2.5 text-xs"
                 type="button"
                 onClick={() => backup && onRestore(backup)}
                 disabled={restoring}
@@ -407,7 +407,7 @@ function BackupPreviewDialog({
           </div>
         ) : (
           <>
-            <Button
+            <Button className="h-8 px-2.5 text-xs"
               type="button"
               variant="outline"
               onClick={onClose}
@@ -415,7 +415,7 @@ function BackupPreviewDialog({
             >
               {t('agentProvider.common.cancel')}
             </Button>
-            <Button
+            <Button className="h-8 px-2.5 text-xs"
               type="button"
               onClick={() => setConfirming(true)}
               disabled={restoring || !backup}
@@ -454,7 +454,7 @@ function BackupPreviewDialog({
               {backup.content}
             </pre>
           ) : (
-            <p className="flex-none text-sm text-muted-foreground">
+            <p className="flex-none text-xs text-muted-foreground">
               {t('agentProvider.backups.previewEmpty')}
             </p>
           )}

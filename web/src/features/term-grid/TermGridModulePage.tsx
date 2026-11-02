@@ -1,5 +1,6 @@
 import { useEffect, useState, type ComponentProps } from 'react'
 import Plus from 'lucide-react/dist/esm/icons/plus'
+import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
 import Unlink from 'lucide-react/dist/esm/icons/unlink'
 import Code2 from 'lucide-react/dist/esm/icons/code-2'
 import Puzzle from 'lucide-react/dist/esm/icons/puzzle'
@@ -57,13 +58,14 @@ function TermGridPluginMenu() {
       <Button
         type="button"
         variant="outline"
+        className="h-8 px-2.5 text-xs"
         onClick={() => setOpen((value) => !value)}
         aria-label={t('termGrid.pluginEntry')}
         title={t('termGrid.pluginEntry')}
         data-term-grid-plugin-menu
       >
         {t('termGrid.pluginEntry')}
-        <ChevronDown className="h-3.5 w-3.5" />
+        <ChevronDown className="h-3 w-3" />
       </Button>
       {open && (
         <div
@@ -101,8 +103,11 @@ export function TermGridModulePage({
   onSearchChange,
   runs,
   onAutoStartSaved,
+  onRefresh,
   ...actionsPanelProps
 }: {
+  /** 重新读取 .term-grid 配置文件，检查是否有变化。 */
+  onRefresh?: () => void
   links: TermGridLink[]
   activeLinkId: string | null
   onSelectLink: (id: string) => void
@@ -156,6 +161,7 @@ export function TermGridModulePage({
             {links.map((link) => (
               <TabsTrigger
                 key={link.id}
+                className="h-8 px-2.5 text-xs"
                 active={link.id === activeLinkId}
                 onClick={() => onSelectLink(link.id)}
                 title={link.path}
@@ -165,12 +171,12 @@ export function TermGridModulePage({
             ))}
             <Button
               variant="outline"
-              className="h-9 w-11 px-0"
+              className="h-8 w-9 px-0"
               onClick={onOpenLink}
               aria-label={t('app.linkTermGrid')}
               title={t('app.linkTermGrid')}
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-3.5 w-3.5" />
             </Button>
           </TabsList>
         }
@@ -185,14 +191,26 @@ export function TermGridModulePage({
         }
         beforeGroups={
           activeLink ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-card px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-card px-3 py-2">
               <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-semibold">{activeLink.name}</p>
+                <p className="truncate text-xs font-semibold">{activeLink.name}</p>
                 <p className="truncate text-xs text-muted-foreground" title={activeLink.path}>
                   {activeLink.path}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {onRefresh && (
+                  <Button
+                    variant="outline"
+                    className="h-8 px-2.5 text-xs"
+                    onClick={onRefresh}
+                    aria-label={t('termGrid.refreshConfig')}
+                    title={t('termGrid.refreshConfig')}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    {t('termGrid.reload')}
+                  </Button>
+                )}
                 <AutoStartTrigger
                   scope={{ kind: 'term-grid', linkId: activeLink.id }}
                   actions={actionsPanelProps.actions as ActionDefinition[]}
@@ -202,8 +220,8 @@ export function TermGridModulePage({
                   runs={runs ?? []}
                   onSaved={onAutoStartSaved}
                 />
-                <Button variant="destructive" onClick={() => onUnlinkLink(activeLink)}>
-                  <Unlink className="h-4 w-4" />
+                <Button variant="destructive" className="h-8 px-2.5 text-xs" onClick={() => onUnlinkLink(activeLink)}>
+                  <Unlink className="h-3.5 w-3.5" />
                   {t('app.unlink')}
                 </Button>
               </div>

@@ -34,7 +34,7 @@ export function PortsBar({
         type="button"
         variant="ghost"
         className={cn(
-          'h-6 w-6 px-0',
+          'h-5 w-5 px-0',
           hasPorts
             ? 'text-emerald-600 hover:text-emerald-600 hover:bg-emerald-500/10 dark:text-emerald-400'
             : 'text-muted-foreground hover:text-muted-foreground hover:bg-muted/50',
@@ -47,7 +47,7 @@ export function PortsBar({
         title={t('ports.dialogTitle', { target: targetId })}
         disabled={!hasPorts}
       >
-        <Globe className="h-4 w-4" />
+        <Globe className="h-3.5 w-3.5" />
       </Button>
       {open && (
         <PortsDialog targetKind={targetKind} targetId={targetId} onClose={() => setOpen(false)} />

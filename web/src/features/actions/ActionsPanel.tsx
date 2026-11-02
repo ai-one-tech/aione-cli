@@ -206,8 +206,8 @@ export function ActionsPanel({
           <div className="flex flex-wrap items-center gap-2">
             {headerAction}
             {!readOnly && (
-              <Button onClick={onOpenCreate}>
-                <Plus className="h-4 w-4" />
+              <Button className="h-8 px-2.5 text-xs" onClick={onOpenCreate}>
+                <Plus className="h-3.5 w-3.5" />
                 {t('action.add')}
               </Button>
             )}
@@ -225,24 +225,24 @@ export function ActionsPanel({
 
       <section className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-2">
-          <div className="flex h-7 items-center justify-between gap-3">
-            <h3 className="text-sm font-medium">{t('action.groups')}</h3>
+          <div className="flex h-6 items-center justify-between gap-3">
+            <h3 className="text-xs font-medium">{t('action.groups')}</h3>
             <Button
               variant="ghost"
-              className={clearGroupsActive ? 'h-7 w-7 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-7 w-7 px-0'}
+              className={clearGroupsActive ? 'h-6 w-6 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-6 w-6 px-0'}
               onClick={onClearGroups}
               disabled={!clearGroupsActive}
               aria-label={t('action.clearGroupFilter')}
               title={t('action.clearGroupFilter')}
             >
-              <FilterX className="h-4 w-4" />
+              <FilterX className="h-3.5 w-3.5" />
             </Button>
           </div>
           <div className="flex flex-wrap gap-2">
             {groups.map((group) => (
               <label
                 key={group}
-                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+                className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card px-2.5 text-xs transition-colors hover:bg-accent hover:text-accent-foreground"
               >
                 <Checkbox checked={selectedGroups.includes(group)} onChange={() => onToggleGroup(group)} />
                 <span>{group}</span>
@@ -251,19 +251,19 @@ export function ActionsPanel({
           </div>
         </div>
         <div className="space-y-2">
-          <div className="flex h-7 items-center justify-between gap-3">
-            <h3 className="text-sm font-medium">{t('action.runningStatus')}</h3>
+          <div className="flex h-6 items-center justify-between gap-3">
+            <h3 className="text-xs font-medium">{t('action.runningStatus')}</h3>
             <Button
               variant="ghost"
               className={
-                clearStatusesActive ? 'h-7 w-7 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-7 w-7 px-0'
+                clearStatusesActive ? 'h-6 w-6 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-6 w-6 px-0'
               }
               onClick={onClearStatuses}
               disabled={!clearStatusesActive}
               aria-label={t('action.clearStatusFilter')}
               title={t('action.clearStatusFilter')}
             >
-              <FilterX className="h-4 w-4" />
+              <FilterX className="h-3.5 w-3.5" />
             </Button>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -273,7 +273,7 @@ export function ActionsPanel({
                 <label
                   key={status}
                   className={cn(
-                    'inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground',
+                    'inline-flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card px-2.5 text-xs transition-colors hover:bg-accent hover:text-accent-foreground',
                     count === 0 && 'border-dashed bg-muted/40 text-muted-foreground opacity-70 hover:bg-muted/60',
                   )}
                 >
@@ -296,21 +296,21 @@ export function ActionsPanel({
       {/* 快捷键提示 + 视图切换 —— 始终显示，不随列表是否为空而隐藏 */}
       <div
         role="note"
-        className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-dashed border-primary/40 bg-primary/5 px-3 py-2 text-xs text-muted-foreground"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-primary/40 bg-primary/5 px-2.5 py-1.5 text-[11px] text-muted-foreground"
       >
-        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-          <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden />
+        <div className="flex flex-wrap items-center gap-x-1 gap-y-0.5">
+          <Sparkles className="h-3 w-3 text-primary" aria-hidden />
           <span className="font-medium text-foreground">{t('action.shortcutHint.tip')}</span>
           <span>{t('action.shortcutHint.doubleTap')}</span>
-          <Kbd>1</Kbd><span>{t('action.run')}</span>
+          <Kbd className="h-4 min-w-[1rem] px-1 text-[9px]">1</Kbd><span>{t('action.run')}</span>
           <span aria-hidden className="text-border">·</span>
-          <Kbd>2</Kbd><span>{t('action.restart')}</span>
+          <Kbd className="h-4 min-w-[1rem] px-1 text-[9px]">2</Kbd><span>{t('action.restart')}</span>
           <span aria-hidden className="text-border">·</span>
-          <Kbd>3</Kbd><span>{t('action.stop')}</span>
+          <Kbd className="h-4 min-w-[1rem] px-1 text-[9px]">3</Kbd><span>{t('action.stop')}</span>
           <span aria-hidden className="text-border">·</span>
-          <Kbd>4</Kbd><span>{t('action.clearLogs')}</span>
+          <Kbd className="h-4 min-w-[1rem] px-1 text-[9px]">4</Kbd><span>{t('action.clearLogs')}</span>
           <span aria-hidden className="text-border">·</span>
-          <Kbd>Esc</Kbd><span>{t('action.shortcutHint.cancel')}</span>
+          <Kbd className="h-4 min-w-[1rem] px-1 text-[9px]">Esc</Kbd><span>{t('action.shortcutHint.cancel')}</span>
         </div>
         <ViewModeSwitcher value={viewMode} options={viewModeOptions} onChange={setViewMode} label={t('common.viewMode.switch')} />
       </div>

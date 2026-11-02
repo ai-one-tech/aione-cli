@@ -113,15 +113,15 @@ export function Pm2ProcessCard({
             {shortcutIndex !== undefined && (
               <Kbd
                 aria-label={t('pm2.shortcutHint.cellLabel', { index: shortcutIndex })}
-                className="shrink-0 border-border bg-muted/50 px-2 font-mono text-xs font-normal text-muted-foreground shadow-none"
+                className="shrink-0 border-border bg-muted/50 px-1.5 font-mono text-[11px] font-normal text-muted-foreground shadow-none"
               >
                 {shortcutIndex}
               </Kbd>
             )}
-            <Badge className="shrink-0" tone="default" title={process.namespace || 'default'}>
+            <Badge className="h-5 shrink-0 px-1.5 text-[11px]" tone="default" title={process.namespace || 'default'}>
               {process.namespace || 'default'}
             </Badge>
-            <h2 className="truncate text-base font-semibold">{process.name}</h2>
+            <h2 className="truncate text-sm font-semibold">{process.name}</h2>
           </div>
           <p className="mt-1 truncate text-xs text-muted-foreground">
             pm_id: {process.id} · namespace: {process.namespace || 'default'}
@@ -133,16 +133,16 @@ export function Pm2ProcessCard({
               {t('pm2.uptime')}: {formatUptime(process.uptime)}
             </span>
           ) : null}
-          <Badge tone={pm2Tone(process.status)}>{statusLabel(t, process.status)}</Badge>
+          <Badge className="h-5 px-1.5 text-[11px]" tone={pm2Tone(process.status)}>{statusLabel(t, process.status)}</Badge>
           <PortsBar targetKind="pm2" targetId={process.name} />
           <Button
             variant="ghost"
-            className="h-6 w-6 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+            className="h-5 w-5 px-0 text-destructive hover:text-destructive hover:bg-destructive/10"
             onClick={() => onDelete(process)}
             aria-label={t('pm2.deleteProcess')}
             title={t('pm2.deleteProcess')}
           >
-            <Trash2 className="h-4 w-4" />
+            <Trash2 className="h-3.5 w-3.5" />
           </Button>
         </div>
       </div>
@@ -156,52 +156,52 @@ export function Pm2ProcessCard({
       </div>
 
       <div className="flex shrink-0 flex-wrap items-center gap-2">
-        <Button onClick={() => onAction(process.id, 'start')} disabled={isOnline || pm2ActionPending}>
-          <Play className="h-4 w-4" />
+        <Button className="h-8 px-2.5 text-xs" onClick={() => onAction(process.id, 'start')} disabled={isOnline || pm2ActionPending}>
+          <Play className="h-3.5 w-3.5" />
           {t('pm2.start')}
         </Button>
-        <Button variant="outline" onClick={() => onAction(process.id, 'stop')} disabled={!isOnline || pm2ActionPending}>
-          <Square className="h-4 w-4" />
+        <Button variant="outline" className="h-8 px-2.5 text-xs" onClick={() => onAction(process.id, 'stop')} disabled={!isOnline || pm2ActionPending}>
+          <Square className="h-3.5 w-3.5" />
           {t('pm2.stop')}
         </Button>
-        <Button variant="secondary" onClick={() => onAction(process.id, 'restart')} disabled={pm2ActionPending}>
-          <RefreshCw className="h-4 w-4" />
+        <Button variant="secondary" className="h-8 px-2.5 text-xs" onClick={() => onAction(process.id, 'restart')} disabled={pm2ActionPending}>
+          <RefreshCw className="h-3.5 w-3.5" />
           {t('pm2.restart')}
         </Button>
-        <Button variant="outline" onClick={() => onAction(process.id, 'reload')} disabled={pm2ActionPending}>
-          <RotateCw className="h-4 w-4" />
+        <Button variant="outline" className="h-8 px-2.5 text-xs" onClick={() => onAction(process.id, 'reload')} disabled={pm2ActionPending}>
+          <RotateCw className="h-3.5 w-3.5" />
           {t('pm2.reload')}
         </Button>
         <div className="ml-auto flex items-center gap-2">
           <Button
             variant="outline"
-            className="h-9 w-9 px-0"
+            className="h-8 w-8 px-0"
             onClick={() => onScrollLogToBottom(process.id)}
             disabled={!logs.length}
             aria-label={t('pm2.scrollLogBottom')}
             title={t('pm2.scrollLogBottom')}
           >
-            <ArrowDownToLine className="h-4 w-4" />
+            <ArrowDownToLine className="h-3.5 w-3.5" />
           </Button>
           <Button
             variant="outline"
-            className="h-9 w-9 px-0"
+            className="h-8 w-8 px-0"
             onClick={() => onClearLogs(process.id)}
             disabled={!logs.length || flushLogsPending}
             aria-label={t('pm2.clearLogs')}
             title={t('pm2.clearLogs')}
           >
-            <Eraser className="h-4 w-4" />
+            <Eraser className="h-3.5 w-3.5" />
           </Button>
           <Button
             variant="outline"
-            className="h-9 w-9 px-0"
+            className="h-8 w-8 px-0"
             onClick={() => onExpandLogs(process)}
             disabled={!logs.length}
             aria-label={t('pm2.expandLogs')}
             title={t('pm2.expandLogs')}
           >
-            <Maximize2 className="h-4 w-4" />
+            <Maximize2 className="h-3.5 w-3.5" />
           </Button>
         </div>
       </div>
@@ -219,7 +219,7 @@ export function Pm2ProcessCard({
         onScroll={(event) => {
           stickyPm2LogRefs.current[process.id] = isScrolledToBottom(event.currentTarget)
         }}
-        className="min-h-0 flex-1 overflow-auto rounded-md border bg-black p-3 font-mono text-xs dark:bg-slate-950"
+        className="min-h-0 flex-1 overflow-auto rounded-md border bg-black p-3 font-mono text-[11px] dark:bg-slate-950"
       >
         <div className="mb-2 flex items-center gap-2 text-slate-500">
           <Terminal className="h-3.5 w-3.5 text-primary" />

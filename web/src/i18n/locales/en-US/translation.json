@@ -67,6 +67,7 @@
     "scrollUpForMore": "Scroll up to load next page",
     "noMoreHistory": "All logs loaded",
     "scrollLogBottom": "Scroll log to bottom",
+    "wrapLines": "Wrap lines",
     "clearLogs": "Clear logs",
     "expandLogs": "Expand logs",
     "runningFor": "Running for {duration}",
@@ -828,6 +829,8 @@
     "pageTitle": "TermGrid",
     "pageDescription": "Manage and run .term-grid / scripts across linked projects.",
     "pluginEntry": "IDE Plugins",
+    "refreshConfig": "Reload .term-grid config",
+    "reload": "Reload",
     "pluginVscode": "VS Code Marketplace",
     "pluginOpenVsx": "Open VSX Registry",
     "pluginJetbrains": "JetBrains Marketplace"
