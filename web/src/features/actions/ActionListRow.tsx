@@ -12,6 +12,7 @@ import { Button } from '../../components/ui/button'
 import { Kbd } from '../../components/ui/kbd'
 import { ShortcutOverlay, type ShortcutOperation } from '../../components/ui/shortcut-overlay'
 import { PortsBar } from '../ports/PortsBar'
+import { GitStatusLine } from '../git/GitStatusLine'
 import { statusTone } from '../../lib/actions'
 import { formatDuration } from '../../lib/duration'
 import { useRunningDuration } from '../../lib/useRunningDuration'
@@ -255,6 +256,8 @@ export function ActionListRow({
           </>
         )}
       </div>
+
+      <GitStatusLine cellId={action.id} className="basis-full" />
 
       {shortcutSelected && (
         <ShortcutOverlay

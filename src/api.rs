@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod diagnostics;
+mod git;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -57,6 +58,8 @@ pub struct AppStateInner {
     pub probe: ProbeEventManager,
     pub pm2: crate::pm2::Pm2Manager,
     pub term_grid: crate::term_grid::TermGridManager,
+    /// TermGrid 的 Git 仓库池（按 repo root 去重）。见 [`crate::git`]。
+    pub git: crate::git::GitRepoRegistry,
     pub runs: crate::runs_event::RunsManager,
     /// 端口探测 + localtunnel 动态域名管理。周期扫描运行中目标监听的端口，
     /// 命中 `port_tunnels` 配置的自动拉起 `lt`。见 [`crate::tunnel::PortManager`]。
@@ -369,6 +372,7 @@ impl AppState {
             pm2.clone(),
         );
         ports.spawn_probe_loop(port_probe_interval);
+        let git = crate::git::GitRepoRegistry::new(action_runs.clone());
         let intranet_tunnels = crate::tools::intranet_tunnel::IntranetTunnelManager::new(
             Arc::clone(&config_lock),
             db.clone(),
@@ -384,6 +388,7 @@ impl AppState {
                 probe,
                 pm2,
                 term_grid,
+                git,
                 runs,
                 ports,
                 intranet_tunnels,
@@ -461,6 +466,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/term-grid/links/:id", delete(delete_term_grid_link))
         .route("/api/term-grid/actions", get(list_term_grid_actions))
         .route("/api/term-grid/actions/:id/run", post(run_term_grid_action))
+        .route("/api/git/repos", get(git::list_repos))
+        .route("/api/git/repos/refresh", post(git::refresh_repos))
+        .route("/api/git/repos/:id/refresh", post(git::refresh_repo))
+        .route("/api/git/repos/:id/detail", get(git::repo_detail))
+        .route("/api/git/repos/:id/running-cells", get(git::running_cells))
+        .route("/api/git/repos/:id/ops/:op", post(git::write_op))
         .route("/api/auto-start", get(list_auto_start))
         .route(
             "/api/auto-start/:target_kind/:target_id",

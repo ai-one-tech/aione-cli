@@ -19,6 +19,7 @@ import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { Kbd } from '../../components/ui/kbd'
 import { PortsBar } from '../ports/PortsBar'
+import { GitStatusLine } from '../git/GitStatusLine'
 import { statusTone } from '../../lib/actions'
 import { formatDuration } from '../../lib/duration'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
@@ -410,6 +411,7 @@ export function ActionCard({
           )}
         </div>
       </div>
+      <GitStatusLine cellId={action.id} className="shrink-0" />
       <div className="flex shrink-0 flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <Button

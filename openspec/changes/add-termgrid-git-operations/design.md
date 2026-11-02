@@ -63,7 +63,7 @@
 
 ## Risks / Trade-offs
 
-- [切换分支/pull 改动工作区，而同仓库可能有运行中的 cell（如 `dev:server` 热重载）] → 执行前用仓库池已知的关联者信息提示「有 N 个 cell 正在运行」，由用户确认（见 cell-git-actions spec）。
+- [切换分支/pull 改动工作区，而同仓库可能有运行中的 cell（如 `dev:server` 热重载）] → 不做额外的运行中提示，直接执行（用户已明确不需要该确认）；`running-cells` 查询接口保留供后续使用。
 - [自动 fetch 带来网络开销与潜在认证延迟] → 节流 + 非交互快速失败 + 失败降级，三者共同兜底；不做定时轮询。
 - [`behind` 依赖 fetch 成功，离线时不准] → 明确将 `behind` 标为「不可用」而非显示 0，避免误导用户以为已是最新。
 - [无 upstream / detached HEAD / rebase·merge 进行中 等边界态] → 这些是纯技术边界：无 upstream 时 ahead/behind 不可算、push 走 `--set-upstream`；detached/进行中状态置为只读并禁用相应写操作。实现必须覆盖，行为在 spec 的「非 git/不可用」语义内。

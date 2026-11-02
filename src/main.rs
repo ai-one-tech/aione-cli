@@ -6,6 +6,7 @@ mod config;
 mod credentials;
 mod db;
 mod env_file;
+mod git;
 mod log_tail;
 mod mcp;
 mod pm2;

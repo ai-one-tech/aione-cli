@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentProps } from 'react'
+import { useEffect, useRef, useState, type ComponentProps } from 'react'
 import Plus from 'lucide-react/dist/esm/icons/plus'
 import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
 import Unlink from 'lucide-react/dist/esm/icons/unlink'
@@ -11,10 +11,14 @@ import { Card } from '../../components/ui/card'
 import { ModuleSearchInput } from '../../components/ModuleSearchInput'
 import { TabsList, TabsTrigger } from '../../components/ui/tabs'
 import { useI18n } from '../../i18n'
+import { pushToast } from '../../lib/toast'
+import { cn } from '../../lib/utils'
 import type { TermGridLink } from '../../types'
 import type { ActionDefinition, ActionRun } from '../../types'
 import { ActionsPanel } from '../actions/ActionsPanel'
 import { AutoStartTrigger } from '../auto-start/AutoStartTrigger'
+import { refreshGitRepos } from '../git/api'
+import { useGitRealtime } from '../git/gitStore'
 
 const PLUGIN_LINKS = [
   {
@@ -126,6 +130,34 @@ export function TermGridModulePage({
   const { t } = useI18n()
   const activeLink = links.find((link) => link.id === activeLinkId) ?? null
 
+  // Git 仓库池：保持与后端同步；进入页面 / 切换 link 时对每个唯一仓库触发一次
+  // 异步刷新（后端按 repo 去重 + 节流，结果经 realtime 推送）。
+  useGitRealtime(links.length > 0)
+  const [reloading, setReloading] = useState(false)
+  const reloadTimer = useRef<number | null>(null)
+  useEffect(
+    () => () => {
+      if (reloadTimer.current !== null) window.clearTimeout(reloadTimer.current)
+    },
+    [],
+  )
+  // 重载：重读 .term-grid 配置，并强制刷新所有仓库的 git 状态（忽略 fetch 节流）。
+  // 给出 loading 与完成提示；最短停留 600ms，避免瞬间完成时看不出发生了刷新。
+  function handleReload() {
+    if (reloading) return
+    setReloading(true)
+    onRefresh?.()
+    void refreshGitRepos({ force: true }).catch(() => undefined)
+    reloadTimer.current = window.setTimeout(() => {
+      setReloading(false)
+      pushToast('success', t('termGrid.reloaded'), 1800)
+    }, 600)
+  }
+  useEffect(() => {
+    if (links.length === 0) return
+    void refreshGitRepos().catch(() => undefined)
+  }, [activeLinkId, links.length])
+
   if (links.length === 0) {
     return (
       <section className="space-y-4">
@@ -203,12 +235,13 @@ export function TermGridModulePage({
                   <Button
                     variant="outline"
                     className="h-8 px-2.5 text-xs"
-                    onClick={onRefresh}
+                    onClick={handleReload}
+                    disabled={reloading}
                     aria-label={t('termGrid.refreshConfig')}
                     title={t('termGrid.refreshConfig')}
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    {t('termGrid.reload')}
+                    <RefreshCw className={cn('h-3.5 w-3.5', reloading && 'animate-spin')} />
+                    {reloading ? t('termGrid.reloading') : t('termGrid.reload')}
                   </Button>
                 )}
                 <AutoStartTrigger
