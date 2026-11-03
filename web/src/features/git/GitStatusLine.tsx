@@ -4,9 +4,11 @@ import ArrowUp from 'lucide-react/dist/esm/icons/arrow-up'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch'
 import Loader2 from 'lucide-react/dist/esm/icons/loader-2'
 import Eye from 'lucide-react/dist/esm/icons/eye'
+import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
 import { Button } from '../../components/ui/button'
 import { useI18n } from '../../i18n'
 import { cn } from '../../lib/utils'
+import { refreshGitRepo } from './api'
 import { GitActionsMenu } from './GitActionsMenu'
 import { GitDetailDialog } from './GitDetailDialog'
 import { useGitRepoForCell } from './gitStore'
@@ -136,6 +138,15 @@ export function GitStatusLine({ cellId, className }: { cellId: string; className
         <GitSummary repo={repo} />
       </div>
       <div className="flex shrink-0 items-center gap-1">
+        <Button
+          variant="ghost"
+          className="h-6 px-1.5 text-xs"
+          disabled={repo.refreshing || !!repo.writing}
+          onClick={() => void refreshGitRepo(repo.id, true).catch(() => undefined)}
+          title={t('git.refresh')}
+        >
+          <RefreshCw className={cn('h-3.5 w-3.5', repo.refreshing && 'animate-spin')} />
+        </Button>
         <Button
           variant="ghost"
           className="h-6 px-1.5 text-xs"

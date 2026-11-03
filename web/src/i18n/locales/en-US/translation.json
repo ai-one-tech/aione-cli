@@ -822,6 +822,7 @@
     "openDetail": "Open details",
     "loading": "Loading",
     "refreshing": "Updating…",
+    "refresh": "Refresh Git status",
     "unavailable": "Unavailable",
     "unknownBranch": "unknown branch",
     "detached": "detached HEAD",

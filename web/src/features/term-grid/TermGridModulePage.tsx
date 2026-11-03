@@ -20,6 +20,8 @@ import { AutoStartTrigger } from '../auto-start/AutoStartTrigger'
 import { refreshGitRepos } from '../git/api'
 import { useGitRealtime } from '../git/gitStore'
 
+const GIT_REFRESH_INTERVAL_MS = 30_000
+
 const PLUGIN_LINKS = [
   {
     key: 'vscode',
@@ -157,6 +159,15 @@ export function TermGridModulePage({
     if (links.length === 0) return
     void refreshGitRepos().catch(() => undefined)
   }, [activeLinkId, links.length])
+  // 定时批量刷新所有仓库的 git 状态；页面不可见时跳过。
+  useEffect(() => {
+    if (links.length === 0) return
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return
+      void refreshGitRepos().catch(() => undefined)
+    }, GIT_REFRESH_INTERVAL_MS)
+    return () => window.clearInterval(timer)
+  }, [links.length])
 
   if (links.length === 0) {
     return (

@@ -822,6 +822,7 @@
     "openDetail": "打开详情",
     "loading": "加载中",
     "refreshing": "更新状态中…",
+    "refresh": "刷新 Git 状态",
     "unavailable": "不可用",
     "unknownBranch": "未知分支",
     "detached": "游离 HEAD",
