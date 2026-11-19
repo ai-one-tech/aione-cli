@@ -39,12 +39,14 @@ export function ActionListRow({
   onExpandLogs,
   onOpenHistory,
   readOnly = false,
+  deleteLabel,
   autoStart = false,
   shortcutIndex,
   shortcutSelected = false,
   shortcutReady = true,
   shortcutDimmed = false,
   highlighted = false,
+  accentColor,
 }: {
   action: ActionDefinition
   run?: ActionRun
@@ -60,12 +62,15 @@ export function ActionListRow({
   onExpandLogs: (runId: string) => void
   onOpenHistory: (action: ActionDefinition) => void
   readOnly?: boolean
+  deleteLabel?: string
   autoStart?: boolean
   shortcutIndex?: number
   shortcutSelected?: boolean
   shortcutReady?: boolean
   shortcutDimmed?: boolean
   highlighted?: boolean
+  /** 边框强调色（TermGrid cell 的 borderColor，#rrggbb）；无则用默认边框。 */
+  accentColor?: string | null
 }) {
   const { t } = useI18n()
   const status = run?.status ?? 'not_run'
@@ -102,6 +107,7 @@ export function ActionListRow({
         shortcutDimmed && 'opacity-50',
         highlighted && 'ring-2 ring-amber-400 shadow-md',
       )}
+      style={accentColor ? { borderColor: accentColor } : undefined}
       onClick={() => onSelect(action, run)}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -248,8 +254,8 @@ export function ActionListRow({
                 event.stopPropagation()
                 onDelete(action)
               }}
-              aria-label={t('action.delete')}
-              title={t('action.delete')}
+              aria-label={deleteLabel ?? t('action.delete')}
+              title={deleteLabel ?? t('action.delete')}
             >
               <Trash2 className="h-4 w-4" />
             </Button>

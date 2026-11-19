@@ -166,17 +166,13 @@ pub fn pgrp_of(pid: i32) -> Option<i32> {
     stat_ppid_pgrp(pid).map(|(_, pgrp)| pgrp)
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn pgrp_of(_pid: i32) -> Option<i32> {
-    None
-}
-
 /// 解析一行 `ss -ltnpH` 输出，返回 (本地端口, [持有该 socket 的 pid])。
 ///
 /// 典型形状（字段以空白分隔）：
 /// `LISTEN 0 511 0.0.0.0:3111 0.0.0.0:* users:(("node",pid=12345,fd=20))`
 /// `LISTEN 0 128 [::1]:3112   [::]:*   users:(("node",pid=12345,fd=21),("node",pid=12346,fd=22))`
 /// 无 `users:(...)` 段（无权限看到进程）时返回 pid 列表为空 → 该行忽略。
+#[cfg(any(target_os = "linux", test))]
 fn parse_ss_line(line: &str) -> Option<(u16, Vec<i32>)> {
     let line = line.trim();
     if line.is_empty() {
@@ -199,12 +195,14 @@ fn parse_ss_line(line: &str) -> Option<(u16, Vec<i32>)> {
 
 /// 从 `ss` 的本地地址字段里取端口：端口是最后一个 `:` 之后的部分，兼容
 /// `0.0.0.0:3111` / `*:3111` / `[::1]:3112` / `[::]:3111`。
+#[cfg(any(target_os = "linux", test))]
 fn port_from_local_addr(addr: &str) -> Option<u16> {
     let idx = addr.rfind(':')?;
     addr[idx + 1..].parse::<u16>().ok()
 }
 
 /// 从整行里抽出所有 `pid=<n>` 的数字。
+#[cfg(any(target_os = "linux", test))]
 fn extract_pids(line: &str) -> Vec<i32> {
     let mut pids = Vec::new();
     let mut rest = line;

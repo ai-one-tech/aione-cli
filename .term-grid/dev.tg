@@ -1,5 +1,5 @@
 cells:
-  - borderColor: "#22c55e"
+  - borderColor: "#3b82f6"
     command:
       default: >-
         export RUST_LOG="aione_cli=debug"
@@ -8,7 +8,7 @@ cells:
         curl -fsSL https://static.ai-one.org/scripts/kill-process.sh  | bash -s
         -- --port 37891
 
-        npm run dev:runner
+        npm run dev
     cwd: .
     delay: 0
     env: {}

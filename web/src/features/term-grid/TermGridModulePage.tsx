@@ -19,6 +19,7 @@ import { ActionsPanel } from '../actions/ActionsPanel'
 import { AutoStartTrigger } from '../auto-start/AutoStartTrigger'
 import { refreshGitRepos } from '../git/api'
 import { useGitRealtime } from '../git/gitStore'
+import { useTermGridEditing } from './useTermGridEditing'
 
 const GIT_REFRESH_INTERVAL_MS = 30_000
 
@@ -128,9 +129,17 @@ export function TermGridModulePage({
     entries: { target_kind: 'action' | 'term_grid'; target_id: string; enabled: boolean }[]
     runNowIds: string[]
   }) => void
-} & Omit<ComponentProps<typeof ActionsPanel>, 'title' | 'description' | 'headerAction'>) {
+} & Omit<
+  ComponentProps<typeof ActionsPanel>,
+  'title' | 'description' | 'headerAction' | 'readOnly' | 'onEditAction' | 'onDeleteAction' | 'deleteLabel'
+>) {
   const { t } = useI18n()
   const activeLink = links.find((link) => link.id === activeLinkId) ?? null
+  const editing = useTermGridEditing(activeLink, actionsPanelProps.latestRun, {
+    selectedGroups: actionsPanelProps.selectedGroups,
+    hasStatusFilter: actionsPanelProps.selectedStatuses.length > 0,
+    hasSearch: searchQuery.trim() !== '',
+  })
 
   // Git 仓库池：保持与后端同步；进入页面 / 切换 link 时对每个唯一仓库触发一次
   // 异步刷新（后端按 repo 去重 + 节流，结果经 realtime 推送）。
@@ -197,6 +206,11 @@ export function TermGridModulePage({
 
       <ActionsPanel
         {...actionsPanelProps}
+        onEditAction={editing.onEditAction}
+        onDeleteAction={editing.onClearAction}
+        deleteLabel={t('termGrid.cell.clear')}
+        trailingCards={editing.emptySlotCards}
+        accentColorOf={editing.accentColorOf}
         searchPosition="before-tabs"
         hidePanelHeader
         headerSlot={
@@ -234,45 +248,49 @@ export function TermGridModulePage({
         }
         beforeGroups={
           activeLink ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-card px-3 py-2">
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-semibold">{activeLink.name}</p>
-                <p className="truncate text-xs text-muted-foreground" title={activeLink.path}>
-                  {activeLink.path}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {onRefresh && (
-                  <Button
-                    variant="outline"
-                    className="h-8 px-2.5 text-xs"
-                    onClick={handleReload}
-                    disabled={reloading}
-                    aria-label={t('termGrid.refreshConfig')}
-                    title={t('termGrid.refreshConfig')}
-                  >
-                    <RefreshCw className={cn('h-3.5 w-3.5', reloading && 'animate-spin')} />
-                    {reloading ? t('termGrid.reloading') : t('termGrid.reload')}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-card px-3 py-2">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-xs font-semibold">{activeLink.name}</p>
+                  <p className="truncate text-xs text-muted-foreground" title={activeLink.path}>
+                    {activeLink.path}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onRefresh && (
+                    <Button
+                      variant="outline"
+                      className="h-8 px-2.5 text-xs"
+                      onClick={handleReload}
+                      disabled={reloading}
+                      aria-label={t('termGrid.refreshConfig')}
+                      title={t('termGrid.refreshConfig')}
+                    >
+                      <RefreshCw className={cn('h-3.5 w-3.5', reloading && 'animate-spin')} />
+                      {reloading ? t('termGrid.reloading') : t('termGrid.reload')}
+                    </Button>
+                  )}
+                  <AutoStartTrigger
+                    scope={{ kind: 'term-grid', linkId: activeLink.id }}
+                    actions={actionsPanelProps.actions as ActionDefinition[]}
+                    termGridActions={actionsPanelProps.actions as ActionDefinition[]}
+                    activeLink={activeLink}
+                    termGridLinks={links}
+                    runs={runs ?? []}
+                    onSaved={onAutoStartSaved}
+                  />
+                  <Button variant="destructive" className="h-8 px-2.5 text-xs" onClick={() => onUnlinkLink(activeLink)}>
+                    <Unlink className="h-3.5 w-3.5" />
+                    {t('app.unlink')}
                   </Button>
-                )}
-                <AutoStartTrigger
-                  scope={{ kind: 'term-grid', linkId: activeLink.id }}
-                  actions={actionsPanelProps.actions as ActionDefinition[]}
-                  termGridActions={actionsPanelProps.actions as ActionDefinition[]}
-                  activeLink={activeLink}
-                  termGridLinks={links}
-                  runs={runs ?? []}
-                  onSaved={onAutoStartSaved}
-                />
-                <Button variant="destructive" className="h-8 px-2.5 text-xs" onClick={() => onUnlinkLink(activeLink)}>
-                  <Unlink className="h-3.5 w-3.5" />
-                  {t('app.unlink')}
-                </Button>
+                </div>
               </div>
+              {editing.groupsPanel}
             </div>
           ) : null
         }
       />
+      {editing.dialogs}
     </section>
   )
 }

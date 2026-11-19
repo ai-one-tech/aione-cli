@@ -1,5 +1,6 @@
 import type React from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { DirectoryField } from '../../components/DirectoryField'
 import { Button } from '../../components/ui/button'
 import { Dialog } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
@@ -7,6 +8,15 @@ import { Textarea } from '../../components/ui/textarea'
 import { getPlatformInfo, listCredentials } from '../../lib/api'
 import type { ActionDefinition, ActionFormState } from '../../types'
 import { useI18n } from '../../i18n'
+
+/** 相对路径按工作目录换算；工作目录本身也是相对/空时无法定位，返回空串。 */
+function resolveFrom(value: string, cwd: string) {
+  const abs = (p: string) => p.startsWith('/') || p.startsWith('~') || /^[A-Za-z]:[\\/]/.test(p)
+  if (!value) return abs(cwd.trim()) ? cwd.trim() : '~'
+  if (abs(value)) return value
+  const base = cwd.trim()
+  return abs(base) ? `${base.replace(/[\\/]$/, '')}/${value.replace(/^\.\//, '')}` : ''
+}
 
 export function ActionFormDialog({
   editingAction,
@@ -55,18 +65,25 @@ export function ActionFormDialog({
             <Input className="h-9 text-xs" value={form.group} onChange={(event) => onFormChange({ ...form, group: event.target.value })} />
           </label>
         </div>
-        <label className="space-y-1 text-xs text-muted-foreground">
+        <div className="space-y-1 text-xs text-muted-foreground">
           <span>{t('action.workingDirectory')}</span>
-          <Input className="h-9 text-xs" value={form.cwd} onChange={(event) => onFormChange({ ...form, cwd: event.target.value })} placeholder="/path/to/project" />
-        </label>
+          <DirectoryField compact value={form.cwd} onChange={(cwd) => onFormChange({ ...form, cwd })} placeholder="/path/to/project" />
+        </div>
         <label className="space-y-1 text-xs text-muted-foreground">
           <span>{t('action.environmentVariables')}</span>
           <Textarea className="text-xs" value={form.envText} onChange={(event) => onFormChange({ ...form, envText: event.target.value })} placeholder={'KEY=value\nPORT=3000'} />
         </label>
-        <label className="space-y-1 text-xs text-muted-foreground">
+        <div className="space-y-1 text-xs text-muted-foreground">
           <span>{t('action.environmentFile')}</span>
-          <Input className="h-9 text-xs" value={form.envFile} onChange={(event) => onFormChange({ ...form, envFile: event.target.value })} placeholder=".env.local" />
-        </label>
+          <DirectoryField
+            mode="file"
+            compact
+            value={form.envFile}
+            onChange={(envFile) => onFormChange({ ...form, envFile })}
+            placeholder=".env.local"
+            resolveStart={(value) => resolveFrom(value, form.cwd)}
+          />
+        </div>
         <label className="space-y-1 text-xs text-muted-foreground">
           <span>{t('action.operationType')}</span>
           <Input className="h-9 text-xs" value="shell" disabled />

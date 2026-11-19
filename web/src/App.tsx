@@ -36,6 +36,8 @@ import { DeleteTermGridLinkDialog } from './features/term-grid/DeleteTermGridLin
 import { TermGridLinkDialog } from './features/term-grid/TermGridLinkDialog'
 import { TermGridModulePage } from './features/term-grid/TermGridModulePage'
 import { AutoStartTrigger } from './features/auto-start/AutoStartTrigger'
+import { listGroups as listTermGridGroups } from './features/term-grid/api'
+import { groupFilterName, termGridGroupsKey } from './features/term-grid/useTermGridGroups'
 import { actionMatchesSearch, actionPayload, formFromAction, groupName } from './lib/actions'
 import { translate, useI18n, type Language } from './i18n'
 import { api, apiUrl, authStatus, login, logout } from './lib/api'
@@ -725,10 +727,21 @@ export function App() {
     const names = Array.from(new Set(actions.map((action) => groupName(action.group)))).sort()
     return names.length ? names : ['default']
   }, [actions])
+  // 空分组（尚无命令）不会产生 action，筛选 chip 需合并分组列表；
+  // 与 useTermGridGroups 共用同一 query key，写操作后随缓存立即刷新。
+  const termGridGroupsQuery = useQuery({
+    queryKey: termGridGroupsKey(activeTermGridLinkId),
+    queryFn: ({ signal }) => listTermGridGroups(activeTermGridLinkId as string, signal),
+    enabled: isAuthenticated && activeTermGridLinkId !== null && activePanel.startsWith('term-grid:'),
+  })
   const termGridGroups = useMemo(() => {
-    const names = Array.from(new Set(activeTermGridActions.map((action) => groupName(action.group)))).sort()
-    return names.length ? names : ['default']
-  }, [activeTermGridActions])
+    const names = new Set(activeTermGridActions.map((action) => groupName(action.group)))
+    for (const g of termGridGroupsQuery.data ?? []) {
+      names.add(groupFilterName(g))
+    }
+    const sorted = Array.from(names).sort()
+    return sorted.length ? sorted : ['default']
+  }, [activeTermGridActions, termGridGroupsQuery.data])
   const [filterCache, setFilterCache] = useState<FilterCache>(() => loadFilterCache())
 
   useEffect(() => {
@@ -2200,6 +2213,7 @@ export function App() {
             onRefresh={() => {
               void queryClient.invalidateQueries({ queryKey: ['term-grid-links'] })
               void queryClient.invalidateQueries({ queryKey: ['term-grid-actions'] })
+              void queryClient.invalidateQueries({ queryKey: ['term-grid-groups'] })
             }}
             actions={activeTermGridActions}
             runs={runs}
@@ -2225,10 +2239,8 @@ export function App() {
               setSelectedActionId(action.id)
               if (run) setSelectedRunId(run.id)
             }}
-            onEditAction={() => undefined}
             onCopyField={copyField}
             onViewAction={setViewingAction}
-            onDeleteAction={() => undefined}
             onRunAction={(actionId) => runMutation.mutate(actionId)}
             onRestartAction={(action, run) => {
               run ? restartMutation.mutate(run.id) : runMutation.mutate(action.id)
@@ -2246,7 +2258,6 @@ export function App() {
                 ? highlight.matchId
                 : null
             }
-            readOnly
           />
         )}
         </div>

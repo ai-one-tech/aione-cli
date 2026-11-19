@@ -164,6 +164,7 @@ export function ActionCard({
   onExpandLogs,
   onOpenHistory,
   readOnly = false,
+  deleteLabel,
   autoStart = false,
   /** 该 cell 的快捷键编号 1-9。undefined 表示位置 > 9，不参与快捷键定位（仍可用鼠标操作）。 */
   shortcutIndex,
@@ -175,6 +176,7 @@ export function ActionCard({
   shortcutDimmed = false,
   /** 从其它面板跳转过来时短暂高亮该卡片。 */
   highlighted = false,
+  accentColor,
 }: {
   action: ActionDefinition
   run?: ActionRun
@@ -194,6 +196,7 @@ export function ActionCard({
   onExpandLogs: (runId: string) => void
   onOpenHistory: (action: ActionDefinition) => void
   readOnly?: boolean
+  deleteLabel?: string
   /** 是否已开启自启动。开启时在卡片标题左侧显示「自动启动」徽章。 */
   autoStart?: boolean
   shortcutIndex?: number
@@ -202,6 +205,8 @@ export function ActionCard({
   shortcutReady?: boolean
   shortcutDimmed?: boolean
   highlighted?: boolean
+  /** 边框强调色（TermGrid cell 的 borderColor，#rrggbb）；无则用默认边框。 */
+  accentColor?: string | null
 }) {
   const { t } = useI18n()
   const status = run?.status ?? 'not_run'
@@ -291,6 +296,7 @@ export function ActionCard({
         shortcutDimmed && 'opacity-50',
         highlighted && 'ring-2 ring-amber-400 shadow-md',
       )}
+      style={accentColor ? { borderColor: accentColor } : undefined}
       onClick={() => onSelect(action, run)}
     >
       {/* 选中后的全卡遮罩 —— 让中央浮窗视觉上更聚焦。注意 z-index 比浮窗低 */}
@@ -403,7 +409,8 @@ export function ActionCard({
                   event.stopPropagation()
                   onDelete(action)
                 }}
-                aria-label={t('action.delete')}
+                aria-label={deleteLabel ?? t('action.delete')}
+                title={deleteLabel ?? t('action.delete')}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>

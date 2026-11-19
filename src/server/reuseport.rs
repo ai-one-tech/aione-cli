@@ -43,15 +43,19 @@ unsafe fn create_socket(addr: SocketAddr) -> io::Result<i32> {
         IpAddr::V4(_) => libc::AF_INET,
         IpAddr::V6(_) => libc::AF_INET6,
     };
-    // Note: libc 0.2 does not expose SOCK_CLOEXEC on every platform, so
-    // we set the close-on-exec flag separately via fcntl below.
-    let fd = libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0);
-    if fd >= 0 {
-        // Set FD_CLOEXEC so child processes don't inherit this socket.
-        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-    }
+    // SOCK_NONBLOCK / SOCK_CLOEXEC are Linux-only (libc has no SOCK_NONBLOCK on
+    // macOS), so both flags are applied via fcntl after socket() for portability.
+    let fd = libc::socket(domain, libc::SOCK_STREAM, 0);
     if fd < 0 {
         return Err(io::Error::last_os_error());
+    }
+    // Set FD_CLOEXEC so child processes don't inherit this socket.
+    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    let flags = libc::fcntl(fd, libc::F_GETFL);
+    if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+        let err = io::Error::last_os_error();
+        libc::close(fd);
+        return Err(err);
     }
     Ok(fd)
 }

@@ -49,6 +49,7 @@ export function ActionsPanel({
   onExpandLogs,
   onOpenHistory,
   readOnly = false,
+  deleteLabel,
   autoStartSet,
   title,
   description,
@@ -57,6 +58,8 @@ export function ActionsPanel({
   searchInput,
   searchPosition,
   beforeGroups,
+  trailingCards,
+  accentColorOf,
   hidePanelHeader = false,
   highlightedActionId = null,
 }: {
@@ -91,6 +94,8 @@ export function ActionsPanel({
   onExpandLogs: (runId: string) => void
   onOpenHistory: (action: ActionDefinition) => void
   readOnly?: boolean
+  /** 覆盖卡片上“删除”按钮的提示文案（TermGrid 里语义是“清空”）。 */
+  deleteLabel?: string
   /** Set of `${target_kind}:${target_id}` for items currently configured to auto-start. */
   autoStartSet?: Set<string>
   title?: string
@@ -100,6 +105,10 @@ export function ActionsPanel({
   searchInput?: ReactNode
   searchPosition?: 'before' | 'after' | 'before-tabs'
   beforeGroups?: ReactNode
+  /** 追加在卡片列表末尾的节点（TermGrid 的空槽位占位卡）；非空时不显示“无匹配”提示。 */
+  trailingCards?: ReactNode
+  /** 返回某个 action 的边框强调色；省略则不着色。 */
+  accentColorOf?: (action: ActionDefinition) => string | null | undefined
   hidePanelHeader?: boolean
   /** 从别处跳转过来时要高亮 + 滚动到可视区域的 action id；命中后由调用方在展示一段时间后清空。 */
   highlightedActionId?: string | null
@@ -331,6 +340,7 @@ export function ActionsPanel({
             onExpandLogs,
             onOpenHistory,
             readOnly,
+            deleteLabel,
             autoStart: autoStartSet
               ? autoStartSet.has(
                   action.id.startsWith('term-grid:')
@@ -344,6 +354,7 @@ export function ActionsPanel({
             shortcutReady: selectedIndex === index ? shortcutReady : true,
             shortcutDimmed: shortcutActive && selectedIndex !== index,
             highlighted: highlightedActionId === action.id,
+            accentColor: accentColorOf?.(action),
           }
           return viewMode === 'grid' ? (
             <ActionCard
@@ -359,7 +370,8 @@ export function ActionsPanel({
             <ActionListRow key={action.id} {...commonProps} clearLogsPending={clearLogsPending} />
           )
         })}
-        {!visibleActions.length && (
+        {trailingCards}
+        {!visibleActions.length && !trailingCards && (
           <Card className="lg:col-span-2">
             <p className="text-sm text-muted-foreground">{t('action.noMatches')}</p>
           </Card>

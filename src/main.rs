@@ -988,10 +988,9 @@ fn url_encode(value: &str) -> String {
 /// Verify that the credentials feature has a sensible runtime context.
 ///
 /// Rules (POSIX only):
-///   * credentials.json exists AND service is not uid 0  -> panic with a
-///     clear remediation hint.
-///   * credentials.json does not exist                   -> warn and
-///     continue (the feature is simply not enabled).
+///   * credentials.json contains entries AND service is not uid 0 -> panic.
+///   * credentials.json is absent or empty                -> warn and continue
+///     (the feature is simply not enabled).
 ///   * Windows                                          -> no-op; the
 ///     credentials module is a stub on that platform.
 #[cfg(unix)]
@@ -1006,8 +1005,18 @@ fn enforce_credentials_root_requirement(state: &api::AppState) {
     }
     let euid = unsafe { libc::geteuid() };
     if euid != 0 {
+        if matches!(
+            crate::credentials::CredentialsFile::load(path),
+            Ok(Some(file)) if file.credentials.is_empty()
+        ) {
+            tracing::warn!(
+                path = %path.display(),
+                "user credential feature disabled (credentials file is empty)"
+            );
+            return;
+        }
         panic!(
-            "aione serve must run as root when credentials file exists at {};              remove the file or run as root (current euid = {euid})",
+            "aione serve must run as root when credentials are configured in {}; remove the credentials or run as root (current euid = {euid})",
             path.display()
         );
     }
@@ -1015,12 +1024,10 @@ fn enforce_credentials_root_requirement(state: &api::AppState) {
 
 #[cfg(not(unix))]
 fn enforce_credentials_root_requirement(_state: &api::AppState) {}
-/// Populate `AppStateInner.credentials` from disk. Runs after the
-/// root-check so we never read the file unless the runtime context is
-/// valid. On any parse error we log a warning and leave the slot at
-/// `None` rather than aborting startup — the credentials feature
-/// effectively becomes disabled but the rest of the service keeps
-/// running.
+/// Populate `AppStateInner.credentials` from disk. On any parse error we
+/// log a warning and leave the slot at `None` rather than aborting startup
+/// — the credentials feature effectively becomes disabled but the rest of
+/// the service keeps running.
 async fn load_credentials_into_state(state: &api::AppState) {
     let path = state.inner.credentials_path.clone();
     let loaded = match crate::credentials::CredentialsFile::load(&path) {

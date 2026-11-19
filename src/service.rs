@@ -298,6 +298,141 @@ WantedBy=default.target
     }
 }
 
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+
+    pub fn install(options: ServiceInstallOptions) -> anyhow::Result<PathBuf> {
+        let plist_path = plist_path()?;
+        if let Some(parent) = plist_path.parent() {
+            fs::create_dir_all(parent).context("creating LaunchAgents directory")?;
+        }
+        fs::write(&plist_path, plist_content(&options)?)
+            .with_context(|| format!("writing launch agent {}", plist_path.display()))?;
+        let _ = launchctl(&[
+            "bootout",
+            &gui_domain(),
+            plist_path_str(&plist_path)?.as_str(),
+        ]);
+        launchctl(&[
+            "bootstrap",
+            &gui_domain(),
+            plist_path_str(&plist_path)?.as_str(),
+        ])?;
+        launchctl(&["enable", &format!("{}/{}", gui_domain(), APP_LABEL)])?;
+        println!("installed and enabled {}", plist_path.display());
+        Ok(plist_path)
+    }
+
+    pub fn uninstall() -> anyhow::Result<()> {
+        let path = plist_path()?;
+        let _ = launchctl(&["bootout", &gui_domain(), plist_path_str(&path)?.as_str()]);
+        if path.exists() {
+            fs::remove_file(&path)
+                .with_context(|| format!("removing launch agent {}", path.display()))?;
+        }
+        println!("uninstalled {APP_LABEL}");
+        Ok(())
+    }
+
+    pub fn start() -> anyhow::Result<()> {
+        launchctl(&[
+            "kickstart",
+            "-k",
+            &format!("{}/{}", gui_domain(), APP_LABEL),
+        ])
+    }
+
+    pub fn stop() -> anyhow::Result<()> {
+        launchctl(&["bootout", &gui_domain(), APP_LABEL])
+    }
+
+    pub fn restart() -> anyhow::Result<()> {
+        launchctl(&[
+            "kickstart",
+            "-k",
+            &format!("{}/{}", gui_domain(), APP_LABEL),
+        ])
+    }
+
+    pub fn status() -> anyhow::Result<()> {
+        launchctl(&["print", &format!("{}/{}", gui_domain(), APP_LABEL)])
+    }
+
+    fn plist_path() -> anyhow::Result<PathBuf> {
+        dirs::home_dir()
+            .map(|home| {
+                home.join("Library/LaunchAgents")
+                    .join(format!("{APP_LABEL}.plist"))
+            })
+            .ok_or_else(|| anyhow!("cannot resolve home directory"))
+    }
+
+    fn plist_content(options: &ServiceInstallOptions) -> anyhow::Result<String> {
+        let exe = current_exe()?;
+        let args = command_args(options)
+            .into_iter()
+            .map(|arg| {
+                format!(
+                    "        <string>{}</string>",
+                    xml_escape(&arg.to_string_lossy())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{APP_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+{args}
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/tmp/aione-cli.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/aione-cli.err.log</string>
+</dict>
+</plist>
+"#,
+            xml_escape(&exe.display().to_string())
+        ))
+    }
+
+    fn gui_domain() -> String {
+        format!("gui/{}", unsafe { libc::getuid() })
+    }
+
+    fn plist_path_str(path: &PathBuf) -> anyhow::Result<String> {
+        path.to_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| anyhow!("launch agent path is not valid UTF-8"))
+    }
+
+    fn launchctl(args: &[&str]) -> anyhow::Result<()> {
+        let mut command = Command::new("launchctl");
+        command.args(args);
+        run_status(command, &format!("launchctl {}", args.join(" ")))
+    }
+
+    fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+}
+
 /// Windows 下通过 Windows Service Control Manager（SCM）注册/管理服务，
 /// 使用 `windows-service` crate 的类型安全封装而不是包装 `sc.exe` 命令行
 /// （design.md D7：`sc.exe` 的本地化错误信息解析和账户权限设置比直接调用

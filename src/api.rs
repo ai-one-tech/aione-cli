@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod diagnostics;
+mod fs_browse;
 mod git;
 
 use axum::body::Body;
@@ -16,7 +17,7 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,7 @@ use crate::db::{Database, ProbeEvent, ProbeEventFilter};
 use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::probe::{IngestProbeEventRequest, ProbeEventManager};
 use crate::session::{CreateSessionRequest, SendCommandRequest, SessionManager, SetEnvRequest};
-use crate::term_grid::TermGridLinkSummary;
+use crate::term_grid::{CellInput, CellPatch, GroupView, TermGridLinkSummary, TgError};
 use anyhow::Context;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
@@ -464,6 +465,23 @@ pub fn router(state: AppState) -> Router {
             get(list_term_grid_links).post(link_term_grid_project),
         )
         .route("/api/term-grid/links/:id", delete(delete_term_grid_link))
+        .route(
+            "/api/term-grid/links/:id/groups",
+            get(list_term_grid_groups).post(create_term_grid_group),
+        )
+        .route(
+            "/api/term-grid/links/:id/groups/:file",
+            patch(rename_term_grid_group).delete(delete_term_grid_group),
+        )
+        .route(
+            "/api/term-grid/links/:id/groups/:file/cells",
+            post(add_term_grid_cell),
+        )
+        .route(
+            "/api/term-grid/links/:id/groups/:file/cells/:cell",
+            patch(update_term_grid_cell).delete(clear_term_grid_cell),
+        )
+        .route("/api/fs/dirs", get(fs_browse::list_dirs))
         .route("/api/term-grid/actions", get(list_term_grid_actions))
         .route("/api/term-grid/actions/:id/run", post(run_term_grid_action))
         .route("/api/git/repos", get(git::list_repos))
@@ -555,6 +573,7 @@ pub fn router(state: AppState) -> Router {
             Method::GET,
             Method::POST,
             Method::PUT,
+            Method::PATCH,
             Method::DELETE,
             Method::OPTIONS,
         ])
@@ -589,7 +608,29 @@ pub fn router(state: AppState) -> Router {
         // 单一 WebSocket 端点替换旧的 5 条 SSE stream（见 src/realtime.rs）。
         .route("/api/realtime", get(crate::realtime::realtime_handler))
         .layer(cors)
+        .layer(middleware::from_fn(log_error_responses))
         .with_state(state.clone())
+}
+
+/// 记录所有非 2xx/3xx 响应（含 axum 提取器拒绝、路由 404/405 等不经过 `ApiError` 的错误）。
+/// 响应体只在错误时缓冲（上限 8KB），成功响应（含 SSE / WebSocket）原样透传。
+async fn log_error_responses(req: Request<Body>, next: Next) -> Response {
+    let method = req.method().clone();
+    let uri = req.uri().path().to_string();
+    let response = next.run(req).await;
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 8 * 1024).await.unwrap_or_default();
+    let detail = String::from_utf8_lossy(&bytes);
+    if status.is_server_error() {
+        tracing::error!(%method, path = %uri, status = %status, response = %detail, "api request failed");
+    } else {
+        tracing::warn!(%method, path = %uri, status = %status, response = %detail, "api request rejected");
+    }
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
@@ -1142,6 +1183,152 @@ async fn delete_term_grid_link(
     }
     state.inner.term_grid.notify_link_removed(&id);
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn find_term_grid_link(
+    state: &AppState,
+    id: &str,
+) -> Result<crate::config::TermGridLink, ApiError> {
+    state
+        .inner
+        .config
+        .read()
+        .await
+        .term_grid_links
+        .iter()
+        .find(|link| link.id == id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("term-grid link not found"))
+}
+
+/// 写接口统一先收 `Value` 再手动反序列化，让字段校验失败返回 400 而不是 axum 默认的 422。
+fn parse_body<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, ApiError> {
+    serde_json::from_value(value).map_err(|err| ApiError::bad_request(&err.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTermGridGroupRequest {
+    file: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameTermGridGroupRequest {
+    name: String,
+}
+
+async fn list_term_grid_groups(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<GroupView>>, ApiError> {
+    let link = find_term_grid_link(&state, &id).await?;
+    Ok(Json(state.inner.term_grid.list_groups(&link)?))
+}
+
+async fn create_term_grid_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<GroupView>, ApiError> {
+    let req: CreateTermGridGroupRequest = parse_body(body)?;
+    let link = find_term_grid_link(&state, &id).await?;
+    let group = state
+        .inner
+        .term_grid
+        .create_group(&link, req.file.trim(), req.name.as_deref())
+        .await?;
+    Ok(Json(group))
+}
+
+async fn rename_term_grid_group(
+    State(state): State<AppState>,
+    Path((id, file)): Path<(String, String)>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<GroupView>, ApiError> {
+    let req: RenameTermGridGroupRequest = parse_body(body)?;
+    let link = find_term_grid_link(&state, &id).await?;
+    Ok(Json(
+        state
+            .inner
+            .term_grid
+            .rename_group(&link, &file, &req.name)
+            .await?,
+    ))
+}
+
+/// 与解除关联同一套收尾：先停掉该分组下运行中的 cell 并清理自启动记录，再删文件。
+async fn delete_term_grid_group(
+    State(state): State<AppState>,
+    Path((id, file)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let link = find_term_grid_link(&state, &id).await?;
+    delete_term_grid_group_and_runs(&state, &link, &file).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 删除分组：先停掉该文件下运行中的 cell，再删文件并清理自启动记录。api 与 mcp 共用。
+pub(crate) async fn delete_term_grid_group_and_runs(
+    state: &AppState,
+    link: &crate::config::TermGridLink,
+    file: &str,
+) -> Result<(), ApiError> {
+    let action_ids = state.inner.term_grid.action_ids_for_group(link, file)?;
+    state
+        .inner
+        .action_runs
+        .stop_actions_and_wait(&action_ids)
+        .await?;
+    state.inner.term_grid.delete_group(link, file).await?;
+    for action_id in &action_ids {
+        let _ = state
+            .inner
+            .db
+            .delete_auto_start_entries_for_target(action_id)?;
+    }
+    Ok(())
+}
+
+async fn add_term_grid_cell(
+    State(state): State<AppState>,
+    Path((id, file)): Path<(String, String)>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<GroupView>, ApiError> {
+    let input: CellInput = parse_body(body)?;
+    let link = find_term_grid_link(&state, &id).await?;
+    Ok(Json(state.inner.term_grid.add_cell(&link, &file, input).await?))
+}
+
+async fn update_term_grid_cell(
+    State(state): State<AppState>,
+    Path((id, file, cell)): Path<(String, String, String)>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<GroupView>, ApiError> {
+    let patch: CellPatch = parse_body(body)?;
+    let link = find_term_grid_link(&state, &id).await?;
+    Ok(Json(
+        state
+            .inner
+            .term_grid
+            .update_cell(&link, &file, &cell, patch)
+            .await?,
+    ))
+}
+
+async fn clear_term_grid_cell(
+    State(state): State<AppState>,
+    Path((id, file, cell)): Path<(String, String, String)>,
+) -> Result<Json<GroupView>, ApiError> {
+    let link = find_term_grid_link(&state, &id).await?;
+    Ok(Json(
+        state
+            .inner
+            .term_grid
+            .clear_cell(&link, &file, &cell)
+            .await?,
+    ))
 }
 
 async fn list_term_grid_actions(
@@ -1881,6 +2068,32 @@ impl ApiError {
             message: message.to_string(),
         }
     }
+
+    fn forbidden(message: &str) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: message.to_string(),
+        }
+    }
+}
+
+impl From<TgError> for ApiError {
+    fn from(value: TgError) -> Self {
+        let status = match &value {
+            TgError::NotFound(_) => StatusCode::NOT_FOUND,
+            TgError::Conflict(_) => StatusCode::CONFLICT,
+            TgError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            // 读写 .tg、YAML 序列化等服务端故障：不是调用方的错，按 500 返回并落日志。
+            TgError::Other(err) => {
+                tracing::error!(error = %format!("{err:#}"), "term-grid operation failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        Self {
+            status,
+            message: value.to_string(),
+        }
+    }
 }
 
 impl From<anyhow::Error> for ApiError {
@@ -2015,6 +2228,12 @@ async fn put_users(
     State(state): State<AppState>,
     Json(req): Json<UsersPutRequest>,
 ) -> Result<Json<UsersListResponse>, ApiError> {
+    if !req.credentials.is_empty() && unsafe { libc::geteuid() } != 0 {
+        return Err(ApiError::forbidden(
+            "aione must run as root to configure user credentials",
+        ));
+    }
+
     // Snapshot the on-file credentials once so the validator can tell
     // "edit existing entry, keep its password" from "brand new entry,
     // must supply a password".
