@@ -23,6 +23,7 @@
 //! "this user doesn't exist" (skip + highlight) from "we lack the
 //! privilege to ask" (retry / show admin hint).
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::CString;
 use std::fmt;
 use std::path::PathBuf;

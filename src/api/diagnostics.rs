@@ -516,11 +516,20 @@ fn parse_range_bytes(range: &str) -> u64 {
 
 pub fn collect_tokio() -> TokioRuntimeInfo {
     let metrics = tokio::runtime::Handle::current().metrics();
+    // `blocking_queue_depth` / `num_blocking_threads` 需要 `tokio_unstable`，
+    // 而 `.cargo/config.toml` 只在 unix 目标上开启该 cfg；Windows 上回退为 0。
+    #[cfg(unix)]
+    let (blocking_queue_depth, blocking_threads) = (
+        metrics.blocking_queue_depth() as u64,
+        metrics.num_blocking_threads() as u64,
+    );
+    #[cfg(not(unix))]
+    let (blocking_queue_depth, blocking_threads) = (0u64, 0u64);
     TokioRuntimeInfo {
         worker_count: metrics.num_workers() as u64,
         num_alive_tasks: metrics.num_alive_tasks() as u64,
-        blocking_queue_depth: metrics.blocking_queue_depth() as u64,
-        blocking_threads: metrics.num_blocking_threads() as u64,
+        blocking_queue_depth,
+        blocking_threads,
     }
 }
 

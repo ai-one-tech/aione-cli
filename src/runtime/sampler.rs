@@ -110,9 +110,13 @@ fn collect_sample() -> Sample {
     let num_alive_tasks = tokio::runtime::Handle::current()
         .metrics()
         .num_alive_tasks() as u64;
+    // `blocking_queue_depth` 需要 `tokio_unstable`（仅 unix 开启），Windows 回退为 0。
+    #[cfg(unix)]
     let blocking_queue_depth = tokio::runtime::Handle::current()
         .metrics()
         .blocking_queue_depth() as u64;
+    #[cfg(not(unix))]
+    let blocking_queue_depth = 0u64;
     // CPU sampling lives in the snapshot handler; here we just default
     // to 0.0 so the ring buffer schema stays stable across handler
     // invocations. The /api/diagnostics endpoint will refresh it.
