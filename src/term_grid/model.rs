@@ -48,11 +48,7 @@ pub struct Layout {
     pub rows: usize,
     #[serde(default)]
     pub cols: usize,
-    #[serde(
-        default,
-        rename = "colWidths",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, rename = "colWidths", skip_serializing_if = "Option::is_none")]
     pub col_widths: Option<Vec<f64>>,
     #[serde(
         default,

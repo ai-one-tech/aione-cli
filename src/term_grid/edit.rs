@@ -131,7 +131,8 @@ pub fn validate_group_file_name(file: &str) -> Result<(), TgError> {
     let first_ok = chars
         .next()
         .map_or(false, |c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    let rest_ok =
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
     if !first_ok || !rest_ok || file.len() > MAX_FILE_NAME_CHARS {
         return Err(TgError::bad_request(
             "group file name must match ^[a-z0-9][a-z0-9_-]*$ and be at most 64 characters",
@@ -176,7 +177,9 @@ fn validate_delay(delay: u64) -> Result<u64, TgError> {
 
 fn validate_order(order: u64) -> Result<u64, TgError> {
     if !(1..=MAX_ORDER).contains(&order) {
-        return Err(TgError::bad_request("order must be an integer from 1 to 9999"));
+        return Err(TgError::bad_request(
+            "order must be an integer from 1 to 9999",
+        ));
     }
     Ok(order)
 }
@@ -235,12 +238,7 @@ pub fn hidden_indices(file: &TermGridFile) -> HashSet<usize> {
         }
     }
     for merged in &file.merged_cells {
-        let get = |key: &str| {
-            merged
-                .get(key)
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-        };
+        let get = |key: &str| merged.get(key).and_then(Value::as_u64).map(|v| v as usize);
         if let (Some(r0), Some(c0), Some(r1), Some(c1)) = (
             get("startRow"),
             get("startCol"),
@@ -324,7 +322,11 @@ fn fill_cell(cell: &mut Cell, input: CellInput) -> Result<(), TgError> {
     cell.env = input.env.map(clean_env).transpose()?.flatten();
     cell.env_file = None;
     cell.env_files = input.env_files.and_then(clean_env_files);
-    cell.border_color = input.border_color.as_deref().map(validate_color).transpose()?;
+    cell.border_color = input
+        .border_color
+        .as_deref()
+        .map(validate_color)
+        .transpose()?;
     cell.delay = Some(validate_delay(input.delay.unwrap_or(0))?);
     if let Some(order) = input.order {
         cell.order = Some(validate_order(order)?);

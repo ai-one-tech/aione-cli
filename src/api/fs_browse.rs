@@ -70,7 +70,9 @@ fn list(query: DirsQuery) -> Result<DirListing, ApiError> {
         }
         let child = entry.path();
         // `fs::metadata` 会跟随符号链接，指向目录的链接同样算目录。
-        let Ok(meta) = fs::metadata(&child) else { continue };
+        let Ok(meta) = fs::metadata(&child) else {
+            continue;
+        };
         let is_dir = meta.is_dir();
         if !is_dir && !(query.include_files && meta.is_file()) {
             continue;

@@ -9,29 +9,18 @@
 //! 自己的业务语义（串行队列、断线重发、HTTP 结果回传协议）不在这里。
 
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use super::adapter::{self, ExecContext};
+use super::process_runner::{self, CancelToken, EndReason, LineCallback, RunSpec};
 use crate::db::Database;
 
-/// 每条输出流最多保留的字节数（防止 stdout/stderr 无限膨胀）。
-const OUTPUT_CAP_BYTES: usize = 256 * 1024;
 /// 落库 tail 字段的最大字符数（比内存里保留的全量输出更短，SQLite 行不需要存全量）。
 const TAIL_MAX_CHARS: usize = 2_000;
-/// 空闲超时检查间隔。
-const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// 进程退出轮询间隔。
-const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// 总时长硬顶 = 空闲超时 × 该倍数（与用户确认的默认值）。
-const TOTAL_TIMEOUT_MULTIPLIER: u64 = 4;
 /// 并发上限默认值（与用户确认），可用 `AIONE_CLI_MAX_CONCURRENCY` 整体覆盖。
 const DEFAULT_MAX_CONCURRENCY: usize = 4;
 /// 历史记录保留天数，对齐 `agent_provider::backups::cleanup_old_backups`。
@@ -124,6 +113,17 @@ pub struct InvocationRequest {
     pub extra_env: Vec<(String, String)>,
 }
 
+/// 智能体任务调用参数（由适配器决定命令组装与输出解析）。
+#[derive(Debug, Clone)]
+pub struct AgentInvocation {
+    pub correlation_id: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub prompt: String,
+    pub work_dir: Option<PathBuf>,
+    pub idle_timeout_seconds: u64,
+}
+
 /// 调用结果状态；比旧版 `Success/Failed/Timeout` 三态更细——把失败原因在
 /// 源头区分开，方便排查是"没装"还是"跑挂了"还是"空转超时"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +135,8 @@ pub enum InvocationStatus {
     UnknownProvider,
     BinaryNotFound,
     SpawnFailed,
+    /// 被用户取消（仅智能体任务会出现）。
+    Cancelled,
 }
 
 impl InvocationStatus {
@@ -147,6 +149,7 @@ impl InvocationStatus {
             Self::UnknownProvider => "unknown_provider",
             Self::BinaryNotFound => "binary_not_found",
             Self::SpawnFailed => "spawn_failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -176,7 +179,7 @@ pub struct InvocationOutcome {
 }
 
 impl InvocationOutcome {
-    fn immediate_failure(status: InvocationStatus, message: String) -> Self {
+    pub(crate) fn immediate_failure(status: InvocationStatus, message: String) -> Self {
         let now = Utc::now();
         Self {
             status,
@@ -260,16 +263,85 @@ impl CliInvoker {
         let _permit = self.semaphore.acquire().await;
 
         let mut outcome = run_process(
-            &binary_path,
-            &args,
-            &request.prompt,
-            request.idle_timeout_seconds,
-            &request.extra_env,
+            RunSpec {
+                program: binary_path,
+                args: args.clone(),
+                stdin_text: request.prompt.clone(),
+                cwd: None,
+                env: request.extra_env.clone(),
+                idle_timeout_seconds: request.idle_timeout_seconds,
+            },
+            None,
+            None,
         )
         .await;
         outcome.invocation_id = invocation_id.clone();
 
         self.log_and_persist(&invocation_id, &request, &args, &outcome);
+        outcome
+    }
+
+    /// 智能体任务执行：经适配器组装命令，逐行回调输出、可取消、可指定工作目录。
+    /// 与 [`Self::invoke`] 共用并发闸门、结果映射与历史落库。
+    pub async fn invoke_agent(
+        &self,
+        request: AgentInvocation,
+        on_line: LineCallback,
+        cancel: CancelToken,
+    ) -> InvocationOutcome {
+        let invocation_id = Uuid::new_v4().to_string();
+        let log_request = InvocationRequest {
+            correlation_id: request.correlation_id.clone(),
+            purpose: InvocationPurpose::AgentTask,
+            provider: request.provider.clone(),
+            model: request.model.clone(),
+            prompt: request.prompt.clone(),
+            idle_timeout_seconds: request.idle_timeout_seconds,
+            extra_env: Vec::new(),
+        };
+
+        let Some(adapter) = adapter::find(&request.provider) else {
+            let mut outcome = InvocationOutcome::immediate_failure(
+                InvocationStatus::UnknownProvider,
+                format!(
+                    "不支持的 cli_provider：{}（Runner 未内置该智能体的适配器）",
+                    request.provider
+                ),
+            );
+            outcome.invocation_id = invocation_id.clone();
+            self.log_and_persist(&invocation_id, &log_request, &[], &outcome);
+            return outcome;
+        };
+        let Ok(binary_path) = resolve_binary_path(adapter.binary()) else {
+            let mut outcome = InvocationOutcome::immediate_failure(
+                InvocationStatus::BinaryNotFound,
+                format!("未找到可执行文件：{}（PATH 中不存在）", adapter.binary()),
+            );
+            outcome.invocation_id = invocation_id.clone();
+            self.log_and_persist(&invocation_id, &log_request, &[], &outcome);
+            return outcome;
+        };
+
+        let args = adapter.build_command(&ExecContext {
+            model: request.model.clone(),
+            work_dir: request.work_dir.clone(),
+        });
+        let _permit = self.semaphore.acquire().await;
+        let mut outcome = run_process(
+            RunSpec {
+                program: binary_path,
+                args: args.clone(),
+                stdin_text: request.prompt.clone(),
+                cwd: request.work_dir.clone(),
+                env: Vec::new(),
+                idle_timeout_seconds: request.idle_timeout_seconds,
+            },
+            Some(on_line),
+            Some(cancel),
+        )
+        .await;
+        outcome.invocation_id = invocation_id.clone();
+        self.log_and_persist(&invocation_id, &log_request, &args, &outcome);
         outcome
     }
 
@@ -436,223 +508,56 @@ fn is_executable_file(path: &PathBuf) -> bool {
     path.is_file()
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// 通用 CLI 子进程执行内核：启动进程、写入 prompt 到 stdin、注入环境变量，
-/// 双重超时兜底（空闲超时 + 总时长硬顶）。
+/// 调用通用进程内核并把结果映射为 [`InvocationOutcome`]。
 async fn run_process(
-    binary: &std::path::Path,
-    args: &[String],
-    prompt: &str,
-    idle_timeout_seconds: u64,
-    extra_env: &[(String, String)],
+    spec: RunSpec,
+    on_line: Option<LineCallback>,
+    cancel: Option<CancelToken>,
 ) -> InvocationOutcome {
-    let started_at = Utc::now();
-
-    let mut command = Command::new(binary);
-    command
-        .args(args)
-        .envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use tokio::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+    let idle_timeout_seconds = spec.idle_timeout_seconds;
+    let program = spec.program.clone();
+    let output = match process_runner::run(spec, on_line, cancel).await {
+        Ok(output) => output,
         Err(error) => {
-            return InvocationOutcome::immediate_failure(
-                InvocationStatus::SpawnFailed,
-                format!("启动 CLI 子进程失败：{}，错误：{error}", binary.display()),
-            );
+            tracing::warn!(program = %program.display(), error = %error.0, "cli spawn failed");
+            return InvocationOutcome::immediate_failure(InvocationStatus::SpawnFailed, error.0);
         }
     };
 
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let child = Arc::new(Mutex::new(child));
-
-    if let Some(mut stdin) = stdin {
-        let prompt = prompt.to_string();
-        tokio::spawn(async move {
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        });
-    }
-
-    let last_output_ms = Arc::new(AtomicU64::new(now_millis()));
-    let kill_reason = Arc::new(Mutex::new(None::<InvocationStatus>));
-
-    let stdout_handle = spawn_output_reader(stdout, last_output_ms.clone());
-    let stderr_handle = spawn_output_reader(stderr, last_output_ms.clone());
-    let idle_watchdog = spawn_idle_watchdog(
-        child.clone(),
-        last_output_ms.clone(),
-        idle_timeout_seconds,
-        kill_reason.clone(),
-    );
-    let total_timeout_seconds = idle_timeout_seconds.saturating_mul(TOTAL_TIMEOUT_MULTIPLIER);
-    let total_watchdog =
-        spawn_total_watchdog(child.clone(), total_timeout_seconds, kill_reason.clone());
-
-    let exit_status = loop {
-        let status = {
-            let mut guard = child.lock().await;
-            match guard.try_wait() {
-                Ok(status) => status,
-                Err(error) => break Err(error),
-            }
-        };
-        match status {
-            Some(exit_status) => break Ok(exit_status),
-            None => tokio::time::sleep(EXIT_POLL_INTERVAL).await,
-        }
+    let status = match output.reason {
+        EndReason::IdleTimeout => InvocationStatus::IdleTimeout,
+        EndReason::TotalTimeout => InvocationStatus::TotalTimeout,
+        EndReason::Cancelled => InvocationStatus::Cancelled,
+        EndReason::Exited if output.exit_success => InvocationStatus::Success,
+        EndReason::Exited => InvocationStatus::Failed,
     };
-    idle_watchdog.abort();
-    total_watchdog.abort();
-
-    let stdout_text = stdout_handle.await.unwrap_or_default();
-    let stderr_text = stderr_handle.await.unwrap_or_default();
-
-    let finished_at = Utc::now();
-    let duration_ms = (finished_at - started_at).num_milliseconds();
-
-    let timed_out_as = kill_reason.lock().await.take();
-    let status = if let Some(reason) = timed_out_as {
-        reason
-    } else if matches!(exit_status, Ok(status) if status.success()) {
-        InvocationStatus::Success
-    } else {
-        InvocationStatus::Failed
-    };
-
     let error_message = match status {
         InvocationStatus::IdleTimeout => Some(format!(
             "任务空闲超过 {idle_timeout_seconds} 秒无新输出，已强制终止子进程"
         )),
         InvocationStatus::TotalTimeout => Some(format!(
-            "任务总时长超过 {total_timeout_seconds} 秒硬顶，已强制终止子进程"
+            "任务总时长超过 {} 秒硬顶，已强制终止子进程",
+            idle_timeout_seconds.saturating_mul(process_runner::TOTAL_TIMEOUT_MULTIPLIER)
         )),
-        InvocationStatus::Failed => {
-            let exit_detail = match &exit_status {
-                Ok(status) => format!("退出码：{status}"),
-                Err(error) => format!("等待进程退出失败：{error}"),
-            };
-            Some(format!(
-                "CLI 子进程未成功退出（{exit_detail}）；stderr：{}",
-                tail_chars(&stderr_text, 200)
-            ))
-        }
+        InvocationStatus::Cancelled => Some("任务已被用户取消，已终止子进程及其子进程".to_string()),
+        InvocationStatus::Failed => Some(format!(
+            "CLI 子进程未成功退出（{}）；stderr：{}",
+            output.exit_detail,
+            tail_chars(&output.stderr, 200)
+        )),
         _ => None,
     };
-
     InvocationOutcome {
         status,
-        exit_code: exit_status.ok().and_then(|s| s.code()),
-        stdout: stdout_text,
-        stderr: stderr_text,
+        exit_code: output.exit_code,
+        stdout: output.stdout,
+        stderr: output.stderr,
         error_message,
-        started_at,
-        finished_at,
-        duration_ms,
-        // run_process 本身不知道 invocation_id；invoke() 拿到这个返回值后
-        // 会统一写回真实值，这里只是满足字段初始化要求的占位。
+        started_at: output.started_at,
+        finished_at: output.finished_at,
+        duration_ms: (output.finished_at - output.started_at).num_milliseconds(),
+        // invoke()/invoke_agent() 拿到返回值后统一写回真实 id。
         invocation_id: String::new(),
-    }
-}
-
-fn spawn_output_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
-    reader: Option<R>,
-    last_output_ms: Arc<AtomicU64>,
-) -> tokio::task::JoinHandle<String> {
-    tokio::spawn(async move {
-        let mut text = String::new();
-        let Some(mut reader) = reader else {
-            return text;
-        };
-        let mut buffer = [0u8; 4096];
-        loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read_bytes) => {
-                    last_output_ms.store(now_millis(), Ordering::Relaxed);
-                    append_capped(&mut text, &buffer[..read_bytes]);
-                }
-            }
-        }
-        text
-    })
-}
-
-fn spawn_idle_watchdog(
-    child: Arc<Mutex<Child>>,
-    last_output_ms: Arc<AtomicU64>,
-    idle_timeout_seconds: u64,
-    kill_reason: Arc<Mutex<Option<InvocationStatus>>>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(IDLE_CHECK_INTERVAL).await;
-            let now = now_millis();
-            let last = last_output_ms.load(Ordering::Relaxed);
-            if now.saturating_sub(last) > idle_timeout_seconds.saturating_mul(1000) {
-                *kill_reason.lock().await = Some(InvocationStatus::IdleTimeout);
-                kill_child(&child).await;
-                return;
-            }
-        }
-    })
-}
-
-/// 总时长硬顶：不管最近是否还有输出，到点无条件 kill。从 watchdog 自身
-/// spawn 的时刻起算（紧跟在子进程 spawn 之后），等价于从任务开始起算。
-fn spawn_total_watchdog(
-    child: Arc<Mutex<Child>>,
-    total_timeout_seconds: u64,
-    kill_reason: Arc<Mutex<Option<InvocationStatus>>>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(total_timeout_seconds)).await;
-        // 极端竞态下 idle watchdog 可能同时触发；谁先拿到锁写 Some 谁生效，
-        // 两者含义都指向"被强制终止"，不影响最终判定的正确性。
-        let mut guard = kill_reason.lock().await;
-        if guard.is_none() {
-            *guard = Some(InvocationStatus::TotalTimeout);
-        }
-        drop(guard);
-        kill_child(&child).await;
-    })
-}
-
-async fn kill_child(child: &Arc<Mutex<Child>>) {
-    if let Ok(mut guard) = child.try_lock() {
-        let _ = guard.kill().await;
-    } else {
-        let mut guard = child.lock().await;
-        let _ = guard.kill().await;
-    }
-}
-
-fn append_capped(text: &mut String, bytes: &[u8]) {
-    if text.len() >= OUTPUT_CAP_BYTES {
-        return;
-    }
-    let available = OUTPUT_CAP_BYTES - text.len();
-    let slice = &bytes[..available.min(bytes.len())];
-    text.push_str(&String::from_utf8_lossy(slice));
-    if text.len() >= OUTPUT_CAP_BYTES {
-        text.push_str("\n...（输出已截断）");
     }
 }
 

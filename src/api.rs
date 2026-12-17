@@ -623,7 +623,9 @@ async fn log_error_responses(req: Request<Body>, next: Next) -> Response {
         return response;
     }
     let (parts, body) = response.into_parts();
-    let bytes = axum::body::to_bytes(body, 8 * 1024).await.unwrap_or_default();
+    let bytes = axum::body::to_bytes(body, 8 * 1024)
+        .await
+        .unwrap_or_default();
     let detail = String::from_utf8_lossy(&bytes);
     if status.is_server_error() {
         tracing::error!(%method, path = %uri, status = %status, response = %detail, "api request failed");
@@ -1298,7 +1300,9 @@ async fn add_term_grid_cell(
 ) -> Result<Json<GroupView>, ApiError> {
     let input: CellInput = parse_body(body)?;
     let link = find_term_grid_link(&state, &id).await?;
-    Ok(Json(state.inner.term_grid.add_cell(&link, &file, input).await?))
+    Ok(Json(
+        state.inner.term_grid.add_cell(&link, &file, input).await?,
+    ))
 }
 
 async fn update_term_grid_cell(

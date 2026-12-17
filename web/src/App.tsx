@@ -1976,8 +1976,19 @@ export function App() {
     <main className="flex h-screen flex-col overflow-hidden bg-background text-foreground transition-colors duration-300">
       <ToastStack toasts={toasts} />
       <section className="flex w-full flex-1 flex-col overflow-auto scrollbar-hidden">
-        <header className="sticky top-0 z-20 border-b bg-background">
-          <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-3 px-4 pb-4 pt-5">
+        <header
+          ref={(el) => {
+            // 把导航栏高度暴露为 CSS 变量，供其下方的吸顶元素（如 TermGrid 项目标签）定位
+            if (!el) return
+            const sync = () => el.parentElement?.style.setProperty('--app-header-h', `${el.offsetHeight}px`)
+            sync()
+            if (el.dataset.hObs) return
+            el.dataset.hObs = '1'
+            new ResizeObserver(sync).observe(el)
+          }}
+          className="sticky top-0 z-20 border-b bg-background"
+        >
+          <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-3 px-2">
             <div className="flex-shrink-0">
               <div className="flex items-center gap-2">
                 <p className="text-sm font-medium text-primary">Aione CLI</p>

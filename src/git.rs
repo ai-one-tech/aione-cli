@@ -359,7 +359,12 @@ impl GitRepoRegistry {
         };
         let mut cells = Vec::new();
         for associator in associators {
-            if self.inner.action_runs.is_action_running(&associator.id).await {
+            if self
+                .inner
+                .action_runs
+                .is_action_running(&associator.id)
+                .await
+            {
                 cells.push(associator);
             }
         }
@@ -383,12 +388,11 @@ impl GitRepoRegistry {
             Some(upstream) => {
                 let behind = list_commits(&root, &format!("HEAD..{upstream}"), LOG_LIMIT).await;
                 let ahead = list_commits(&root, &format!("{upstream}..HEAD"), LOG_LIMIT).await;
-                let synced = match run_git(&root, &["merge-base", "HEAD", upstream], READ_TIMEOUT)
-                    .await
-                {
-                    Ok(base) => list_commits(&root, base.trim(), LOG_LIMIT).await,
-                    Err(_) => Vec::new(),
-                };
+                let synced =
+                    match run_git(&root, &["merge-base", "HEAD", upstream], READ_TIMEOUT).await {
+                        Ok(base) => list_commits(&root, base.trim(), LOG_LIMIT).await,
+                        Err(_) => Vec::new(),
+                    };
                 (behind, ahead, synced)
             }
             None => (
@@ -531,7 +535,10 @@ impl GitRepoRegistry {
         } else if !stdout.is_empty() {
             stdout.join("\n")
         } else {
-            format!("git {name} failed (exit code {:?})", finished.meta.exit_code)
+            format!(
+                "git {name} failed (exit code {:?})",
+                finished.meta.exit_code
+            )
         };
         Err(anyhow!(raw))
     }
@@ -677,8 +684,12 @@ async fn collect_state(root: &Path, prev: &RepoState, fetch: Option<bool>) -> Re
             st.upstream = Some(rest.to_string());
         } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
             let mut parts = rest.split_whitespace();
-            let ahead = parts.next().and_then(|p| p.trim_start_matches('+').parse().ok());
-            let behind = parts.next().and_then(|p| p.trim_start_matches('-').parse().ok());
+            let ahead = parts
+                .next()
+                .and_then(|p| p.trim_start_matches('+').parse().ok());
+            let behind = parts
+                .next()
+                .and_then(|p| p.trim_start_matches('-').parse().ok());
             if let (Some(a), Some(b)) = (ahead, behind) {
                 ab = Some((a, b));
             }
@@ -754,7 +765,8 @@ async fn build_command(
                 let remotes = run_git(root, &["remote"], READ_TIMEOUT)
                     .await
                     .map_err(|e| anyhow!(e))?;
-                let remote = pick_remote(&remotes).ok_or_else(|| anyhow!("no remote configured"))?;
+                let remote =
+                    pick_remote(&remotes).ok_or_else(|| anyhow!("no remote configured"))?;
                 params.insert("remote".to_string(), remote);
                 params.insert("branch".to_string(), branch);
                 "git push --set-upstream {{remote}} {{branch}}".to_string()
@@ -774,7 +786,11 @@ async fn build_command(
 }
 
 fn pick_remote(remotes: &str) -> Option<String> {
-    let names: Vec<&str> = remotes.lines().map(str::trim).filter(|n| !n.is_empty()).collect();
+    let names: Vec<&str> = remotes
+        .lines()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
     names
         .iter()
         .find(|n| **n == "origin")
@@ -832,8 +848,7 @@ async fn list_remotes(root: &Path) -> Vec<RemoteInfo> {
     let mut remotes: Vec<RemoteInfo> = Vec::new();
     for line in out.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(name), Some(url), Some(kind)) = (parts.next(), parts.next(), parts.next())
-        else {
+        let (Some(name), Some(url), Some(kind)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
         if kind == "(fetch)" && !remotes.iter().any(|r| r.name == name) {

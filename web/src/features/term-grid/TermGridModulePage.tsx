@@ -214,7 +214,7 @@ export function TermGridModulePage({
         searchPosition="before-tabs"
         hidePanelHeader
         headerSlot={
-          <TabsList>
+          <TabsList className="sticky top-[var(--app-header-h,0px)] z-10 -mx-1 bg-background px-1 py-2">
             {links.map((link) => (
               <TabsTrigger
                 key={link.id}

@@ -21,7 +21,8 @@ use crate::config::{Paths, RunnerIdentity};
 use crate::db::Database;
 
 use super::protocol::{
-    AgentTaskDispatchPayload, ModelTestDispatchPayload, RunnerAgentScanPayload, RunnerEnvelope,
+    AgentExecutionLogAckPayload, AgentTaskCancelPayload, AgentTaskDispatchPayload,
+    FsListRequestPayload, ModelTestDispatchPayload, RunnerAgentScanPayload, RunnerEnvelope,
     RunnerHeartbeatPayload, RunnerRegisterPayload, ACK, AGENT_SCAN_RESULT, HEARTBEAT,
     MODEL_TEST_DISPATCH, NACK, PING, PONG, REGISTER, REGISTER_ACK, REGISTER_NACK,
     SCAN_AGENTS_REQUEST,
@@ -282,6 +283,8 @@ async fn run_single_connection(
 
     // ---- 主循环：心跳 + 下行指令 + 后台扫描结果回传 ----
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Message>();
+    // 日志分片经同一条 WS 上报；换上新连接的通道并补发上次连接遗留的未确认分片。
+    task_executor.set_outbound(outbound_tx.clone()).await;
     tracing::info!("registration complete; triggering initial agent scan");
     spawn_scan(outbound_tx.clone(), identity.clone());
 
@@ -387,6 +390,45 @@ async fn handle_incoming(
                 }
             }
         }
+        super::protocol::AGENT_TASK_CANCEL => {
+            match envelope
+                .payload
+                .as_ref()
+                .map(|value| serde_json::from_value::<AgentTaskCancelPayload>(value.clone()))
+            {
+                Some(Ok(payload)) => {
+                    tracing::info!(execution_id = %payload.execution_id, "received agent task cancel");
+                    task_executor.handle_cancel(payload)
+                }
+                _ => {
+                    tracing::warn!(msg_id = %envelope.msg_id, "AgentTaskCancel payload missing or invalid");
+                }
+            }
+        }
+        super::protocol::FS_LIST_REQUEST => {
+            match envelope
+                .payload
+                .as_ref()
+                .map(|value| serde_json::from_value::<FsListRequestPayload>(value.clone()))
+            {
+                Some(Ok(payload)) => spawn_fs_list(outbound_tx.clone(), identity.clone(), payload),
+                _ => {
+                    tracing::warn!(msg_id = %envelope.msg_id, "FsListRequest payload missing or invalid");
+                }
+            }
+        }
+        super::protocol::AGENT_EXECUTION_LOG_ACK => {
+            match envelope
+                .payload
+                .as_ref()
+                .map(|value| serde_json::from_value::<AgentExecutionLogAckPayload>(value.clone()))
+            {
+                Some(Ok(payload)) => task_executor.handle_log_ack(payload).await,
+                _ => {
+                    tracing::warn!(msg_id = %envelope.msg_id, "AgentExecutionLogAck payload missing or invalid");
+                }
+            }
+        }
         MODEL_TEST_DISPATCH => {
             match envelope
                 .payload
@@ -473,6 +515,54 @@ fn spawn_scan(outbound_tx: mpsc::UnboundedSender<Message>, identity: RunnerIdent
     });
 }
 
+/// 异步处理一次目录浏览：阻塞的文件系统读取放进 `spawn_blocking`，结果签名后经主循环发回。
+fn spawn_fs_list(
+    outbound_tx: mpsc::UnboundedSender<Message>,
+    identity: RunnerIdentity,
+    request: FsListRequestPayload,
+) {
+    tokio::spawn(async move {
+        let Some(secret) = identity.runner_secret.clone() else {
+            return;
+        };
+        let request_id = request.request_id.clone();
+        let path = request.path.clone();
+        let response = match tokio::task::spawn_blocking(move || {
+            super::fs_list::handle_request(&request.request_id, request.path.as_deref())
+        })
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(%error, "fs list task panicked");
+                super::protocol::FsListResponsePayload {
+                    request_id,
+                    path: path.unwrap_or_default(),
+                    parent: None,
+                    dirs: Vec::new(),
+                    truncated: false,
+                    error: Some(format!("Runner 浏览目录时内部出错：{error}")),
+                }
+            }
+        };
+        let Ok(payload_value) = serde_json::to_value(&response) else {
+            tracing::warn!("failed to serialize fs list response; dropping");
+            return;
+        };
+        let mut envelope =
+            RunnerEnvelope::new(super::protocol::FS_LIST_RESPONSE, Some(payload_value));
+        sign_envelope(&mut envelope, &secret);
+        match envelope.to_json() {
+            Ok(json) => {
+                let _ = outbound_tx.send(Message::Text(json));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to serialize fs list envelope to json");
+            }
+        }
+    });
+}
+
 fn build_register_envelope(
     identity: &RunnerIdentity,
     public_ip: Option<&str>,
@@ -495,6 +585,12 @@ fn build_register_envelope(
         public_ip: info.public_ip,
         cpu: info.cpu,
         memory: info.memory,
+        capabilities: Some(vec![
+            super::protocol::CAP_LOG_STREAM.to_string(),
+            super::protocol::CAP_TASK_CANCEL.to_string(),
+            super::protocol::CAP_WORK_DIR.to_string(),
+            super::protocol::CAP_FS_LIST.to_string(),
+        ]),
     };
     let mut envelope = RunnerEnvelope::new(
         REGISTER,

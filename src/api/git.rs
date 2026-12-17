@@ -59,7 +59,11 @@ pub async fn refresh_repo(
     body: Option<Json<RefreshRequest>>,
 ) -> Result<Json<RepoSnapshot>, ApiError> {
     let req = body.map(|Json(req)| req).unwrap_or_default();
-    state.inner.git.refresh(Some(vec![id.clone()]), req.force).await;
+    state
+        .inner
+        .git
+        .refresh(Some(vec![id.clone()]), req.force)
+        .await;
     state
         .inner
         .git

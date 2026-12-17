@@ -13,14 +13,19 @@
 //!   设计见 `docs/superpowers/specs/2026-10-09-cli-invoker-design.md`。
 //! - [`task_executor`]：智能体任务执行（AgentTaskDispatch → cli_invoker → HTTP 结果回传）。
 //! - [`model_test_executor`]：模型可用性测试（ModelTestDispatch → cli_invoker → HTTP 结果回传）。
+//! - [`fs_list`]：目录浏览（FsListRequest → FsListResponse，只读、仅目录）。
 //! - [`client`]：WebSocket 客户端本体（连接、握手、心跳、下行指令分发）。
 //! - [`upgrade`]：`aione-cli runner upgrade` 子命令的自更新流程。
 
+pub mod adapter;
 pub mod agent_scan;
 pub mod cli_invoker;
 pub mod client;
+pub mod exec_log;
+pub mod fs_list;
 pub mod identity;
 pub mod model_test_executor;
+pub mod process_runner;
 pub mod protocol;
 pub mod signature;
 pub mod sysinfo_collector;

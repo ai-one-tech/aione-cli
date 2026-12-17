@@ -1,6 +1,6 @@
 {
   "name": "aione-cli",
-  "version": "0.1.0",
+  "version": "0.1.13",
   "private": true,
   "description": "Root task runner for the Aione CLI service and Web UI",
   "scripts": {

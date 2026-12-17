@@ -81,9 +81,28 @@ fn interface_priority(name: &str) -> u8 {
     let lower = name.to_lowercase();
 
     const VIRTUAL_HINTS: &[&str] = &[
-        "docker", "veth", "virbr", "br-", "vmnet", "vboxnet", "vmware", "tun", "tap", "utun",
-        "wg", "zt", "tailscale", "ppp", "bridge", "vethernet", "hyper-v", "npcap", "loopback",
-        "isatap", "teredo", "virtual",
+        "docker",
+        "veth",
+        "virbr",
+        "br-",
+        "vmnet",
+        "vboxnet",
+        "vmware",
+        "tun",
+        "tap",
+        "utun",
+        "wg",
+        "zt",
+        "tailscale",
+        "ppp",
+        "bridge",
+        "vethernet",
+        "hyper-v",
+        "npcap",
+        "loopback",
+        "isatap",
+        "teredo",
+        "virtual",
     ];
     if VIRTUAL_HINTS.iter().any(|hint| lower.contains(hint)) {
         return 3;
@@ -101,7 +120,9 @@ fn interface_priority(name: &str) -> u8 {
     // 同理，`en`/`eth` 前缀固定代表有线以太网（`eno`、`ens`、`enp`、`enx`，
     // 以及 macOS 的 `en0`/`en1`），兜底匹配描述性命名。
     const ETHERNET_HINTS: &[&str] = &["ethernet", "lan"];
-    if lower.starts_with("en") || lower.starts_with("eth") || ETHERNET_HINTS.iter().any(|hint| lower.contains(hint))
+    if lower.starts_with("en")
+        || lower.starts_with("eth")
+        || ETHERNET_HINTS.iter().any(|hint| lower.contains(hint))
     {
         return 0;
     }

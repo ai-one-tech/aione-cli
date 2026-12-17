@@ -46,7 +46,11 @@ pub fn write_file(path: &Path, file: &TermGridFile) -> anyhow::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("term-grid path has no parent directory"))?;
-    let tmp = dir.join(format!(".{}.tmp-{}", file_stem_of(path), Uuid::new_v4().simple()));
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}",
+        file_stem_of(path),
+        Uuid::new_v4().simple()
+    ));
     fs::write(&tmp, yaml).with_context(|| format!("writing {}", tmp.display()))?;
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);

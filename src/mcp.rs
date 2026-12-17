@@ -569,7 +569,9 @@ async fn tool_term_grid_group_list(state: &AppState, args: Value) -> anyhow::Res
     let args: TermGridGroupListArgs =
         serde_json::from_value(args).context("invalid term_grid_group_list arguments")?;
     let link = term_grid_link(state, &args.link_id).await?;
-    Ok(serde_json::to_value(state.inner.term_grid.list_groups(&link)?)?)
+    Ok(serde_json::to_value(
+        state.inner.term_grid.list_groups(&link)?,
+    )?)
 }
 
 #[derive(Debug, Deserialize)]
