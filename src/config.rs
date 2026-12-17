@@ -45,6 +45,31 @@ pub struct AppConfig {
     pub commands: Vec<CommandDefinition>,
     #[serde(default)]
     pub term_grid_links: Vec<TermGridLink>,
+    /// Runner 客户端的持久身份。`None` 表示本机从未作为 Runner 安装过。
+    /// 首次注册成功后由 `runner::identity` 写入；之后跨进程重启 / 跨版本
+    /// 升级都复用同一个 `machine_id`，使服务端分配的 `runner_id` 保持不变。
+    #[serde(default)]
+    pub runner: Option<RunnerIdentity>,
+}
+
+/// Runner 客户端的本地身份记录，持久化在 `~/.aione-cli/config.yaml` 的
+/// `runner` 字段下。`machine_id` 由首次启动时生成（UUID v4），此后绝不
+/// 重新生成；`runner_id` / `runner_secret` 由服务端在 Register 成功后下发，
+/// 写回本文件供后续重连复用（服务端按 `(workspace_id, machine_id)` upsert，
+/// 不带 token 的重连只要签名校验通过即可拿回同一个 `runner_id`）。
+///
+/// `runner_secret` 以明文存在本地磁盘——写入时调用方必须将 `config.yaml`
+/// 设为仅当前用户可读写（POSIX 0600 / Windows 等价 ACL），不得在任何日志
+/// 中回显该字段。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerIdentity {
+    pub machine_id: String,
+    #[serde(default)]
+    pub runner_id: Option<String>,
+    #[serde(default)]
+    pub runner_secret: Option<String>,
+    pub workspace_id: String,
+    pub server_url: String,
 }
 
 /// Multi-process worker configuration for the `serve` command.
@@ -410,4 +435,88 @@ pub fn save_config(path: &Path, config: &AppConfig) -> anyhow::Result<()> {
 
 pub fn default_runs_detached() -> bool {
     true
+}
+
+/// 将 `config.yaml` 锁定为仅当前用户可读写。`config.yaml` 一旦写入
+/// `runner.runner_secret`（明文）就不应再对其他系统用户可读，与
+/// `credentials.rs` 对 `credentials.json` 的 0600 处理同一思路。
+///
+/// POSIX：直接 `chmod 0600`。Windows：没有等价的单一 mode 位，这里调用
+/// `icacls` 把 ACL 收紧为仅当前用户完全控制 + 移除继承的更宽权限；
+/// `icacls` 失败时只记录警告，不阻塞调用方（配置本身已经写成功）。
+pub fn secure_config_file_permissions(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)
+            .with_context(|| format!("reading metadata for {}", path.display()))?
+            .permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(path, perms)
+            .with_context(|| format!("setting 0600 permissions on {}", path.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        let username = std::env::var("USERNAME").unwrap_or_default();
+        if username.is_empty() {
+            return Ok(());
+        }
+        let path_str = path.to_string_lossy().to_string();
+        let status = std::process::Command::new("icacls")
+            .arg(&path_str)
+            .arg("/inheritance:r")
+            .arg("/grant:r")
+            .arg(format!("{username}:F"))
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                tracing::warn!(status = %s, path = %path_str, "icacls failed to restrict config.yaml ACL");
+            }
+            Err(error) => {
+                tracing::warn!(%error, path = %path_str, "failed to invoke icacls on config.yaml");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runner_identity_round_trips_through_yaml() {
+        let mut config = AppConfig {
+            auth: AuthConfig::default(),
+            server: ServerConfig::default(),
+            settings: AppSettings::default(),
+            commands: Vec::new(),
+            term_grid_links: Vec::new(),
+            runner: None,
+        };
+        assert!(config.runner.is_none());
+
+        config.runner = Some(RunnerIdentity {
+            machine_id: "machine-1".to_string(),
+            runner_id: Some("runner-1".to_string()),
+            runner_secret: Some("secret-value".to_string()),
+            workspace_id: "ws-1".to_string(),
+            server_url: "https://monihub.example.com".to_string(),
+        });
+
+        let yaml = serde_yaml::to_string(&config).expect("serialize");
+        let parsed: AppConfig = serde_yaml::from_str(&yaml).expect("deserialize");
+        let runner = parsed.runner.expect("runner identity present");
+        assert_eq!(runner.machine_id, "machine-1");
+        assert_eq!(runner.runner_id.as_deref(), Some("runner-1"));
+        assert_eq!(runner.workspace_id, "ws-1");
+    }
+
+    #[test]
+    fn legacy_config_without_runner_field_loads_as_none() {
+        let yaml = "auth: {}\nserver: {}\nsettings: {}\ncommands: []\nterm_grid_links: []\n";
+        let parsed: AppConfig = serde_yaml::from_str(yaml).expect("deserialize legacy config");
+        assert!(parsed.runner.is_none());
+    }
 }

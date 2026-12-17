@@ -395,6 +395,46 @@ create table if not exists ap_installations (
 );
 -- list_installations(db, agent_id) 按 agent_id 过滤时用得到。
 create index if not exists idx_ap_installations_agent on ap_installations(agent_id);
+
+-- ----------------------------------------------------------------------------
+-- runner::cli_invoker 统一 CLI 调用历史（design: 2026-10-09-cli-invoker-design.md）
+-- ----------------------------------------------------------------------------
+-- 每次调用 claude/codex/gemini/hermes 等本地 CLI 子进程落一行，供事后排查。
+-- correlation_id 对应 monihub 下发协议里的 execution_id / test_id。
+-- args 不含敏感信息（prompt 本身不落库，只落 flag）；env_keys 只记注入的
+-- 环境变量 key，不记 value，避免把 api_key 等敏感值写进日志/数据库。
+create table if not exists cli_invocations (
+    id             text primary key,
+    correlation_id text not null,
+    purpose        text not null,              -- 'agent_task' | 'model_test'
+    provider       text not null,
+    binary         text not null,
+    args           text not null,               -- JSON 数组
+    env_keys       text not null default '[]',  -- JSON 数组，只含 key
+    model_id       text,
+    status         text not null,
+    exit_code      integer,
+    duration_ms    integer not null,
+    stdout_tail    text not null default '',
+    stderr_tail    text not null default '',
+    error_message  text,
+    started_at     text not null,
+    finished_at    text not null,
+    created_at     text not null,
+    -- 下发时约定的空闲超时阈值，便于和 duration_ms 对比排查是否卡在超时边界。
+    idle_timeout_seconds integer,
+    -- 结果是否成功回传给 monihub server：'pending' | 'accepted' | 'failed'。
+    -- 与 duration_ms/status 是两个独立维度——CLI 跑成功不代表结果传回去了，
+    -- 这正是 2026-10-10 一次 404 排查里缺失的信息。
+    report_status  text not null default 'pending',
+    -- 最近一次回传尝试完成的时间（成功/失败都更新，不是只记成功）。
+    reported_at    text,
+    report_error   text
+);
+create index if not exists idx_cli_invocations_correlation
+    on cli_invocations(correlation_id);
+create index if not exists idx_cli_invocations_created
+    on cli_invocations(created_at desc);
 "#;
 
 /// Build the SQLite connection pool. WAL is enabled per-connection
@@ -671,6 +711,16 @@ impl Database {
         // upstream /v1/models 返回的 owned_by 字段 (例如 "openai" / "deepmind")
         // 落库, 前端列表第二行展示. 缺省为 NULL 表示该上游没返回此字段或老行.
         self.ensure_ap_provider_models_owned_by_column(&conn)?;
+        // `cli_invocations` 结果回传可观测性：下发超时阈值 + 回传状态/时间/错误。
+        // 老库走 ALTER 平滑升级；MIGRATION_SQL 已覆盖全新建库。
+        self.ensure_cli_invocations_column(&conn, "idle_timeout_seconds", "integer")?;
+        self.ensure_cli_invocations_column(
+            &conn,
+            "report_status",
+            "text not null default 'pending'",
+        )?;
+        self.ensure_cli_invocations_column(&conn, "reported_at", "text")?;
+        self.ensure_cli_invocations_column(&conn, "report_error", "text")?;
         conn.execute_batch(
             "create index if not exists idx_ap_backups_dedup
                  on ap_config_backups(agent_id, role, target_user, content_hash);",
@@ -821,9 +871,10 @@ impl Database {
         // `pragma table_info` 已经确认列不存在, ALTER 必然成功; 但 SQLite
         // 老版本(< 3.35)不支持 ALTER TABLE ADD COLUMN 时仍可能报错, 走
         // warning 兜底 (与 `drop_runs_legacy_log_columns` 同模式).
-        if let Err(err) =
-            conn.execute("alter table ap_config_backups add column target_user text", [])
-        {
+        if let Err(err) = conn.execute(
+            "alter table ap_config_backups add column target_user text",
+            [],
+        ) {
             tracing::warn!(
                 error = %err,
                 "ALTER TABLE ap_config_backups ADD COLUMN target_user failed; \
@@ -833,11 +884,23 @@ impl Database {
         Ok(())
     }
 
-    fn ensure_ap_backup_column(&self, conn: &Connection, name: &str, definition: &str) -> anyhow::Result<()> {
+    fn ensure_ap_backup_column(
+        &self,
+        conn: &Connection,
+        name: &str,
+        definition: &str,
+    ) -> anyhow::Result<()> {
         let exists: bool = conn.query_row(
             "select count(*) > 0 from pragma_table_info(\'ap_config_backups\') where name = ?1",
-            [name], |r| r.get(0))?;
-        if !exists { conn.execute(&format!("alter table ap_config_backups add column {name} {definition}"), [])?; }
+            [name],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            conn.execute(
+                &format!("alter table ap_config_backups add column {name} {definition}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -853,9 +916,10 @@ impl Database {
                 return Ok(());
             }
         }
-        if let Err(err) =
-            conn.execute("alter table ap_installations add column prev_version text", [])
-        {
+        if let Err(err) = conn.execute(
+            "alter table ap_installations add column prev_version text",
+            [],
+        ) {
             tracing::warn!(
                 error = %err,
                 "ALTER TABLE ap_installations ADD COLUMN prev_version failed; \
@@ -868,7 +932,10 @@ impl Database {
     /// 多协议支持：给 `ap_providers` 加 `supported_protocols` 列. 老行被
     /// default `'["openai"]'` 回填（等价于原本仅支持单协议）。读时仍由
     /// `map_provider` 在 JSON 解析失败时回退到 `protocol` 单值列。
-    fn ensure_ap_providers_supported_protocols_column(&self, conn: &Connection) -> anyhow::Result<()> {
+    fn ensure_ap_providers_supported_protocols_column(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<()> {
         let mut stmt = conn.prepare("pragma table_info(ap_providers)")?;
         let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
         for column in columns {
@@ -950,10 +1017,7 @@ impl Database {
     /// Claude Code 会剥掉并加 `anthropic-beta: context-1m-2025-08-07` 头)。
     /// 老库回填 0 = 不启用, 与历史「不写 1M」行为一致。失败仅 warn:缺列时
     /// 绑定读取按 false 处理, 不阻断 Database::open。
-    fn ensure_ap_bindings_default_model_1m_column(
-        &self,
-        conn: &Connection,
-    ) -> anyhow::Result<()> {
+    fn ensure_ap_bindings_default_model_1m_column(&self, conn: &Connection) -> anyhow::Result<()> {
         let mut stmt = conn.prepare("pragma table_info(ap_agent_provider_bindings)")?;
         let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
         for column in columns {
@@ -1013,14 +1077,14 @@ impl Database {
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
-        let has: std::collections::HashSet<&str> =
-            columns.iter().map(|s| s.as_str()).collect();
+        let has: std::collections::HashSet<&str> = columns.iter().map(|s| s.as_str()).collect();
 
         // 本地安装版本：定时器跑 `binary --version` 探测得到。NULL = 未安装或探测失败。
         if !has.contains("installed_version") {
-            if let Err(err) =
-                conn.execute("alter table ap_agents add column installed_version text", [])
-            {
+            if let Err(err) = conn.execute(
+                "alter table ap_agents add column installed_version text",
+                [],
+            ) {
                 tracing::warn!(
                     error = %err,
                     "ALTER TABLE ap_agents ADD COLUMN installed_version failed; \
@@ -1172,6 +1236,37 @@ impl Database {
                 "ALTER TABLE ap_provider_models ADD COLUMN owned_by failed; \
                  upstream owned_by metadata will be unavailable"
             );
+        }
+        Ok(())
+    }
+
+    /// `cli_invocations` 的 4 个结果回传可观测性列（`idle_timeout_seconds`/
+    /// `report_status`/`reported_at`/`report_error`）共用同一套老库升级套路：
+    /// `pragma_table_info` 判断是否存在, 缺失则 ALTER。表名固定, 按
+    /// `ensure_ap_backup_column` 的模式抽成单个按列名/定义入参的通用函数。
+    fn ensure_cli_invocations_column(
+        &self,
+        conn: &Connection,
+        name: &str,
+        definition: &str,
+    ) -> anyhow::Result<()> {
+        let exists: bool = conn.query_row(
+            "select count(*) > 0 from pragma_table_info('cli_invocations') where name = ?1",
+            [name],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            if let Err(err) = conn.execute(
+                &format!("alter table cli_invocations add column {name} {definition}"),
+                [],
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    column = name,
+                    "ALTER TABLE cli_invocations ADD COLUMN failed; \
+                     result-report observability for this column will be unavailable"
+                );
+            }
         }
         Ok(())
     }

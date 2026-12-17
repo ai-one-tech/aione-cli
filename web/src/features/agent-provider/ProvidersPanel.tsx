@@ -94,7 +94,7 @@ export function ProvidersPanel() {
     <section className="space-y-3">
       <div className="flex items-center justify-between">
         <h2 className="text-lg font-semibold">{t('agentProvider.providers.title')}</h2>
-        <Button
+        <Button className="h-8 px-2.5 text-xs"
           onClick={() => {
             setEditing(null)
             setFormOpen(true)
@@ -104,7 +104,7 @@ export function ProvidersPanel() {
         </Button>
       </div>
       {providers.length === 0 ? (
-        <p className="text-sm text-muted-foreground">{t('agentProvider.common.empty')}</p>
+        <p className="text-xs text-muted-foreground">{t('agentProvider.common.empty')}</p>
       ) : (
         <ul className="space-y-2">
           {providers.map((p) => (
@@ -112,7 +112,7 @@ export function ProvidersPanel() {
               <div className="flex items-center justify-between">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <div className="text-base font-semibold">{p.name}</div>
+                    <div className="text-sm font-semibold">{p.name}</div>
                     {(p.kind ?? 'custom') === 'official' && (
                       <Badge tone="default">
                         {t('agentProvider.providers.kind.official')}
@@ -136,7 +136,7 @@ export function ProvidersPanel() {
                     也用 kind==='official' 兜底拒绝写操作. */}
                 {(p.kind ?? 'custom') !== 'official' && (
                   <div className="flex gap-2">
-                    <Button
+                    <Button className="h-8 px-2.5 text-xs"
                       variant="secondary"
                       onClick={() => {
                         setEditing(null)
@@ -146,7 +146,7 @@ export function ProvidersPanel() {
                     >
                       {t('agentProvider.providers.duplicate')}
                     </Button>
-                    <Button
+                    <Button className="h-8 px-2.5 text-xs"
                       variant="secondary"
                       onClick={() => {
                         setEditing(p)
@@ -155,7 +155,7 @@ export function ProvidersPanel() {
                     >
                       {t('agentProvider.providers.edit')}
                     </Button>
-                    <Button
+                    <Button className="h-8 px-2.5 text-xs"
                       variant="destructive"
                       onClick={() => {
                         // 由 DeleteProviderDialog 二次确认后真正发起 deleteMut.mutate.

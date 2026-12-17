@@ -34,19 +34,19 @@ export function DeleteProviderDialog({
     <Dialog open={provider !== null} title={t('agentProvider.providers.deleteTitle')} onClose={onClose}>
       <div className="space-y-4">
         {error && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
             {error}
           </div>
         )}
-        <div className="space-y-2 text-sm text-muted-foreground">
+        <div className="space-y-2 text-xs text-muted-foreground">
           <p>{t('agentProvider.providers.deleteConfirm', { name: provider?.name ?? '' })}</p>
           <p className="text-xs text-muted-foreground">{t('agentProvider.providers.deleteHint')}</p>
         </div>
         <div className="flex justify-end gap-2">
-          <Button type="button" variant="ghost" onClick={onClose} disabled={isDeleting}>
+          <Button className="h-8 px-2.5 text-xs" type="button" variant="ghost" onClick={onClose} disabled={isDeleting}>
             {t('agentProvider.common.cancel')}
           </Button>
-          <Button
+          <Button className="h-8 px-2.5 text-xs"
             type="button"
             variant="destructive"
             disabled={isDeleting || !provider}

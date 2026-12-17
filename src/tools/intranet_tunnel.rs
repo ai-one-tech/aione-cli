@@ -110,16 +110,16 @@ impl IntranetTunnelManager {
         };
         let id = record.id.clone();
 
-        let mut cmd = crate::tunnel::build_lt_command(port, Some(forward_host), subdomain, &lt_host);
+        let mut cmd =
+            crate::tunnel::build_lt_command(port, Some(forward_host), subdomain, &lt_host);
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
                 let msg = crate::tunnel::spawn_lt_error_message(&err);
                 let db = self.db.clone();
                 let (i, m) = (id.clone(), msg.clone());
-                let _ =
-                    tokio::task::spawn_blocking(move || db.mark_intranet_tunnel_error(&i, &m))
-                        .await;
+                let _ = tokio::task::spawn_blocking(move || db.mark_intranet_tunnel_error(&i, &m))
+                    .await;
                 anyhow::bail!(msg);
             }
         };
@@ -173,8 +173,7 @@ impl IntranetTunnelManager {
         if let Some(id) = id {
             let db = self.db.clone();
             let i = id.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || db.mark_intranet_tunnel_stopped(&i)).await;
+            let _ = tokio::task::spawn_blocking(move || db.mark_intranet_tunnel_stopped(&i)).await;
         }
     }
 

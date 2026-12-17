@@ -54,7 +54,7 @@ export function AgentMappingsEditor({ models, value, onChange, disabled }: Props
         {t('agentProvider.settings.mappings.hint')}
       </p>
       <div className="overflow-hidden rounded-md border">
-        <table className="w-full text-sm">
+        <table className="w-full text-xs">
           <thead className="bg-muted/40 text-xs text-muted-foreground">
             <tr>
               <th className="px-2 py-1.5 text-left font-medium">
@@ -84,7 +84,7 @@ export function AgentMappingsEditor({ models, value, onChange, disabled }: Props
                       value={row.actual_model}
                       onChange={(e) => setRole(role, { actual_model: e.target.value })}
                       disabled={disabled}
-                      className="w-full rounded-md border bg-background px-2 py-1 text-sm"
+                      className="w-full rounded-md border bg-background px-2 py-1 text-xs"
                     >
                       <option value="">
                         {t('agentProvider.settings.mappings.inherit')}
@@ -105,7 +105,7 @@ export function AgentMappingsEditor({ models, value, onChange, disabled }: Props
                       // 继承默认模型时, 该角色的 1M 也跟随默认模型的 1M ——
                       // 勾选无意义, 禁用避免误导。
                       disabled={disabled || !row.actual_model}
-                      className="h-4 w-4"
+                      className="h-3.5 w-3.5"
                     />
                   </td>
                 </tr>

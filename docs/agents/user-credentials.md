@@ -22,12 +22,14 @@
 启动期检查：
 
 - `credentials.json` 不存在 → 服务正常启动，凭据功能**禁用**，日志一行 warning。
-- `credentials.json` 存在 + 服务以 root 启动 → 服务正常启动，凭据功能启用。
-- `credentials.json` 存在 + 服务以非 root 启动 → 服务 **panic**，并打印明确错误：
+- `credentials.json` 存在但凭据列表为空 → 服务正常启动，凭据功能**禁用**，日志一行 warning。
+- `credentials.json` 包含凭据 + 服务以 root 启动 → 服务正常启动，凭据功能启用。
+- `credentials.json` 包含凭据 + 服务以非 root 启动 → 服务 **panic**，并打印明确错误：
   ```
-  aione serve must run as root when credentials file exists at <path>; remove the file or run as root (current euid = <uid>)
+  aione serve must run as root when credentials are configured in <path>; remove the credentials or run as root (current euid = <uid>)
   ```
   这一行为防止「配置文件存在但 setuid 静默失效」的隐患。
+- 非 root 服务不能通过 API 新增凭据；需以 root 启动后再配置。
 
 ## 文件位置与权限
 

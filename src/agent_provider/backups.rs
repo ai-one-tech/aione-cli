@@ -112,7 +112,10 @@ pub struct ManualBackupResult {
 }
 
 /// 为已配置的 OS 用户保存全部 Agent 配置文件的真实磁盘快照。
-pub fn snapshot_all_users(db: &Database, usernames: &[String]) -> anyhow::Result<ManualBackupResult> {
+pub fn snapshot_all_users(
+    db: &Database,
+    usernames: &[String],
+) -> anyhow::Result<ManualBackupResult> {
     let operation_id = begin_operation(db, "manual", None)?;
     let mut saved = 0usize;
     let mut skipped = 0usize;
@@ -145,18 +148,21 @@ pub fn snapshot_all_users(db: &Database, usernames: &[String]) -> anyhow::Result
                 } else {
                     (String::new(), "absent".to_string())
                 };
-                match record_backup(db, NewBackup {
-                    agent_id: agent.id.clone(),
-                    role: config.role.clone(),
-                    format: config.format.clone(),
-                    content,
-                    reason: "manual".into(),
-                    operation_id: Some(operation_id.clone()),
-                    target_user: Some(username.clone()),
-                    target_path: Some(path),
-                    file_state,
-                    source: "disk".into(),
-                }) {
+                match record_backup(
+                    db,
+                    NewBackup {
+                        agent_id: agent.id.clone(),
+                        role: config.role.clone(),
+                        format: config.format.clone(),
+                        content,
+                        reason: "manual".into(),
+                        operation_id: Some(operation_id.clone()),
+                        target_user: Some(username.clone()),
+                        target_path: Some(path),
+                        file_state,
+                        source: "disk".into(),
+                    },
+                ) {
                     Ok(Some(_)) => saved += 1,
                     Ok(None) => skipped += 1,
                     Err(error) => errors.push(format!("{} / {}: {error}", username, config.role)),
@@ -164,14 +170,36 @@ pub fn snapshot_all_users(db: &Database, usernames: &[String]) -> anyhow::Result
             }
         }
     }
-    let status = if errors.is_empty() { "success" } else { "partial" };
-    finish_operation(db, &operation_id, status, if errors.is_empty() { None } else { Some("部分文件未能备份") })?;
-    Ok(ManualBackupResult { operation_id, saved, skipped, errors })
+    let status = if errors.is_empty() {
+        "success"
+    } else {
+        "partial"
+    };
+    finish_operation(
+        db,
+        &operation_id,
+        status,
+        if errors.is_empty() {
+            None
+        } else {
+            Some("部分文件未能备份")
+        },
+    )?;
+    Ok(ManualBackupResult {
+        operation_id,
+        saved,
+        skipped,
+        errors,
+    })
 }
 
 // --- operation tracking ---
 
-pub fn begin_operation(db: &Database, operation_type: &str, agent_id: Option<&str>) -> anyhow::Result<String> {
+pub fn begin_operation(
+    db: &Database,
+    operation_type: &str,
+    agent_id: Option<&str>,
+) -> anyhow::Result<String> {
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
     db.conn()?.execute(
@@ -181,7 +209,12 @@ pub fn begin_operation(db: &Database, operation_type: &str, agent_id: Option<&st
     Ok(id)
 }
 
-pub fn finish_operation(db: &Database, id: &str, status: &str, error: Option<&str>) -> anyhow::Result<()> {
+pub fn finish_operation(
+    db: &Database,
+    id: &str,
+    status: &str,
+    error: Option<&str>,
+) -> anyhow::Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     db.conn()?.execute(
         "update ap_backup_operations set status = ?1, error = ?2, finished_at = ?3 where id = ?4",
@@ -202,15 +235,27 @@ pub struct BackupOperation {
     pub error: Option<String>,
 }
 
-pub fn list_operations(db: &Database, limit: i64, offset: i64) -> anyhow::Result<Vec<BackupOperation>> {
+pub fn list_operations(
+    db: &Database,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<Vec<BackupOperation>> {
     let limit = clamp_limit(limit);
     let offset = offset.max(0);
     let conn = db.conn()?;
     let mut stmt = conn.prepare("select o.id, o.operation_type, o.agent_id, o.status, count(b.id), o.created_at, o.finished_at, o.error from ap_backup_operations o left join ap_config_backups b on b.operation_id = o.id group by o.id order by o.created_at desc limit ?1 offset ?2")?;
-    let rows = stmt.query_map(rusqlite::params![limit, offset], |r| Ok(BackupOperation {
-        id: r.get(0)?, operation_type: r.get(1)?, agent_id: r.get(2)?, status: r.get(3)?,
-        backup_count: r.get(4)?, created_at: r.get(5)?, finished_at: r.get(6)?, error: r.get(7)?,
-    }))?;
+    let rows = stmt.query_map(rusqlite::params![limit, offset], |r| {
+        Ok(BackupOperation {
+            id: r.get(0)?,
+            operation_type: r.get(1)?,
+            agent_id: r.get(2)?,
+            status: r.get(3)?,
+            backup_count: r.get(4)?,
+            created_at: r.get(5)?,
+            finished_at: r.get(6)?,
+            error: r.get(7)?,
+        })
+    })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 pub fn list_operation_backups(db: &Database, operation_id: &str) -> anyhow::Result<Vec<Backup>> {
@@ -219,7 +264,6 @@ pub fn list_operation_backups(db: &Database, operation_id: &str) -> anyhow::Resu
     let rows = stmt.query_map([operation_id], backup_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
-
 
 // --- CRUD ---
 
@@ -257,7 +301,8 @@ pub fn record_backup(db: &Database, req: NewBackup) -> anyhow::Result<Option<Str
                and ((?4 is null and target_user is null) or (target_user = ?4))",
             rusqlite::params![req.agent_id, req.role, hash, req.target_user],
             |r| r.get::<_, i64>(0).map(|n| n > 0),
-        ).unwrap_or(false)
+        )
+        .unwrap_or(false)
     };
     if same_day_exists {
         return Ok(None);
@@ -346,11 +391,10 @@ fn list_page(
     let conn = db.conn()?;
 
     let count_sql = format!("select count(*) from ap_config_backups{where_clause}");
-    let total: i64 = conn.query_row(
-        &count_sql,
-        rusqlite::params_from_iter(params.iter()),
-        |r| r.get(0),
-    )?;
+    let total: i64 =
+        conn.query_row(&count_sql, rusqlite::params_from_iter(params.iter()), |r| {
+            r.get(0)
+        })?;
 
     // SQL 模板里把 limit/offset 直接拼成 `?...` 占位, 跟前面 params 共用同一
     // 个 params_from_iter 调用 —— SQLite 在 prepare 时会校验参数个数.
@@ -363,7 +407,10 @@ fn list_page(
     all_params.push(offset.to_string());
     let mut stmt = conn.prepare(&items_sql)?;
     let rows: Vec<rusqlite::Result<Backup>> = stmt
-        .query_map(rusqlite::params_from_iter(all_params.iter()), backup_from_row)?
+        .query_map(
+            rusqlite::params_from_iter(all_params.iter()),
+            backup_from_row,
+        )?
         .collect();
     let mut items = Vec::new();
     for r in rows {
@@ -427,8 +474,10 @@ pub fn list_distinct_target_users(
             "select distinct target_user from ap_config_backups \
              where agent_id = ?1 and target_user is not null order by target_user"
         }
-        None => "select distinct target_user from ap_config_backups \
-                 where target_user is not null order by target_user",
+        None => {
+            "select distinct target_user from ap_config_backups \
+                 where target_user is not null order by target_user"
+        }
     };
     let mut stmt = conn.prepare(sql)?;
     let rows: Vec<rusqlite::Result<String>> = if let Some(a) = agent_id {

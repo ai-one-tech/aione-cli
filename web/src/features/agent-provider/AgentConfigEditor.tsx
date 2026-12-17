@@ -40,7 +40,7 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
   }, [configs, activeRole])
 
   if (!active) {
-    return <p className="text-sm text-muted-foreground">{t('agentProvider.common.empty')}</p>
+    return <p className="text-xs text-muted-foreground">{t('agentProvider.common.empty')}</p>
   }
 
   async function handleSave() {
@@ -140,7 +140,7 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
               setActiveRole(c.role)
               setDraft(c.content)
             }}
-            className={`rounded-t-md px-3 py-1 text-sm ${active.role === c.role ? 'bg-muted' : ''}`}
+            className={`rounded-t-md px-3 py-1 text-xs ${active.role === c.role ? 'bg-muted' : ''}`}
           >
             {c.role} <span className="text-xs text-muted-foreground">({c.format})</span>
           </button>
@@ -174,7 +174,7 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
             {t('agentProvider.settings.configEdit.savedWithDisk')}
           </p>
         )}
-        <Button
+        <Button className="h-8 px-2.5 text-xs"
           variant="outline"
           onClick={handleRefreshBaseline}
           disabled={refreshMut.isPending}
@@ -182,10 +182,10 @@ export function AgentConfigEditor({ agentId, configs }: Props) {
         >
           {t('agentProvider.settings.configEdit.refreshBaseline.button')}
         </Button>
-        <Button variant="ghost" onClick={() => setDraft(active.content)}>
+        <Button className="h-8 px-2.5 text-xs" variant="ghost" onClick={() => setDraft(active.content)}>
           {t('agentProvider.common.reset')}
         </Button>
-        <Button onClick={handleSave} disabled={updateMut.isPending}>
+        <Button className="h-8 px-2.5 text-xs" onClick={handleSave} disabled={updateMut.isPending}>
           {t('agentProvider.common.save')}
         </Button>
       </div>

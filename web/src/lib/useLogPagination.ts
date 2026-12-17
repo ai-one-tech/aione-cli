@@ -222,6 +222,27 @@ export function useLogPagination({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runId, resetKey])
 
+  // 窗口很高 / 内容没撑满容器时不会出现滚动条，onScroll 永远不会触发，
+  // 上一页就加载不出来。这里在每次内容变化（含加载完一页后）检查一次：
+  // 容器不可滚动且仍有更多历史时，继续补拉，直到填满出现滚动条或 hasMore=false。
+  // error 非空时不再自动重试，避免请求失败后死循环。
+  const loadOlderRef = useRef(loadOlder)
+  loadOlderRef.current = loadOlder
+  const checkFill = useCallback(() => {
+    const el = containerRef.current
+    if (!el || !runId || !hasMore || loadingMore || error) return
+    if (el.scrollHeight <= el.clientHeight + 1) {
+      void loadOlderRef.current()
+    }
+  }, [runId, hasMore, loadingMore, error])
+  const checkFillRef = useRef(checkFill)
+  checkFillRef.current = checkFill
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(checkFill)
+    return () => cancelAnimationFrame(frame)
+  }, [checkFill, olderLogs.length, tailGrew, beforeCreatedAt])
+
   // Track the currently-attached element + listener so we can detach
   // before swapping to a new one. Without this, re-running the parent
   // effect (e.g. on a different runId or when the dialog opens) would
@@ -243,6 +264,8 @@ export function useLogPagination({
       boundElementRef.current = element
       boundListenerRef.current = null
       if (!element) return
+      // 容器刚挂载（如弹窗打开）时也检查一次是否需要补拉。
+      requestAnimationFrame(() => checkFillRef.current())
       const onScroll = (event: Event) => {
         const target = event.currentTarget as HTMLDivElement
         if (target.scrollTop <= topThresholdPx) {

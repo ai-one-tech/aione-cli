@@ -6,6 +6,7 @@ import {
   useInstallAgent,
   useInstallations,
   useRefreshAgents,
+  useTestAgent,
   useUpgradeAgent,
 } from './hooks/useAgents'
 import { AgentSettingsDialog } from './AgentSettingsDialog'
@@ -13,7 +14,7 @@ import { InstallationDialog } from './InstallationDialog'
 import { Button } from '../../components/ui/button'
 import { useI18n } from '../../i18n'
 import { pushToast } from '../../lib/toast'
-import type { Agent, Installation } from './types'
+import type { Agent, AgentTestReport, Installation } from './types'
 
 export function AgentsPanel() {
   const { t } = useI18n()
@@ -77,9 +78,9 @@ export function AgentsPanel() {
     <section className="space-y-3">
       <div className="flex items-center justify-between">
         <h2 className="text-lg font-semibold">{t('agentProvider.agents.title')}</h2>
-        <Button onClick={() => refreshMut.mutate()} disabled={refreshMut.isPending}>
+        <Button className="h-8 px-2.5 text-xs" onClick={() => refreshMut.mutate()} disabled={refreshMut.isPending}>
           {refreshMut.isPending && (
-            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
           )}
           {refreshMut.isPending
             ? t('agentProvider.agents.refreshing')
@@ -87,9 +88,9 @@ export function AgentsPanel() {
         </Button>
       </div>
       {agentsLoading && agents.length === 0 ? (
-        <p className="text-sm text-muted-foreground">{t('agentProvider.common.loading')}</p>
+        <p className="text-xs text-muted-foreground">{t('agentProvider.common.loading')}</p>
       ) : agents.length === 0 ? (
-        <p className="text-sm text-muted-foreground">{t('agentProvider.common.empty')}</p>
+        <p className="text-xs text-muted-foreground">{t('agentProvider.common.empty')}</p>
       ) : null}
       <ul className="space-y-2">
         {agents.map((a) => (
@@ -145,7 +146,21 @@ function AgentRow({
 }) {
   const { t } = useI18n()
   const { data: installations = [] } = useInstallations(a.id)
+  const testMut = useTestAgent()
+  const [testReport, setTestReport] = useState<AgentTestReport | null>(null)
+  const [testError, setTestError] = useState<string | null>(null)
   const activeInstallation = installations.find((i) => i.status === 'running') ?? null
+
+  async function handleTest() {
+    setTestReport(null)
+    setTestError(null)
+    try {
+      const report = await testMut.mutateAsync(a.id)
+      setTestReport(report)
+    } catch (error) {
+      setTestError(error instanceof Error ? error.message : String(error))
+    }
+  }
 
   // 按钮显示规则（按 Q9'/Q10'/Q11' 锁定）：
   // - 未安装：显示"安装"按钮（latest_version 是否有值都显示，因为"装最新"是合理 UX）
@@ -177,7 +192,7 @@ function AgentRow({
           <span className="text-xs text-muted-foreground">{latestVersionLabel}</span>
           {/* 安装按钮：未装时显示 */}
           {showInstallButton && !activeInstallation && (
-            <Button
+            <Button className="h-8 px-2.5 text-xs"
               onClick={(e) => {
                 e.stopPropagation()
                 onInstallClick()
@@ -188,7 +203,7 @@ function AgentRow({
             </Button>
           )}
           {showInstallButton && activeInstallation && (
-            <Button
+            <Button className="h-8 px-2.5 text-xs"
               variant="outline"
               onClick={(e) => {
                 e.stopPropagation()
@@ -200,7 +215,7 @@ function AgentRow({
           )}
           {/* 升级按钮：已装且有可用升级时显示（Q11'） */}
           {showUpgradeButton && (
-            <Button
+            <Button className="h-8 px-2.5 text-xs"
               onClick={(e) => {
                 e.stopPropagation()
                 onUpgradeClick()
@@ -210,7 +225,22 @@ function AgentRow({
               {t('agentProvider.agents.upgrade')}
             </Button>
           )}
-          <Button
+          <Button className="h-8 px-2.5 text-xs"
+            variant="outline"
+            onClick={(e) => {
+              e.stopPropagation()
+              void handleTest()
+            }}
+            disabled={testMut.isPending}
+          >
+            {testMut.isPending && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            )}
+            {testMut.isPending
+              ? t('agentProvider.agents.testing')
+              : t('agentProvider.agents.test')}
+          </Button>
+          <Button className="h-8 px-2.5 text-xs"
             variant="outline"
             onClick={(e) => {
               e.stopPropagation()
@@ -221,6 +251,38 @@ function AgentRow({
           </Button>
         </div>
       </div>
+      {(testReport || testError) && (
+        <div className="mt-2 rounded-md border p-2 text-xs">
+          {testError ? (
+            <div className="text-rose-500">
+              {t('agentProvider.agents.testFailed', { error: testError })}
+            </div>
+          ) : testReport?.status === 'success' ? (
+            <div className="text-emerald-600 dark:text-emerald-400">
+              {t('agentProvider.agents.testOk', { ms: testReport.duration_ms })}
+            </div>
+          ) : (
+            <div className="text-rose-500">
+              {t('agentProvider.agents.testFailed', {
+                error: testReport?.error ?? testReport?.status ?? 'unknown',
+              })}
+            </div>
+          )}
+          {testReport && (
+            <div className="mt-1 text-muted-foreground">
+              {t('agentProvider.agents.testDetail', {
+                status: testReport.status,
+                exitCode: testReport.exit_code === null ? '-' : String(testReport.exit_code),
+              })}
+            </div>
+          )}
+          {testReport?.stdout_tail.trim() && (
+            <div className="mt-1 whitespace-pre-wrap break-all text-muted-foreground">
+              {t('agentProvider.agents.testOutput', { output: testReport.stdout_tail.trim() })}
+            </div>
+          )}
+        </div>
+      )}
     </li>
   )
 }

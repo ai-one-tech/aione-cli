@@ -109,10 +109,10 @@ export function IntranetTunnelFormDialog({
       className="max-w-md"
       footer={
         <>
-          <Button type="button" variant="outline" onClick={onClose} disabled={saving}>
+          <Button className="h-8 px-2.5 text-xs" type="button" variant="outline" onClick={onClose} disabled={saving}>
             {t('common.cancel')}
           </Button>
-          <Button type="button" onClick={() => void handleSave()} disabled={saving}>
+          <Button className="h-8 px-2.5 text-xs" type="button" onClick={() => void handleSave()} disabled={saving}>
             {saving ? t('common.saving') : t('localTools.intranetTunnel.form.save')}
           </Button>
         </>
@@ -120,24 +120,24 @@ export function IntranetTunnelFormDialog({
     >
       <div className="space-y-4">
         <div className="space-y-2">
-          <label htmlFor="intranet-tunnel-provider" className="block text-sm font-medium">
+          <label htmlFor="intranet-tunnel-provider" className="block text-xs font-medium">
             {t('localTools.intranetTunnel.form.providerLabel')}
           </label>
           <select
             id="intranet-tunnel-provider"
             value="localtunnel"
             onChange={() => {}}
-            className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+            className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
           >
             <option value="localtunnel">{t('localTools.intranetTunnel.provider.localtunnel')}</option>
           </select>
         </div>
 
         <div className="space-y-2">
-          <label htmlFor="intranet-tunnel-name" className="block text-sm font-medium">
+          <label htmlFor="intranet-tunnel-name" className="block text-xs font-medium">
             {t('localTools.intranetTunnel.form.nameLabel')}
           </label>
-          <Input
+          <Input className="h-8 text-xs"
             id="intranet-tunnel-name"
             value={name}
             onChange={(event) => setName(event.target.value)}
@@ -147,10 +147,10 @@ export function IntranetTunnelFormDialog({
         </div>
 
         <div className="space-y-2">
-          <label htmlFor="intranet-tunnel-subdomain" className="block text-sm font-medium">
+          <label htmlFor="intranet-tunnel-subdomain" className="block text-xs font-medium">
             {t('localTools.intranetTunnel.form.subdomainLabel')}
           </label>
-          <Input
+          <Input className="h-8 text-xs"
             id="intranet-tunnel-subdomain"
             value={subdomain}
             onChange={(event) => setSubdomain(event.target.value)}
@@ -163,10 +163,10 @@ export function IntranetTunnelFormDialog({
 
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-2">
-            <label htmlFor="intranet-tunnel-forward-host" className="block text-sm font-medium">
+            <label htmlFor="intranet-tunnel-forward-host" className="block text-xs font-medium">
               {t('localTools.intranetTunnel.form.forwardHostLabel')}
             </label>
-            <Input
+            <Input className="h-8 text-xs"
               id="intranet-tunnel-forward-host"
               value={forwardHost}
               onChange={(event) => setForwardHost(event.target.value)}
@@ -174,10 +174,10 @@ export function IntranetTunnelFormDialog({
             />
           </div>
           <div className="space-y-2">
-            <label htmlFor="intranet-tunnel-port" className="block text-sm font-medium">
+            <label htmlFor="intranet-tunnel-port" className="block text-xs font-medium">
               {t('localTools.intranetTunnel.form.portLabel')}
             </label>
-            <Input
+            <Input className="h-8 text-xs"
               id="intranet-tunnel-port"
               type="number"
               min={1}
@@ -195,7 +195,7 @@ export function IntranetTunnelFormDialog({
             onChange={(event) => setAutoStart(event.target.checked)}
           />
           <div className="space-y-0.5">
-            <span className="text-sm font-medium">
+            <span className="text-xs font-medium">
               {t('localTools.intranetTunnel.form.autoStartLabel')}
             </span>
             <p className="text-xs text-muted-foreground">

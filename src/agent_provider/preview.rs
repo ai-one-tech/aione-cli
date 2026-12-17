@@ -20,7 +20,9 @@
 //! the apply side anyway).
 
 use crate::agent_provider::bindings::RenderedFile;
-use crate::agent_provider::configs::{hash_content, list_configs, render, AgentConfig, ConfigFormat};
+use crate::agent_provider::configs::{
+    hash_content, list_configs, render, AgentConfig, ConfigFormat,
+};
 use crate::agent_provider::merge;
 use crate::agent_provider::os_users;
 use crate::agent_provider::providers::get_provider;
@@ -64,7 +66,10 @@ fn preview_username() -> String {
         }
     }
     dirs::home_dir()
-        .and_then(|p| p.file_name().and_then(|s| s.to_str().map(|s| s.to_string())))
+        .and_then(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str().map(|s| s.to_string()))
+        })
         .unwrap_or_default()
 }
 
@@ -107,15 +112,10 @@ pub fn render_configs(
         // 字符串占位符替换。
         let rendered = if let Some(paths) = merge::provider_field_paths(&cfg.agent_id, &cfg.role) {
             match (&paths, &cfg.format) {
-                (
-                    merge::FieldPaths::Json(jp),
-                    ConfigFormat::Json,
-                ) => {
+                (merge::FieldPaths::Json(jp), ConfigFormat::Json) => {
                     // claude-code/settings: 用 ModelResolution 展开角色 env;
                     // 其它 JSON 角色 extra_env 保持空 (与 apply 路径一致)。
-                    let jp = merge::json_paths_with_model_env(
-                        jp, &cfg.agent_id, &cfg.role, res,
-                    );
+                    let jp = merge::json_paths_with_model_env(jp, &cfg.agent_id, &cfg.role, res);
                     merge::merge_into_baseline_json(
                         &cfg.content,
                         &jp,
@@ -133,24 +133,23 @@ pub fn render_configs(
                         render(&cfg.content, &ctx)
                     })
                 }
-                (
-                    merge::FieldPaths::Toml(tp),
-                    ConfigFormat::Toml,
-                ) => merge::merge_into_baseline_toml(
-                    &cfg.content,
-                    tp,
-                    provider_name,
-                    provider_base_url,
-                    provider_api_key,
-                    &resolved_model,
-                )
-                .unwrap_or_else(|_| {
-                    let mut ctx = std::collections::HashMap::new();
-                    ctx.insert("BASE_URL", provider_base_url);
-                    ctx.insert("API_KEY", provider_api_key);
-                    ctx.insert("MODEL", resolved_model.as_str());
-                    render(&cfg.content, &ctx)
-                }),
+                (merge::FieldPaths::Toml(tp), ConfigFormat::Toml) => {
+                    merge::merge_into_baseline_toml(
+                        &cfg.content,
+                        tp,
+                        provider_name,
+                        provider_base_url,
+                        provider_api_key,
+                        &resolved_model,
+                    )
+                    .unwrap_or_else(|_| {
+                        let mut ctx = std::collections::HashMap::new();
+                        ctx.insert("BASE_URL", provider_base_url);
+                        ctx.insert("API_KEY", provider_api_key);
+                        ctx.insert("MODEL", resolved_model.as_str());
+                        render(&cfg.content, &ctx)
+                    })
+                }
                 _ => {
                     // paths 与 cfg.format 不匹配 (例如 (claude-code, settings)
                     // 但 cfg.format=Toml) → 走老 render 字符串占位符。
@@ -206,9 +205,10 @@ pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<Render
     // 兜底: agent_id / default_model_id 都是 Option — URL 路径注入 agent_id
     // 后仍可能为空 (历史 caller), 这种情况下 bail 早返回. default_model_id
     // 官方 provider 不需要, fallback 到空串即可.
-    let agent_id = req.agent_id.clone().ok_or_else(|| {
-        anyhow::anyhow!("preview_request missing agent_id (path or body)")
-    })?;
+    let agent_id = req
+        .agent_id
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("preview_request missing agent_id (path or body)"))?;
     let default_model_id = req.default_model_id.clone().unwrap_or_default();
 
     let provider = get_provider(db, &req.provider_id)?;
@@ -228,18 +228,20 @@ pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<Render
         // cfg —— 用户即使从没在「配置文件」区手动添加, 也能预览.
         let builtin = crate::agent_provider::bindings::builtin_roles_for_agent(&agent_id)
             .into_iter()
-            .map(|(role, format)| crate::agent_provider::configs::AgentConfig {
-                id: format!("builtin:{role}"),
-                agent_id: agent_id.clone(),
-                role,
-                format,
-                content: String::new(),
-                content_hash: String::new(),
-                version: 0,
-                updated_at: String::new(),
-                // 内存占位行, 不代表用户基线; merge/render fallback 用。
-                is_user_baseline: false,
-            })
+            .map(
+                |(role, format)| crate::agent_provider::configs::AgentConfig {
+                    id: format!("builtin:{role}"),
+                    agent_id: agent_id.clone(),
+                    role,
+                    format,
+                    content: String::new(),
+                    content_hash: String::new(),
+                    version: 0,
+                    updated_at: String::new(),
+                    // 内存占位行, 不代表用户基线; merge/render fallback 用。
+                    is_user_baseline: false,
+                },
+            )
             .collect::<Vec<_>>();
 
         let mut out = Vec::new();
@@ -247,17 +249,13 @@ pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<Render
             if !role_passes(&cfg.role, role_filter) {
                 continue;
             }
-            let Some(rendered) = crate::agent_provider::bindings::render_for_apply(
-                &provider,
-                cfg,
-                &res,
-            ) else {
+            let Some(rendered) =
+                crate::agent_provider::bindings::render_for_apply(&provider, cfg, &res)
+            else {
                 continue;
             };
             let path = crate::agent_provider::bindings::target_path_for_user(
-                &agent_id,
-                &cfg.role,
-                &username,
+                &agent_id, &cfg.role, &username,
             )
             .unwrap_or_else(|| format!("(no path for {} / {})", cfg.agent_id, cfg.role));
             out.push(RenderedFile {
@@ -282,8 +280,6 @@ pub fn preview(db: &Database, req: &PreviewRequest) -> anyhow::Result<Vec<Render
         &res,
         &configs,
         role_filter,
-        |a, role| {
-            crate::agent_provider::bindings::target_path_for_user(a, role, &username)
-        },
+        |a, role| crate::agent_provider::bindings::target_path_for_user(a, role, &username),
     ))
 }

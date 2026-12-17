@@ -5,11 +5,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
-use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, RwLock};
+use serde::Serialize;
+use tokio::sync::{broadcast, Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::config::{ActionType, AppConfig, CommandDefinition, ParserDefinition, TermGridLink};
+
+mod edit;
+mod error;
+mod model;
+mod store;
+mod view;
+
+pub use edit::{CellInput, CellPatch};
+pub use error::TgError;
+pub use view::GroupView;
+
+use model::TermGridFile;
 
 /// Snapshot/delta events emitted by `TermGridManager` on its broadcast bus.
 #[derive(Debug, Clone, Serialize)]
@@ -27,11 +39,13 @@ pub enum TermGridEvent {
 }
 
 /// Holds the `AppConfig`'s `term_grid_links` slice and the broadcast bus that
-/// downstream SSE handlers subscribe to. Phase 3a introduced the struct;
-/// Phase 3b adds broadcast + a per-link file-poll fallback.
+/// downstream SSE handlers subscribe to. Also owns every write to `.tg` files:
+/// all writes are serialized through `write_lock` so two concurrent requests
+/// can never interleave their read-modify-write cycles.
 pub struct TermGridManager {
     config: Arc<RwLock<AppConfig>>,
     sender: broadcast::Sender<TermGridEvent>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl Clone for TermGridManager {
@@ -39,6 +53,7 @@ impl Clone for TermGridManager {
         Self {
             config: Arc::clone(&self.config),
             sender: self.sender.clone(),
+            write_lock: Arc::clone(&self.write_lock),
         }
     }
 }
@@ -59,7 +74,11 @@ impl TermGridManager {
         heartbeats: Arc<crate::api::diagnostics::Heartbeats>,
     ) -> Self {
         let (sender, _) = broadcast::channel(1024);
-        let manager = Self { config, sender };
+        let manager = Self {
+            config,
+            sender,
+            write_lock: Arc::new(Mutex::new(())),
+        };
         manager.spawn_reconcile(interval_secs.max(1), heartbeats);
         manager
     }
@@ -101,11 +120,8 @@ impl TermGridManager {
     ) {
         let sender = self.sender.clone();
         let config = Arc::clone(&self.config);
-        // We move the file-reading loop into a tokio task. The task consults
-        // `self.config` for the current link list on each tick.
-        // NOTE: we cannot move `self` (the manager) into the task because the
-        // manager is shared via Arc — instead we re-implement the reconcile by
-        // reading the config and computing per-link actions directly.
+        // The task cannot own `self` (the manager is shared), so it re-reads the
+        // link list from the config on every tick and uses the stateless reader.
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.tick().await; // skip immediate fire
@@ -114,7 +130,7 @@ impl TermGridManager {
                 let started = std::time::Instant::now();
                 let links = config.read().await.term_grid_links.clone();
                 for link in &links {
-                    let actions = match Self::read_actions_static(link) {
+                    let actions = match read_actions(link) {
                         Ok(actions) => actions,
                         Err(err) => {
                             tracing::warn!(error = %err, link = %link.id, "term-grid reconcile failed");
@@ -132,93 +148,9 @@ impl TermGridManager {
         });
     }
 
-    fn read_actions_static(link: &TermGridLink) -> anyhow::Result<Vec<CommandDefinition>> {
-        // Static helper that mirrors the (state-less) actions_for_link logic
-        // but doesn't require a `&self` reference. Used by the reconcile task.
-        Self::actions_for_link_helper(link)
-    }
-
-    fn actions_for_link_helper(link: &TermGridLink) -> anyhow::Result<Vec<CommandDefinition>> {
-        ensure_term_grid_project(&link.path)?;
-        let mut actions = Vec::new();
-        for tg_file in tg_files(&link.path)? {
-            let file_stem = tg_file
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("tg")
-                .to_string();
-            let content = fs::read_to_string(&tg_file)
-                .with_context(|| format!("reading term-grid config {}", tg_file.display()))?;
-            let parsed: TermGridConfig = serde_yaml::from_str(&content)
-                .with_context(|| format!("parsing term-grid config {}", tg_file.display()))?;
-            let config_name = parsed.name.trim();
-            let group = if config_name.is_empty() || config_name == file_stem {
-                file_stem.clone()
-            } else {
-                format!("{} / {}", file_stem, config_name)
-            };
-            for cell in parsed.cells {
-                let Some(cell_command) = &cell.command else {
-                    continue;
-                };
-                let Some(command) = command_for_current_platform(cell_command) else {
-                    continue;
-                };
-                if command.trim().is_empty() {
-                    continue;
-                }
-                let cwd = resolve_cell_cwd(&link.path, cell.cwd.as_deref());
-                let env_file = cell.env_file.map(|path| {
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        link.path.join(path)
-                    }
-                });
-                let env_files = cell
-                    .env_files
-                    .into_iter()
-                    .map(|path| {
-                        if path.is_absolute() {
-                            path
-                        } else {
-                            link.path.join(path)
-                        }
-                    })
-                    .collect();
-                let title = if cell.title.trim().is_empty() {
-                    cell.id.clone()
-                } else {
-                    cell.title.trim().to_string()
-                };
-                actions.push(CommandDefinition {
-                    id: format!(
-                        "term-grid:{}:{}:{}",
-                        link.id,
-                        sanitize_id(&file_stem),
-                        sanitize_id(&cell.id)
-                    ),
-                    name: title,
-                    group: group.clone(),
-                    action_type: ActionType::Shell,
-                    description: format!("TermGrid {} / {}", link.name, file_stem),
-                    cwd: Some(cwd),
-                    env: cell.env,
-                    env_file,
-                    env_files,
-                    command,
-                    params: BTreeMap::new(),
-                    parser: ParserDefinition::Raw,
-                    user_credential_id: None,
-                });
-            }
-        }
-        Ok(actions)
-    }
-
     pub fn new_link(&self, path: PathBuf) -> anyhow::Result<TermGridLink> {
         let path = normalize_project_path(path)?;
-        ensure_term_grid_project(&path)?;
+        ensure_project_dir(&path)?;
         Ok(TermGridLink {
             id: Uuid::new_v4().simple().to_string()[..8].to_string(),
             name: project_name(&path),
@@ -238,6 +170,17 @@ impl TermGridManager {
     #[allow(dead_code)] // Wired into api handler in this task (Phase 3b).
     pub fn notify_link_removed(&self, link_id: &str) {
         self.broadcast(TermGridEvent::LinkRemoved(link_id.to_string()));
+    }
+
+    /// Push a fresh action snapshot for `link` right after a successful write so
+    /// open pages update immediately instead of waiting for the next poll.
+    fn notify_link_changed(&self, link: &TermGridLink) {
+        if let Ok(actions) = read_actions(link) {
+            self.broadcast(TermGridEvent::ActionsSnapshot {
+                link_id: link.id.clone(),
+                actions,
+            });
+        }
     }
 
     pub fn summarize_link(&self, link: &TermGridLink) -> TermGridLinkSummary {
@@ -260,84 +203,7 @@ impl TermGridManager {
     }
 
     pub fn actions_for_link(&self, link: &TermGridLink) -> anyhow::Result<Vec<CommandDefinition>> {
-        ensure_term_grid_project(&link.path)?;
-        let mut actions = Vec::new();
-        for tg_file in tg_files(&link.path)? {
-            let file_stem = tg_file
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("tg")
-                .to_string();
-            let content = fs::read_to_string(&tg_file)
-                .with_context(|| format!("reading term-grid config {}", tg_file.display()))?;
-            let parsed: TermGridConfig = serde_yaml::from_str(&content)
-                .with_context(|| format!("parsing term-grid config {}", tg_file.display()))?;
-            let config_name = parsed.name.trim();
-            let group = if config_name.is_empty() || config_name == file_stem {
-                file_stem.clone()
-            } else {
-                format!("{} / {}", file_stem, config_name)
-            };
-            for cell in parsed.cells {
-                let Some(cell_command) = &cell.command else {
-                    continue;
-                };
-                let Some(command) = command_for_current_platform(cell_command) else {
-                    continue;
-                };
-                if command.trim().is_empty() {
-                    continue;
-                }
-                let cwd = resolve_cell_cwd(&link.path, cell.cwd.as_deref());
-                let env_file = cell.env_file.map(|path| {
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        link.path.join(path)
-                    }
-                });
-                let env_files = cell
-                    .env_files
-                    .into_iter()
-                    .map(|path| {
-                        if path.is_absolute() {
-                            path
-                        } else {
-                            link.path.join(path)
-                        }
-                    })
-                    .collect();
-                let title = if cell.title.trim().is_empty() {
-                    cell.id.clone()
-                } else {
-                    cell.title.trim().to_string()
-                };
-                actions.push(CommandDefinition {
-                    id: format!(
-                        "term-grid:{}:{}:{}",
-                        link.id,
-                        sanitize_id(&file_stem),
-                        sanitize_id(&cell.id)
-                    ),
-                    name: title,
-                    group: group.clone(),
-                    action_type: ActionType::Shell,
-                    description: format!("TermGrid {} / {}", link.name, file_stem),
-                    cwd: Some(cwd),
-                    env: cell.env,
-                    env_file,
-                    env_files,
-                    command,
-                    params: BTreeMap::new(),
-                    parser: ParserDefinition::Raw,
-                    user_credential_id: None,
-                });
-            }
-        }
-        // Preserve the order cells are declared in the .tg file (grid position order),
-        // matching how the TermGrid plugin renders cells by array index. Do not
-        // re-sort by group/name — that diverges from the plugin's grid layout order.
-        Ok(actions)
+        read_actions(link)
     }
 
     pub fn find_action(
@@ -373,6 +239,126 @@ impl TermGridManager {
     pub fn config(&self) -> Arc<RwLock<AppConfig>> {
         Arc::clone(&self.config)
     }
+
+    // =========================================================================
+    // 分组（.tg 文件）与 cell 的读写
+    // =========================================================================
+
+    /// 列出项目下全部分组，含只有空占位的分组；解析失败的文件带 `error` 出现在列表里。
+    pub fn list_groups(&self, link: &TermGridLink) -> Result<Vec<GroupView>, TgError> {
+        ensure_project_dir(&link.path)?;
+        view::list_groups(link)
+    }
+
+    pub async fn create_group(
+        &self,
+        link: &TermGridLink,
+        file: &str,
+        name: Option<&str>,
+    ) -> Result<GroupView, TgError> {
+        let _guard = self.write_lock.lock().await;
+        ensure_project_dir(&link.path)?;
+        edit::validate_group_file_name(file)?;
+        let path = store::new_group_path(&link.path, file)?;
+        let model = edit::new_group_file(name.unwrap_or(file))?;
+        store::write_file(&path, &model)?;
+        self.notify_link_changed(link);
+        Ok(view::group_view(link, file, &model))
+    }
+
+    pub async fn rename_group(
+        &self,
+        link: &TermGridLink,
+        file: &str,
+        name: &str,
+    ) -> Result<GroupView, TgError> {
+        self.mutate_group(link, file, |model| edit::rename_group(model, name))
+            .await
+    }
+
+    pub async fn add_cell(
+        &self,
+        link: &TermGridLink,
+        file: &str,
+        input: CellInput,
+    ) -> Result<GroupView, TgError> {
+        self.mutate_group(link, file, |model| edit::add_cell(model, input).map(|_| ()))
+            .await
+    }
+
+    pub async fn update_cell(
+        &self,
+        link: &TermGridLink,
+        file: &str,
+        cell_id: &str,
+        patch: CellPatch,
+    ) -> Result<GroupView, TgError> {
+        self.mutate_group(link, file, |model| edit::update_cell(model, cell_id, patch))
+            .await
+    }
+
+    pub async fn clear_cell(
+        &self,
+        link: &TermGridLink,
+        file: &str,
+        cell_id: &str,
+    ) -> Result<GroupView, TgError> {
+        self.mutate_group(link, file, |model| edit::clear_cell(model, cell_id))
+            .await
+    }
+
+    /// 该分组文件当前产出的全部 action id，删除分组前用来停止运行中的实例。
+    /// 文件已损坏（无法解析）时返回空列表——损坏的文件同样允许被删除。
+    pub fn action_ids_for_group(
+        &self,
+        link: &TermGridLink,
+        file: &str,
+    ) -> Result<Vec<String>, TgError> {
+        ensure_project_dir(&link.path)?;
+        let path = store::find_group_path(&link.path, file)?;
+        Ok(store::read_file(&path)
+            .map(|model| {
+                actions_from_file(link, file, model)
+                    .into_iter()
+                    .map(|action| action.id)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub async fn delete_group(&self, link: &TermGridLink, file: &str) -> Result<(), TgError> {
+        let _guard = self.write_lock.lock().await;
+        ensure_project_dir(&link.path)?;
+        let path = store::find_group_path(&link.path, file)?;
+        fs::remove_file(&path)
+            .with_context(|| format!("removing term-grid config {}", path.display()))?;
+        self.notify_link_changed(link);
+        Ok(())
+    }
+
+    /// 读最新文件 → 套用单个编辑 → 原子写回；返回写回后的分组视图。
+    async fn mutate_group<F>(
+        &self,
+        link: &TermGridLink,
+        file: &str,
+        apply: F,
+    ) -> Result<GroupView, TgError>
+    where
+        F: FnOnce(&mut TermGridFile) -> Result<(), TgError>,
+    {
+        let _guard = self.write_lock.lock().await;
+        ensure_project_dir(&link.path)?;
+        let path = store::find_group_path(&link.path, file)?;
+        let mut model = store::read_file(&path).map_err(|err| {
+            TgError::conflict(format!(
+                "group `{file}` cannot be edited until its file is fixed: {err:#}"
+            ))
+        })?;
+        apply(&mut model)?;
+        store::write_file(&path, &model)?;
+        self.notify_link_changed(link);
+        Ok(view::group_view(link, file, &model))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -383,61 +369,90 @@ pub struct TermGridLinkSummary {
     pub action_count: usize,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct TermGridConfig {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    cells: Vec<TermGridCell>,
+/// 读出某个项目下全部 `.tg` 文件产出的 action。文件按文件名顺序；文件内按 cell 的
+/// `order` 升序排列（同 order 保持文件里的声明顺序，稳定排序）；不要再按 group/name 重排。
+fn read_actions(link: &TermGridLink) -> anyhow::Result<Vec<CommandDefinition>> {
+    ensure_project_dir(&link.path)?;
+    let mut actions = Vec::new();
+    for tg_file in tg_files(&link.path)? {
+        let file_stem = file_stem_of(&tg_file);
+        let parsed = store::read_file(&tg_file)?;
+        actions.extend(actions_from_file(link, &file_stem, parsed));
+    }
+    Ok(actions)
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct TermGridCell {
-    id: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    command: Option<TermGridCommand>,
-    #[serde(default)]
-    cwd: Option<PathBuf>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    #[serde(default, alias = "envFile")]
-    env_file: Option<PathBuf>,
-    #[serde(default, alias = "envFiles")]
-    env_files: Vec<PathBuf>,
+fn actions_from_file(
+    link: &TermGridLink,
+    file_stem: &str,
+    parsed: TermGridFile,
+) -> Vec<CommandDefinition> {
+    let config_name = parsed.name.trim();
+    let group = if config_name.is_empty() || config_name == file_stem {
+        file_stem.to_string()
+    } else {
+        format!("{} / {}", file_stem, config_name)
+    };
+    let resolve = |path: &str| {
+        let path = PathBuf::from(path);
+        if path.is_absolute() {
+            path
+        } else {
+            link.path.join(path)
+        }
+    };
+
+    let mut actions = Vec::new();
+    let mut cells = parsed.cells;
+    cells.sort_by_key(|cell| cell.order.unwrap_or(1));
+    for cell in cells {
+        let Some(command) = cell
+            .command
+            .as_ref()
+            .and_then(model::CommandSpec::resolve_for_current_platform)
+        else {
+            continue;
+        };
+        if command.trim().is_empty() {
+            continue;
+        }
+        let cwd = resolve_cell_cwd(&link.path, cell.cwd.as_deref().map(Path::new));
+        let title = if cell.title.trim().is_empty() {
+            cell.id.clone()
+        } else {
+            cell.title.trim().to_string()
+        };
+        actions.push(CommandDefinition {
+            id: action_id(&link.id, file_stem, &cell.id),
+            name: title,
+            group: group.clone(),
+            action_type: ActionType::Shell,
+            description: format!("TermGrid {} / {}", link.name, file_stem),
+            cwd: Some(cwd),
+            env: cell.env.unwrap_or_default(),
+            env_file: cell.env_file.as_deref().map(resolve),
+            env_files: cell
+                .env_files
+                .unwrap_or_default()
+                .iter()
+                .map(|path| resolve(path))
+                .collect(),
+            command,
+            params: BTreeMap::new(),
+            parser: ParserDefinition::Raw,
+            user_credential_id: None,
+        });
+    }
+    actions
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum TermGridCommand {
-    Simple(String),
-    Platform(BTreeMap<String, String>),
-}
-
-fn command_for_current_platform(command: &TermGridCommand) -> Option<String> {
-    match command {
-        TermGridCommand::Simple(command) => Some(command.clone()),
-        TermGridCommand::Platform(commands) => commands
-            .get(platform_key())
-            .or_else(|| commands.get("default"))
-            .cloned(),
-    }
-}
-
-fn platform_key() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "win32"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "darwin"
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        "linux"
-    }
+fn action_id(link_id: &str, file_stem: &str, cell_id: &str) -> String {
+    format!(
+        "term-grid:{}:{}:{}",
+        link_id,
+        sanitize_id(file_stem),
+        sanitize_id(cell_id)
+    )
 }
 
 fn normalize_project_path(path: PathBuf) -> anyhow::Result<PathBuf> {
@@ -449,18 +464,11 @@ fn normalize_project_path(path: PathBuf) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-fn ensure_term_grid_project(path: &Path) -> anyhow::Result<()> {
+/// 关联的项目只要求路径是目录：`.term-grid/` 与 `.tg` 文件都可以暂时不存在，
+/// 此时项目就是零个分组，第一次新建分组时才会创建目录。
+fn ensure_project_dir(path: &Path) -> anyhow::Result<()> {
     if !path.is_dir() {
         return Err(anyhow!("project path is not a directory"));
-    }
-    let config_dir = path.join(".term-grid");
-    if !config_dir.is_dir() {
-        return Err(anyhow!("project does not contain .term-grid directory"));
-    }
-    if tg_files(path)?.is_empty() {
-        return Err(anyhow!(
-            "project .term-grid directory does not contain .tg files"
-        ));
     }
     Ok(())
 }
@@ -482,6 +490,14 @@ fn tg_files(project_path: &Path) -> anyhow::Result<Vec<PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+fn file_stem_of(tg_file: &Path) -> String {
+    tg_file
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("tg")
+        .to_string()
 }
 
 fn resolve_cell_cwd(project_path: &Path, cwd: Option<&Path>) -> PathBuf {

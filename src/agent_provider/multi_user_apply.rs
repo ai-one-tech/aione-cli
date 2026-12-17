@@ -12,7 +12,9 @@
 //!   "binding" 的语义, 与"这台机器上有 N 个用户"正交. 失败/部分成功
 //!   不会回滚 binding.
 use crate::agent_provider::backups::{record_backup, NewBackup};
-use crate::agent_provider::bindings::{mark_touched, render_for_apply, target_path_for_user, Binding};
+use crate::agent_provider::bindings::{
+    mark_touched, render_for_apply, target_path_for_user, Binding,
+};
 use crate::agent_provider::configs::list_configs;
 use crate::agent_provider::mappings::{replace_mappings, role_models_to_new_mappings};
 use crate::agent_provider::merge;
@@ -95,7 +97,8 @@ pub fn apply_for_users(
     req: MultiApplyRequest,
 ) -> anyhow::Result<MultiApplyResult> {
     let provider = get_provider(db, &req.provider_id)?;
-    let operation_id = crate::agent_provider::backups::begin_operation(db, "switch", Some(agent_id))?;
+    let operation_id =
+        crate::agent_provider::backups::begin_operation(db, "switch", Some(agent_id))?;
 
     // 按角色映射的解析上下文, 与 `bindings::apply_binding` 一致:默认模型 +
     // 默认 1M + 各角色覆盖。仅 claude-code 的 settings render 会展开 roles。
@@ -105,11 +108,7 @@ pub fn apply_for_users(
         roles: req.role_mappings.clone(),
     };
 
-    let role_filter: Option<Vec<String>> = req
-        .roles
-        .as_ref()
-        .filter(|r| !r.is_empty())
-        .cloned();
+    let role_filter: Option<Vec<String>> = req.roles.as_ref().filter(|r| !r.is_empty()).cloned();
 
     let mut per_target: Vec<PerTargetResult> = Vec::new();
 
@@ -198,7 +197,11 @@ pub fn apply_for_users(
                     reason: backup_reason.into(),
                     target_user: Some(username.clone()),
                     target_path: Some(path.clone()),
-                    file_state: if std::path::Path::new(&path).exists() { "present".into() } else { "absent".into() },
+                    file_state: if std::path::Path::new(&path).exists() {
+                        "present".into()
+                    } else {
+                        "absent".into()
+                    },
                     source: "disk".into(),
                     operation_id: Some(operation_id.clone()),
                 },
@@ -300,7 +303,11 @@ pub fn apply_for_users(
     // ap_providers, FK 已满足, 这里无需再写占位行.
     // 持久化「按角色映射」, 与单用户 apply 一致 (映射是 per-agent, 与分发到
     // 几个 home 正交, 写一份即可)。
-    replace_mappings(db, agent_id, role_models_to_new_mappings(&req.role_mappings))?;
+    replace_mappings(
+        db,
+        agent_id,
+        role_models_to_new_mappings(&req.role_mappings),
+    )?;
 
     let now = chrono::Utc::now().to_rfc3339();
     db.conn()?.execute(
@@ -318,7 +325,14 @@ pub fn apply_for_users(
         ],
     )?;
 
-    let op_status = if per_target.iter().any(|r| matches!(r.status, ApplyTargetStatus::Err)) { "partial" } else { "success" };
+    let op_status = if per_target
+        .iter()
+        .any(|r| matches!(r.status, ApplyTargetStatus::Err))
+    {
+        "partial"
+    } else {
+        "success"
+    };
     crate::agent_provider::backups::finish_operation(db, &operation_id, op_status, None)?;
     Ok(MultiApplyResult {
         binding: Binding {

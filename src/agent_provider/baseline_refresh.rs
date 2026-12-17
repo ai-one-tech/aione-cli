@@ -41,20 +41,17 @@ use std::io::ErrorKind;
 /// 由 `provider_field_paths` 管, **不** 进黑名单, 因为"清空整个 env 子树"
 /// 也会清掉 env 里其它用户自填的非 provider 字段。当前假设: env 是纯粹的
 /// provider 路径容器。
-pub fn denied_top_level_keys(
-    agent_id: &str,
-    role: &str,
-) -> Option<&'static [&'static str]> {
+pub fn denied_top_level_keys(agent_id: &str, role: &str) -> Option<&'static [&'static str]> {
     match (agent_id, role) {
         // Claude Code: env 是 provider 路径容器, 清空整个 env 树。
         ("claude-code", "settings") => Some(&["env"]),
         // codex/auth.json 实际包含:
-// - OPENAI_API_KEY: 用户在终端手设的鉴权凭证, 不随 provider 切换变化 —— 保留作为基线。
-// - OPENAI_BASE_URL: provider 切换时变的 base_url —— 清空。
-// - auth_mode: codex 默认 "apikey" / "chatgpt", 用户极少改, 保留作为基线。
-// merge::provider_field_paths("codex","auth") 只写 OPENAI_BASE_URL, 不动 api_key ——
-// 让基线里的 api_key 不被覆盖。
-("codex", "auth") => Some(&["OPENAI_BASE_URL"]),
+        // - OPENAI_API_KEY: 用户在终端手设的鉴权凭证, 不随 provider 切换变化 —— 保留作为基线。
+        // - OPENAI_BASE_URL: provider 切换时变的 base_url —— 清空。
+        // - auth_mode: codex 默认 "apikey" / "chatgpt", 用户极少改, 保留作为基线。
+        // merge::provider_field_paths("codex","auth") 只写 OPENAI_BASE_URL, 不动 api_key ——
+        // 让基线里的 api_key 不被覆盖。
+        ("codex", "auth") => Some(&["OPENAI_BASE_URL"]),
         // codex/config.toml 顶层字段: model_provider / model 是 provider 配置;
         // model_providers 是自定义 provider 表 (merge 阶段注入 base_url / key),
         // 整个表都属 provider 范畴。其它顶层字段 (disable_response_storage / web_search)
@@ -170,12 +167,7 @@ fn refresh_one_role(
     }
 }
 
-fn refresh_json_role(
-    db: &Database,
-    agent_id: &str,
-    role: &str,
-    raw: &str,
-) -> anyhow::Result<()> {
+fn refresh_json_role(db: &Database, agent_id: &str, role: &str, raw: &str) -> anyhow::Result<()> {
     let Some(deny) = denied_top_level_keys(agent_id, role) else {
         anyhow::bail!("no baseline filter for {agent_id}/{role}");
     };
@@ -205,8 +197,7 @@ fn refresh_json_role(
         // 字段不存在 → 啥也不做 (用户磁盘里没这个字段, 我们也不补)。
     }
 
-    let content = serde_json::to_string_pretty(&parsed)
-        .context("re-serializing filtered JSON")?;
+    let content = serde_json::to_string_pretty(&parsed).context("re-serializing filtered JSON")?;
 
     // upsert_config(..., write_to_disk=false): 磁盘文件本身就是源, 无需回写;
     // 同时翻 is_user_baseline = 1 (upsert_config 的 INSERT/UPDATE 路径都翻),
@@ -243,12 +234,7 @@ fn blank_value_for(value: &Value) -> Value {
     }
 }
 
-fn refresh_toml_role(
-    db: &Database,
-    agent_id: &str,
-    role: &str,
-    raw: &str,
-) -> anyhow::Result<()> {
+fn refresh_toml_role(db: &Database, agent_id: &str, role: &str, raw: &str) -> anyhow::Result<()> {
     // TOML 字段级刷新: 用 toml_edit 保留注释和字段顺序, 反向黑名单**清空**
     // provider 字段 (model_provider / model / model_providers.* 等), 不删键。
     // 其它顶层字段 (disable_response_storage / web_search 等) 和 [projects.*]

@@ -238,7 +238,7 @@ export function IntranetTunnelTool({
     <div className="space-y-3">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="space-y-1">
-          <h3 className="text-base font-semibold">{t('localTools.intranetTunnel.title')}</h3>
+          <h3 className="text-sm font-semibold">{t('localTools.intranetTunnel.title')}</h3>
           <p className="text-xs text-muted-foreground">
             {t('localTools.intranetTunnel.description')}
           </p>
@@ -247,32 +247,32 @@ export function IntranetTunnelTool({
           <Button
             type="button"
             variant="outline"
-            className="h-9 gap-1.5 px-3 text-sm"
+            className="h-8 gap-1.5 px-3 text-xs"
             onClick={() => void refresh()}
             disabled={loading}
             aria-label={t('localTools.intranetTunnel.refresh')}
             title={t('localTools.intranetTunnel.refresh')}
           >
             {loading ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <RefreshCw className="h-4 w-4" />
+              <RefreshCw className="h-3.5 w-3.5" />
             )}
             {t('localTools.intranetTunnel.refresh')}
           </Button>
           <Button
             type="button"
-            className="h-9 gap-1.5 px-3 text-sm"
+            className="h-8 gap-1.5 px-3 text-xs"
             onClick={() => setEditing('create')}
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-3.5 w-3.5" />
             {t('localTools.intranetTunnel.create')}
           </Button>
         </div>
       </header>
 
       <TabsList>
-        <TabsTrigger
+        <TabsTrigger className="h-8 px-2.5 text-xs"
           type="button"
           active={activeProvider === 'all'}
           onClick={() => setActiveProvider('all')}
@@ -280,7 +280,7 @@ export function IntranetTunnelTool({
           {t('localTools.intranetTunnel.filterTabAll')}
         </TabsTrigger>
         {providers.map((provider) => (
-          <TabsTrigger
+          <TabsTrigger className="h-8 px-2.5 text-xs"
             key={provider}
             type="button"
             active={activeProvider === provider}
@@ -296,26 +296,26 @@ export function IntranetTunnelTool({
           value={nameFilter}
           onChange={(event) => setNameFilter(event.target.value)}
           placeholder={t('localTools.intranetTunnel.filterNamePlaceholder')}
-          className="h-10 w-48"
+          className="h-9 w-48"
         />
         <Input
           value={portFilter}
           onChange={(event) => setPortFilter(event.target.value)}
           placeholder={t('localTools.intranetTunnel.filterPortPlaceholder')}
-          className="h-10 w-32"
+          className="h-9 w-32"
         />
         <Input
           value={domainFilter}
           onChange={(event) => setDomainFilter(event.target.value)}
           placeholder={t('localTools.intranetTunnel.filterDomainPlaceholder')}
-          className="h-10 w-64"
+          className="h-9 w-64"
         />
         <select
           value={statusFilter}
           onChange={(event) =>
             setStatusFilter(event.target.value as 'all' | IntranetTunnelStatus)
           }
-          className="flex h-10 rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+          className="flex h-9 rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
         >
           <option value="all">{t('localTools.intranetTunnel.filterStatusAll')}</option>
           <option value="starting">{t('localTools.intranetTunnel.status.starting')}</option>
@@ -327,7 +327,7 @@ export function IntranetTunnelTool({
 
       {filteredRows.length === 0 ? (
         <div className="flex items-center justify-center rounded-md border bg-card py-12">
-          <p className="text-sm text-muted-foreground">
+          <p className="text-xs text-muted-foreground">
             {loadFailed
               ? t('localTools.intranetTunnel.loadFailed')
               : loading
@@ -378,7 +378,7 @@ export function IntranetTunnelTool({
             <Button
               type="button"
               variant="outline"
-              className="h-9 px-3 text-sm"
+              className="h-8 px-3 text-xs"
               onClick={() => setPendingDelete(null)}
               disabled={deleting}
             >
@@ -387,18 +387,18 @@ export function IntranetTunnelTool({
             <Button
               type="button"
               variant="destructive"
-              className="h-9 px-3 text-sm"
+              className="h-8 px-3 text-xs"
               onClick={() => void handleConfirmDelete()}
               disabled={deleting}
             >
-              {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+              {deleting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
               {t('localTools.intranetTunnel.deleteConfirmButton')}
             </Button>
           </>
         }
       >
         {pendingDelete && (
-          <p className="text-sm">
+          <p className="text-xs">
             {t('localTools.intranetTunnel.deleteConfirmBody', { name: displayName(pendingDelete) })}
           </p>
         )}
@@ -501,7 +501,7 @@ function IntranetTunnelCard({
               {sourceLabel(t, row)}
             </Badge>
             <h3
-              className="min-w-0 flex-1 truncate text-base font-semibold"
+              className="min-w-0 flex-1 truncate text-sm font-semibold"
               title={displayName(row)}
             >
               {displayName(row)}
@@ -514,7 +514,7 @@ function IntranetTunnelCard({
                 aria-label={t('localTools.intranetTunnel.jumpToCard')}
                 title={t('localTools.intranetTunnel.jumpToCard')}
               >
-                <ArrowUpRight className="h-4 w-4" aria-hidden />
+                <ArrowUpRight className="h-3.5 w-3.5" aria-hidden />
               </button>
             )}
           </div>
@@ -543,7 +543,7 @@ function IntranetTunnelCard({
                   : t('localTools.intranetTunnel.form.editDisabledHint')
               }
             >
-              <Pencil className="h-4 w-4" />
+              <Pencil className="h-3.5 w-3.5" />
             </Button>
           )}
           <Button
@@ -555,7 +555,7 @@ function IntranetTunnelCard({
             aria-label={t('localTools.intranetTunnel.delete')}
             title={t('localTools.intranetTunnel.delete')}
           >
-            <Trash2 className="h-4 w-4" />
+            <Trash2 className="h-3.5 w-3.5" />
           </Button>
         </div>
       </div>
@@ -601,20 +601,20 @@ function IntranetTunnelCard({
 
       <div className="flex items-center gap-2">
         {canStart ? (
-          <Button type="button" onClick={onStart} disabled={busy}>
+          <Button className="h-8 px-2.5 text-xs" type="button" onClick={onStart} disabled={busy}>
             {busy ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <Play className="h-4 w-4" />
+              <Play className="h-3.5 w-3.5" />
             )}
             {t('localTools.intranetTunnel.start')}
           </Button>
         ) : (
-          <Button type="button" variant="outline" onClick={onStop} disabled={busy}>
+          <Button className="h-8 px-2.5 text-xs" type="button" variant="outline" onClick={onStop} disabled={busy}>
             {busy ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <Square className="h-4 w-4" />
+              <Square className="h-3.5 w-3.5" />
             )}
             {t('localTools.intranetTunnel.stop')}
           </Button>

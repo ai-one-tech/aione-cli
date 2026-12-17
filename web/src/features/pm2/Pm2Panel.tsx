@@ -156,16 +156,16 @@ export function Pm2Panel({
           <p className="text-xs text-muted-foreground">{t('pm2.description')}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" onClick={onFlushAll} disabled={pm2Unavailable || flushAllPending}>
-            <Eraser className="h-4 w-4" />
+          <Button variant="outline" className="h-8 px-2.5 text-xs" onClick={onFlushAll} disabled={pm2Unavailable || flushAllPending}>
+            <Eraser className="h-3.5 w-3.5" />
             {t('pm2.flushLogs')}
           </Button>
-          <Button variant="secondary" onClick={onSave} disabled={pm2Unavailable || savePending}>
-            <Save className="h-4 w-4" />
+          <Button variant="secondary" className="h-8 px-2.5 text-xs" onClick={onSave} disabled={pm2Unavailable || savePending}>
+            <Save className="h-3.5 w-3.5" />
             {t('common.save')}
           </Button>
-          <Button onClick={onOpenCreate} disabled={pm2Unavailable}>
-            <Plus className="h-4 w-4" />
+          <Button className="h-8 px-2.5 text-xs" onClick={onOpenCreate} disabled={pm2Unavailable}>
+            <Plus className="h-3.5 w-3.5" />
             {t('pm2.addTask')}
           </Button>
         </div>
@@ -175,26 +175,26 @@ export function Pm2Panel({
 
       <section className="grid gap-4 lg:grid-cols-2">
         <div className="space-y-2">
-          <div className="flex h-7 items-center justify-between gap-3">
-            <h3 className="text-sm font-medium">{t('pm2.namespaces')}</h3>
+          <div className="flex h-6 items-center justify-between gap-3">
+            <h3 className="text-xs font-medium">{t('pm2.namespaces')}</h3>
             <Button
               variant="ghost"
               className={
-                clearNamespacesActive ? 'h-7 w-7 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-7 w-7 px-0'
+                clearNamespacesActive ? 'h-6 w-6 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-6 w-6 px-0'
               }
               onClick={onClearNamespaces}
               disabled={!clearNamespacesActive}
               aria-label={t('pm2.clearNamespaceFilter')}
               title={t('pm2.clearNamespaceFilter')}
             >
-              <FilterX className="h-4 w-4" />
+              <FilterX className="h-3.5 w-3.5" />
             </Button>
           </div>
           <div className="flex flex-wrap gap-2">
             {(pm2Namespaces.length ? pm2Namespaces : ['default']).map((namespace) => (
               <label
                 key={namespace}
-                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+                className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card px-2.5 text-xs transition-colors hover:bg-accent hover:text-accent-foreground"
               >
                 <Checkbox checked={selectedNamespaces.includes(namespace)} onChange={() => onToggleNamespace(namespace)} />
                 <span>{namespace}</span>
@@ -203,26 +203,26 @@ export function Pm2Panel({
           </div>
         </div>
         <div className="space-y-2">
-          <div className="flex h-7 items-center justify-between gap-3">
-            <h3 className="text-sm font-medium">{t('pm2.processStatus')}</h3>
+          <div className="flex h-6 items-center justify-between gap-3">
+            <h3 className="text-xs font-medium">{t('pm2.processStatus')}</h3>
             <Button
               variant="ghost"
               className={
-                clearStatusesActive ? 'h-7 w-7 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-7 w-7 px-0'
+                clearStatusesActive ? 'h-6 w-6 px-0 text-muted-foreground hover:text-foreground' : 'invisible h-6 w-6 px-0'
               }
               onClick={onClearStatuses}
               disabled={!clearStatusesActive}
               aria-label={t('pm2.clearStatusFilter')}
               title={t('pm2.clearStatusFilter')}
             >
-              <FilterX className="h-4 w-4" />
+              <FilterX className="h-3.5 w-3.5" />
             </Button>
           </div>
           <div className="flex flex-wrap gap-2">
             {(pm2Statuses.length ? pm2Statuses : ['online', 'stopped', 'errored']).map((status) => (
               <label
                 key={status}
-                className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border bg-card px-3 text-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+                className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-md border bg-card px-2.5 text-xs transition-colors hover:bg-accent hover:text-accent-foreground"
               >
                 <Checkbox checked={selectedStatuses.includes(status)} onChange={() => onToggleStatus(status)} />
                 <span>{statusLabel(t, status)}</span>
@@ -235,21 +235,21 @@ export function Pm2Panel({
       {/* 快捷键提示 + 视图切换 —— 始终显示，不随列表是否为空而隐藏 */}
       <div
         role="note"
-        className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-dashed border-primary/40 bg-primary/5 px-3 py-2 text-xs text-muted-foreground"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-primary/40 bg-primary/5 px-2.5 py-1.5 text-[11px] text-muted-foreground"
       >
-        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-          <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden />
+        <div className="flex flex-wrap items-center gap-x-1 gap-y-0.5">
+          <Sparkles className="h-3 w-3 text-primary" aria-hidden />
           <span className="font-medium text-foreground">{t('pm2.shortcutHint.tip')}</span>
           <span>{t('pm2.shortcutHint.doubleTap')}</span>
-          <Kbd>1</Kbd><span>{t('pm2.start')}</span>
+          <Kbd className="h-4 min-w-[1rem] px-1 text-[9px]">1</Kbd><span>{t('pm2.start')}</span>
           <span aria-hidden className="text-border">·</span>
-          <Kbd>2</Kbd><span>{t('pm2.restart')}</span>
+          <Kbd className="h-4 min-w-[1rem] px-1 text-[9px]">2</Kbd><span>{t('pm2.restart')}</span>
           <span aria-hidden className="text-border">·</span>
-          <Kbd>3</Kbd><span>{t('pm2.stop')}</span>
+          <Kbd className="h-4 min-w-[1rem] px-1 text-[9px]">3</Kbd><span>{t('pm2.stop')}</span>
           <span aria-hidden className="text-border">·</span>
-          <Kbd>4</Kbd><span>{t('pm2.clearLogs')}</span>
+          <Kbd className="h-4 min-w-[1rem] px-1 text-[9px]">4</Kbd><span>{t('pm2.clearLogs')}</span>
           <span aria-hidden className="text-border">·</span>
-          <Kbd>Esc</Kbd><span>{t('pm2.shortcutHint.cancel')}</span>
+          <Kbd className="h-4 min-w-[1rem] px-1 text-[9px]">Esc</Kbd><span>{t('pm2.shortcutHint.cancel')}</span>
         </div>
         <ViewModeSwitcher value={viewMode} options={viewModeOptions} onChange={setViewMode} label={t('common.viewMode.switch')} />
       </div>

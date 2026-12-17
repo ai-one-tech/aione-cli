@@ -32,7 +32,7 @@ export function AutoStartTrigger({
     : t('autoStart.triggerTermGrid')
   return (
     <>
-      <Button type="button" variant="outline" onClick={() => setOpen(true)}>
+      <Button type="button" variant="outline" className="h-8 px-2.5 text-xs" onClick={() => setOpen(true)}>
         {label}
       </Button>
       <AutoStartDialog

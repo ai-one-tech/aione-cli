@@ -45,11 +45,7 @@ pub async fn fetch_npm_latest(
     // `reqwest::Url::parse` + `path_segments` 的方式无法优雅处理 `@scope/`
     // 前缀的 `/`，所以直接 percent-encode 整个包名。
     let encoded = percent_encode_pkg(pkg);
-    let url = format!(
-        "{}/{}",
-        registry_url.trim_end_matches('/'),
-        encoded
-    );
+    let url = format!("{}/{}", registry_url.trim_end_matches('/'), encoded);
     let resp = client
         .get(&url)
         .timeout(timeout)
@@ -62,10 +58,7 @@ pub async fn fetch_npm_latest(
         return Ok(None);
     }
     if !resp.status().is_success() {
-        anyhow::bail!(
-            "npm registry returned {} for {pkg}",
-            resp.status()
-        );
+        anyhow::bail!("npm registry returned {} for {pkg}", resp.status());
     }
 
     let body: NpmPackageResponse = resp
@@ -87,9 +80,7 @@ pub async fn fetch_github_latest(
     token: Option<&str>,
     timeout: Duration,
 ) -> anyhow::Result<Option<String>> {
-    let url = format!(
-        "https://api.github.com/repos/{owner}/{repo}/releases/latest"
-    );
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
     let mut req = client
         .get(&url)
         .timeout(timeout)
@@ -108,10 +99,7 @@ pub async fn fetch_github_latest(
         return Ok(None);
     }
     if !resp.status().is_success() {
-        anyhow::bail!(
-            "GitHub API returned {} for {owner}/{repo}",
-            resp.status()
-        );
+        anyhow::bail!("GitHub API returned {} for {owner}/{repo}", resp.status());
     }
 
     let body: GithubReleaseResponse = resp
@@ -126,7 +114,10 @@ pub async fn fetch_github_latest(
 /// 都能进 `semver::Version::parse`。
 fn strip_leading_v(tag: &str) -> String {
     let trimmed = tag.trim();
-    if let Some(rest) = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')) {
+    if let Some(rest) = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+    {
         rest.to_string()
     } else {
         trimmed.to_string()

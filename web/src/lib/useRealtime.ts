@@ -18,6 +18,7 @@ export type RealtimeTopic =
   | 'pm2_processes'
   | 'probe_events'
   | 'ports'
+  | 'git_repos'
 
 /** Canonical order for diagnostic display. */
 export const REALTIME_TOPICS: readonly RealtimeTopic[] = [
@@ -27,6 +28,7 @@ export const REALTIME_TOPICS: readonly RealtimeTopic[] = [
   'term_grid_actions',
   'probe_events',
   'ports',
+  'git_repos',
 ]
 
 export type RealtimeFrameKind = 'snapshot' | 'delta' | 'ping' | 'pong'

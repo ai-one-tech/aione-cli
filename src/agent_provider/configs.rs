@@ -204,7 +204,14 @@ pub fn upsert_config(
                  set format = ?1, content = ?2, content_hash = ?3, version = ?4, \
                      updated_at = ?5, is_user_baseline = 1 \
                  where id = ?6",
-                rusqlite::params![format.as_str(), req.content, content_hash, new_version, now, id],
+                rusqlite::params![
+                    format.as_str(),
+                    req.content,
+                    content_hash,
+                    new_version,
+                    now,
+                    id
+                ],
             )?;
         }
         None => {
@@ -260,10 +267,7 @@ pub fn upsert_config(
                 }
                 None => {
                     // INSERT 的新行 → 直接删
-                    conn.execute(
-                        "delete from ap_agent_configs where id = ?1",
-                        [&new_id],
-                    )?;
+                    conn.execute("delete from ap_agent_configs where id = ?1", [&new_id])?;
                 }
             }
             anyhow::bail!("disk write failed: {err}");

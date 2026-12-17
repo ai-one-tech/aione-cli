@@ -6,10 +6,12 @@ import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
 import Square from 'lucide-react/dist/esm/icons/square'
 import { Dialog } from '../../components/ui/dialog'
 import { Button } from '../../components/ui/button'
+import { Checkbox } from '../../components/ui/checkbox'
 import { isScrolledToBottom, scrollElementToBottom, stripAnsi } from '../../lib/logs'
 import { useLogPagination } from '../../lib/useLogPagination'
 import type { LogEvent } from '../../lib/useLogPagination'
 import type { ActionDefinition, ActionRun, ActionRunEvent } from '../../types'
+import { cn } from '../../lib/utils'
 import { useI18n } from '../../i18n'
 
 export function ActionLogsDialog({
@@ -44,6 +46,9 @@ export function ActionLogsDialog({
   onClearLogs: () => void
 }) {
   const { t } = useI18n()
+  // 默认不换行（长行横向滚动），勾选后自动换行；每次打开弹窗重置
+  const [wrapLines, setWrapLines] = useState(false)
+  
   const logRef = useRef<HTMLDivElement | null>(null)
   // 当用户向上滚动查看历史日志时, 暂停自动置底; 仅在贴底时才跟随新输出。
   // 默认 true 让首次打开 Dialog 时滚到底部, 之后由 onScroll 实时更新。
@@ -148,45 +153,48 @@ export function ActionLogsDialog({
     >
       <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="min-w-0 flex-1 rounded-md border border-border bg-muted px-3 py-2">
+          <div className="min-w-0 flex-1 rounded-md border border-border bg-muted px-2.5 py-1.5">
             <p className="truncate text-xs text-muted-foreground">{run?.rendered_command ?? t('action.noRunSelected')}</p>
           </div>
           <Button
             type="button"
+            className="h-8 px-2.5 text-xs"
             onClick={() => action && onRun(action.id)}
             disabled={isRunning || !action || runPending}
             aria-label={t('action.run')}
             title={t('action.run')}
           >
-            <Play className="h-4 w-4" />
+            <Play className="h-3.5 w-3.5" />
             {t('action.run')}
           </Button>
           <Button
             type="button"
             variant="secondary"
+            className="h-8 px-2.5 text-xs"
             onClick={() => run && onRestart(run.id)}
             disabled={!run || restartPending}
             aria-label={t('action.restart')}
             title={t('action.restart')}
           >
-            <RefreshCw className="h-4 w-4" />
+            <RefreshCw className="h-3.5 w-3.5" />
             {t('action.restart')}
           </Button>
           <Button
             type="button"
             variant="outline"
+            className="h-8 px-2.5 text-xs"
             onClick={() => run && onStop(run.id)}
             disabled={!isRunning || !run || stopPending}
             aria-label={t('action.stop')}
             title={t('action.stop')}
           >
-            <Square className="h-4 w-4" />
+            <Square className="h-3.5 w-3.5" />
             {t('action.stop')}
           </Button>
           <Button
             type="button"
             variant="outline"
-            className="h-9 w-9 shrink-0 px-0"
+            className="h-8 w-8 shrink-0 px-0"
             onClick={() => {
               onScrollToBottom()
               scrollElementToBottom(logRef.current)
@@ -195,27 +203,33 @@ export function ActionLogsDialog({
             aria-label={t('action.scrollLogBottom')}
             title={t('action.scrollLogBottom')}
           >
-            <ArrowDownToLine className="h-4 w-4" />
+            <ArrowDownToLine className="h-3.5 w-3.5" />
           </Button>
           <Button
             type="button"
             variant="outline"
-            className="h-9 w-9 shrink-0 px-0"
+            className="h-8 w-8 shrink-0 px-0"
             onClick={onClearLogs}
             disabled={!hasLogs || clearLogsPending}
             aria-label={t('action.clearLogs')}
             title={t('action.clearLogs')}
           >
-            <Eraser className="h-4 w-4" />
+            <Eraser className="h-3.5 w-3.5" />
           </Button>
+          <label className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border bg-card px-2.5 text-xs transition-colors hover:bg-accent hover:text-accent-foreground">
+            <Checkbox checked={wrapLines} onChange={(event) => setWrapLines(event.target.checked)} />
+            <span>{t('action.wrapLines')}</span>
+          </label>
         </div>
         <div
           ref={logRef}
           onScroll={(event) => {
             stickToBottomRef.current = isScrolledToBottom(event.currentTarget)
           }}
-          className="h-[65vh] overflow-auto rounded-md border border-border bg-slate-950 p-4 font-mono text-xs"
+          className="h-[65vh] min-w-0 max-w-full overflow-auto rounded-md border border-border bg-slate-950 p-4 font-mono text-xs"
         >
+          {/* 不换行时内层撑到最长行宽度（w-max），外层 overflow-auto 即出现横向滚动条 */}
+          <div className={wrapLines ? undefined : 'w-max min-w-full'}>
           {olderLogs.length > 0 || loadingMore ? (
             <div className="mb-2 text-muted-foreground/80">
               {loadingMore
@@ -229,7 +243,10 @@ export function ActionLogsDialog({
             logs.map((event, index) => (
               <div
                 key={`${event.created_at}-${index}`}
-                className={event.stream === 'stderr' ? 'whitespace-pre-wrap text-rose-400' : event.kind === 'status' ? 'whitespace-pre-wrap text-amber-400' : 'whitespace-pre-wrap text-slate-300'}
+                className={cn(
+                  wrapLines ? 'whitespace-pre-wrap' : 'whitespace-pre',
+                  event.stream === 'stderr' ? 'text-rose-400' : event.kind === 'status' ? 'text-amber-400' : 'text-slate-300',
+                )}
               >
                 <span className="text-muted-foreground/80">[{event.stream}] </span>
                 {stripAnsi(event.data)}
@@ -238,6 +255,7 @@ export function ActionLogsDialog({
           ) : (
             <p className="text-muted-foreground/80">{t('action.noLogOutput')}</p>
           )}
+          </div>
         </div>
       </div>
     </Dialog>

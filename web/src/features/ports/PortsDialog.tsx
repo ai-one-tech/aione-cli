@@ -44,7 +44,7 @@ export function PortsDialog({
       {ports.length === 0 ? (
         <div className="flex flex-col items-center gap-2 py-10 text-muted-foreground">
           <Globe className="h-6 w-6 opacity-40" aria-hidden />
-          <p className="text-sm">{t('ports.dialogEmpty')}</p>
+          <p className="text-xs">{t('ports.dialogEmpty')}</p>
         </div>
       ) : (
         <Table>
@@ -92,7 +92,7 @@ function PortRow({
 
   return (
     <TableRow>
-      <TableCell className="font-mono text-sm font-medium">{entry.port}</TableCell>
+      <TableCell className="font-mono text-xs font-medium">{entry.port}</TableCell>
       <TableCell>
         {tunnel?.url ? (
           <span className="flex min-w-0 items-center gap-1.5">
@@ -100,14 +100,14 @@ function PortRow({
               href={tunnel.url}
               target="_blank"
               rel="noreferrer"
-              className="truncate font-mono text-sm text-primary hover:underline"
+              className="truncate font-mono text-xs text-primary hover:underline"
             >
               {tunnel.url}
             </a>
             <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />
           </span>
         ) : (
-          <span className="text-sm text-muted-foreground">{t('ports.dialogNoDomain')}</span>
+          <span className="text-xs text-muted-foreground">{t('ports.dialogNoDomain')}</span>
         )}
       </TableCell>
       <TableCell>
@@ -115,14 +115,14 @@ function PortRow({
           <span
             className={
               tunnel.auto_start
-                ? 'text-sm text-emerald-600 dark:text-emerald-400'
-                : 'text-sm text-muted-foreground'
+                ? 'text-xs text-emerald-600 dark:text-emerald-400'
+                : 'text-xs text-muted-foreground'
             }
           >
             {tunnel.auto_start ? t('ports.autoStartOn') : t('ports.autoStartOff')}
           </span>
         ) : (
-          <span className="text-sm text-muted-foreground">—</span>
+          <span className="text-xs text-muted-foreground">—</span>
         )}
       </TableCell>
       <TableCell>
@@ -134,7 +134,7 @@ function PortRow({
           aria-label={t('ports.dialogEdit', { port: entry.port })}
           title={t('ports.dialogEdit', { port: entry.port })}
         >
-          <Settings2 className="h-4 w-4" />
+          <Settings2 className="h-3.5 w-3.5" />
         </Button>
       </TableCell>
     </TableRow>

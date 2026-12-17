@@ -20,6 +20,8 @@ pub mod topic {
     pub const TERM_GRID_ACTIONS: &str = "term_grid_actions";
     pub const ACTION_RUNS: &str = "action_runs";
     pub const RUNS: &str = "runs";
+    /// Git 仓库池。snapshot 为 `Vec<RepoSnapshot>`，delta 为 `GitEvent`（upsert / removed）。
+    pub const GIT_REPOS: &str = "git_repos";
     pub const PM2_PROCESSES: &str = "pm2_processes";
     pub const PROBE_EVENTS: &str = "probe_events";
     /// 端口 + 动态域名。snapshot 为 `Vec<PortsEvent>`（全量），delta 为单个
@@ -89,6 +91,10 @@ async fn probe_snapshot_value(state: &AppState) -> Value {
     }
 }
 
+async fn git_snapshot_value(state: &AppState) -> Value {
+    json!(state.inner.git.snapshots().await)
+}
+
 async fn ports_snapshot_value(state: &AppState) -> Value {
     json!(state.inner.ports.snapshot().await)
 }
@@ -105,6 +111,7 @@ async fn realtime_connection(socket: WebSocket, state: AppState) {
     let mut pm2_rx = state.inner.pm2.subscribe();
     let mut probe_rx = state.inner.probe.subscribe();
     let mut ports_rx = state.inner.ports.subscribe();
+    let mut git_rx = state.inner.git.subscribe();
 
     // ---- Snapshot frames (gathered up front, in order) ----
     let configured_log_lines = state
@@ -122,6 +129,7 @@ async fn realtime_connection(socket: WebSocket, state: AppState) {
     let pm2_snapshot = pm2_snapshot_value(&state).await;
     let probe_snapshot = probe_snapshot_value(&state).await;
     let ports_snapshot = ports_snapshot_value(&state).await;
+    let git_snapshot = git_snapshot_value(&state).await;
 
     for (topic, value) in [
         (topic::TERM_GRID_ACTIONS, term_grid_snapshot),
@@ -130,6 +138,7 @@ async fn realtime_connection(socket: WebSocket, state: AppState) {
         (topic::PM2_PROCESSES, pm2_snapshot),
         (topic::PROBE_EVENTS, probe_snapshot),
         (topic::PORTS, ports_snapshot),
+        (topic::GIT_REPOS, git_snapshot),
     ] {
         if send_frame(&mut tx, "snapshot", topic, &value)
             .await
@@ -224,6 +233,16 @@ async fn realtime_connection(socket: WebSocket, state: AppState) {
                     Ok(false) => {
                         let snap = ports_snapshot_value(&state).await;
                         if send_frame(&mut tx, "snapshot", topic::PORTS, &snap).await.is_err() { break; }
+                    }
+                    Err(_) => break,
+                }
+            }
+            evt = git_rx.recv() => {
+                match forward_delta(&mut tx, topic::GIT_REPOS, evt).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let snap = git_snapshot_value(&state).await;
+                        if send_frame(&mut tx, "snapshot", topic::GIT_REPOS, &snap).await.is_err() { break; }
                     }
                     Err(_) => break,
                 }

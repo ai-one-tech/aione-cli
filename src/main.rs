@@ -6,6 +6,7 @@ mod config;
 mod credentials;
 mod db;
 mod env_file;
+mod git;
 mod log_tail;
 mod mcp;
 mod pm2;
@@ -13,6 +14,7 @@ mod port_probe;
 mod probe;
 mod process;
 mod realtime;
+mod runner;
 mod runs_event;
 mod runtime;
 mod server;
@@ -76,6 +78,19 @@ enum Commands {
         /// config value (defaulting to 4) is used.
         #[arg(long)]
         workers: Option<u32>,
+        /// aione-monihub workspace ID。传了这个参数后，本进程会在提供
+        /// API/Web 服务的同时，额外跑一份 Runner 客户端（同进程内的后台
+        /// 任务）连接 aione-monihub 并上报本机信息。
+        #[arg(long)]
+        runner_workspace_id: Option<String>,
+        /// aione-monihub 服务端地址，例如 https://monihub.example.com。
+        /// 必须与 `--runner-workspace-id` 一起传才会生效。
+        #[arg(long)]
+        runner_server_url: Option<String>,
+        /// 一次性安装令牌。只有本机从未成功注册过时才需要；已注册过的机器
+        /// 重连不需要传（忽略多余的 token）。
+        #[arg(long)]
+        runner_token: Option<String>,
     },
     /// Install and enable the local service for the current operating system.
     Install {
@@ -99,6 +114,17 @@ enum Commands {
             default_missing_value = GENERATE_AUTH_TOKEN
         )]
         auth_token: Option<String>,
+        /// aione-monihub workspace ID。传了这个参数后，安装出来的系统服务
+        /// 在提供 API/Web 服务的同时，也会跑 Runner 客户端上报本机信息。
+        #[arg(long)]
+        runner_workspace_id: Option<String>,
+        /// aione-monihub 服务端地址。必须与 `--runner-workspace-id` 一起传
+        /// 才会生效。
+        #[arg(long)]
+        runner_server_url: Option<String>,
+        /// 一次性安装令牌；全新机器首次安装 Runner 身份时必填。
+        #[arg(long)]
+        runner_token: Option<String>,
         /// Install完成后立即启动服务（等价于 install 之后再跑一次 start）。
         #[arg(long)]
         start: bool,
@@ -120,6 +146,30 @@ enum Commands {
     },
     /// Print resolved local paths used by the service.
     Paths,
+    /// Runner 客户端：连接 aione-monihub 并上报本机信息。
+    Runner {
+        #[command(subcommand)]
+        command: RunnerCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RunnerCommands {
+    /// 检测并安装 GitHub Releases 上的新版本（停服务→替换二进制→启动）。
+    Upgrade {
+        /// 可选 GitHub token，提高匿名速率限制。
+        #[arg(long, env = "GITHUB_TOKEN")]
+        github_token: Option<String>,
+    },
+    /// 供安装脚本调用的一机一 workspace 预检（design.md D2）：本地没有身份
+    /// 记录或 workspace 一致 → 退出码 0；不一致 → 打印错误、退出码 1。
+    /// 不发起任何网络请求、不下载、不写配置。
+    Precheck {
+        #[arg(long)]
+        workspace_id: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -128,8 +178,7 @@ enum EnvCommands {
     Sync,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -137,7 +186,34 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // 仅 Windows 有意义：若当前进程是被 Windows Service Control Manager
+    // 启动的，`try_dispatch_as_service` 会阻塞直到服务停止再返回
+    // `Some(result)`；其它所有情况（包括全部非 Windows 平台）返回 `None`，
+    // 原样落回下面的普通 CLI 流程。必须在创建 tokio runtime **之前**调用
+    // ——`StartServiceCtrlDispatcherW` 需要在进程早期、未进入其它事件循环
+    // 时从主线程发起。
+    if let Some(result) = service::try_dispatch_as_service() {
+        return result;
+    }
+
     let cli = Cli::parse();
+    run_command_blocking_with(cli)
+}
+
+/// 供 `service.rs` 的 Windows 服务回调复用：构建一个新的 tokio runtime，
+/// 解析**当前进程**的真实命令行（SCM 启动时已经把安装时固定的参数拼进了
+/// 进程的 `ImagePath`，等价于普通 CLI 调用，见 service.rs 顶部模块文档），
+/// 然后跑一次完整的命令分发。
+pub fn run_command_blocking() -> anyhow::Result<()> {
+    run_command_blocking_with(Cli::parse())
+}
+
+fn run_command_blocking_with(cli: Cli) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new().context("building tokio runtime")?;
+    runtime.block_on(run_command(cli))
+}
+
+async fn run_command(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Commands::Serve {
             host,
@@ -146,8 +222,22 @@ async fn main() -> anyhow::Result<()> {
             database,
             auth_token,
             workers,
+            runner_workspace_id,
+            runner_server_url,
+            runner_token,
         } => {
-            serve(host, port, config, database, auth_token, workers).await?;
+            serve(
+                host,
+                port,
+                config,
+                database,
+                auth_token,
+                workers,
+                runner_workspace_id,
+                runner_server_url,
+                runner_token,
+            )
+            .await?;
         }
         Commands::Install {
             host,
@@ -155,6 +245,9 @@ async fn main() -> anyhow::Result<()> {
             config,
             database,
             auth_token,
+            runner_workspace_id,
+            runner_server_url,
+            runner_token,
             start,
         } => {
             let auth_token = resolve_auth_token(auth_token);
@@ -166,12 +259,23 @@ async fn main() -> anyhow::Result<()> {
                 );
                 println!("api auth: Authorization: Bearer {token}");
             }
+            if let Some(workspace_id) = &runner_workspace_id {
+                runner::identity::precheck_workspace(
+                    &config::Paths::resolve(config.clone(), None)?,
+                    workspace_id,
+                )?;
+            }
             service::install(service::ServiceInstallOptions {
-                host,
-                port,
-                config,
-                database,
-                auth_token,
+                command: service::ServiceCommand::Serve {
+                    host,
+                    port,
+                    config,
+                    database,
+                    auth_token,
+                    runner_workspace_id,
+                    runner_server_url,
+                    runner_token,
+                },
             })?;
             if start {
                 service::start()?;
@@ -205,10 +309,24 @@ async fn main() -> anyhow::Result<()> {
             println!("home: {}", paths.home.display());
             println!("service_env: {}", service::service_env_path()?.display());
         }
+        Commands::Runner { command } => match command {
+            RunnerCommands::Upgrade { github_token } => {
+                runner::upgrade::run(github_token.as_deref()).await?;
+            }
+            RunnerCommands::Precheck {
+                workspace_id,
+                config,
+            } => {
+                let paths = config::Paths::resolve(config, None)?;
+                runner::identity::precheck_workspace(&paths, &workspace_id)?;
+                println!("ok");
+            }
+        },
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     host: String,
     port: u16,
@@ -216,6 +334,9 @@ async fn serve(
     database: Option<PathBuf>,
     auth_token: Option<String>,
     workers_override: Option<u32>,
+    runner_workspace_id: Option<String>,
+    runner_server_url: Option<String>,
+    runner_token: Option<String>,
 ) -> anyhow::Result<()> {
     config::ensure_home_layout(config.as_deref()).context("initializing ~/.aione-cli")?;
     if let Some(env_path) = service::load_synced_environment()? {
@@ -242,6 +363,27 @@ async fn serve(
         "aione-cli workers: {} (from {})",
         workers_value, workers_source
     );
+    // Runner 客户端只在"master"里起一份：workers==1 时当前进程本身就是
+    // master；workers>1 时 master 不走下面的 HTTP serving 代码（见下方
+    // `run_master` 分支），但在那之前会先 spawn 这个后台任务。worker 子
+    // 进程由 `run_master` 用固定参数拉起，那组参数里天然不带
+    // `--runner-*`，所以子进程解析出来的这三个值必然是 `None`，不会重复
+    // 起 Runner。
+    if !is_child {
+        if let (Some(workspace_id), Some(server_url)) =
+            (runner_workspace_id.clone(), runner_server_url.clone())
+        {
+            let runner_paths = config::Paths::resolve(config.clone(), database.clone())?;
+            let token = runner_token.clone();
+            tokio::spawn(async move {
+                if let Err(err) =
+                    runner::client::run(runner_paths, workspace_id, server_url, token).await
+                {
+                    tracing::error!(error = %err, "runner client exited with error");
+                }
+            });
+        }
+    }
     if workers_value > 1 && !is_child {
         return run_master(
             host,
@@ -281,8 +423,22 @@ async fn serve(
         // 写回 ap_agents 的 5 个版本相关列（installed_version / latest_version /
         // latest_version_checked_at / latest_version_error / upgrade_available）。
         // 失败仅 warn 不阻断；单条 agent 失败由内部循环兜底，不影响其他三条。
-        let registry_url = state.inner.config.read().await.settings.npm_registry_url.clone();
-        let github_token = state.inner.config.read().await.settings.github_token.clone();
+        let registry_url = state
+            .inner
+            .config
+            .read()
+            .await
+            .settings
+            .npm_registry_url
+            .clone();
+        let github_token = state
+            .inner
+            .config
+            .read()
+            .await
+            .settings
+            .github_token
+            .clone();
         crate::agent_provider::scheduler::spawn_agent_version_scan_loop(
             db,
             registry_url,
@@ -832,10 +988,9 @@ fn url_encode(value: &str) -> String {
 /// Verify that the credentials feature has a sensible runtime context.
 ///
 /// Rules (POSIX only):
-///   * credentials.json exists AND service is not uid 0  -> panic with a
-///     clear remediation hint.
-///   * credentials.json does not exist                   -> warn and
-///     continue (the feature is simply not enabled).
+///   * credentials.json contains entries AND service is not uid 0 -> panic.
+///   * credentials.json is absent or empty                -> warn and continue
+///     (the feature is simply not enabled).
 ///   * Windows                                          -> no-op; the
 ///     credentials module is a stub on that platform.
 #[cfg(unix)]
@@ -850,8 +1005,18 @@ fn enforce_credentials_root_requirement(state: &api::AppState) {
     }
     let euid = unsafe { libc::geteuid() };
     if euid != 0 {
+        if matches!(
+            crate::credentials::CredentialsFile::load(path),
+            Ok(Some(file)) if file.credentials.is_empty()
+        ) {
+            tracing::warn!(
+                path = %path.display(),
+                "user credential feature disabled (credentials file is empty)"
+            );
+            return;
+        }
         panic!(
-            "aione serve must run as root when credentials file exists at {};              remove the file or run as root (current euid = {euid})",
+            "aione serve must run as root when credentials are configured in {}; remove the credentials or run as root (current euid = {euid})",
             path.display()
         );
     }
@@ -859,12 +1024,10 @@ fn enforce_credentials_root_requirement(state: &api::AppState) {
 
 #[cfg(not(unix))]
 fn enforce_credentials_root_requirement(_state: &api::AppState) {}
-/// Populate `AppStateInner.credentials` from disk. Runs after the
-/// root-check so we never read the file unless the runtime context is
-/// valid. On any parse error we log a warning and leave the slot at
-/// `None` rather than aborting startup — the credentials feature
-/// effectively becomes disabled but the rest of the service keeps
-/// running.
+/// Populate `AppStateInner.credentials` from disk. On any parse error we
+/// log a warning and leave the slot at `None` rather than aborting startup
+/// — the credentials feature effectively becomes disabled but the rest of
+/// the service keeps running.
 async fn load_credentials_into_state(state: &api::AppState) {
     let path = state.inner.credentials_path.clone();
     let loaded = match crate::credentials::CredentialsFile::load(&path) {

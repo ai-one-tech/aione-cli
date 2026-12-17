@@ -90,7 +90,11 @@ pub async fn fetch_models(p: &Provider) -> Result<Vec<(String, Option<String>)>>
         .first()
         .copied()
         .ok_or_else(|| anyhow!("provider has no supported_protocols"))?;
-    let list_url_hint = format!("{}{}", p.base_url.trim_end_matches('/'), list_path_hint(&protocol));
+    let list_url_hint = format!(
+        "{}{}",
+        p.base_url.trim_end_matches('/'),
+        list_path_hint(&protocol)
+    );
 
     // 三个分支各自返回不同的 `impl Future`，包成 boxed dyn Future
     // 让 match arm 类型一致，再交给 `tokio::time::timeout`。
@@ -103,7 +107,10 @@ pub async fn fetch_models(p: &Provider) -> Result<Vec<(String, Option<String>)>>
         Ok(inner) => inner.map_err(|e| anyhow!("{}", list_err(&list_url_hint, &e))),
         Err(_) => Err(anyhow!(
             "{}",
-            list_err(&list_url_hint, &format!("timeout after {REQUEST_TIMEOUT:?}"))
+            list_err(
+                &list_url_hint,
+                &format!("timeout after {REQUEST_TIMEOUT:?}")
+            )
         )),
     }
 }
@@ -113,23 +120,32 @@ pub async fn fetch_models(p: &Provider) -> Result<Vec<(String, Option<String>)>>
 /// list 和 chat 共享一份 10s 预算（先后串行）。
 pub async fn run_check(p: &Provider, protocol: &Protocol, model_id: &str) -> TestReport {
     let started = Instant::now();
-    let list_url = format!("{}{}", p.base_url.trim_end_matches('/'), list_path_hint(protocol));
-    let chat_url = format!("{}{}", p.base_url.trim_end_matches('/'), chat_path_hint(protocol, model_id));
+    let list_url = format!(
+        "{}{}",
+        p.base_url.trim_end_matches('/'),
+        list_path_hint(protocol)
+    );
+    let chat_url = format!(
+        "{}{}",
+        p.base_url.trim_end_matches('/'),
+        chat_path_hint(protocol, model_id)
+    );
 
     let list_err_msg = match fetch_models(p).await {
         Ok(_) => None,
         Err(e) => Some(err_envelope("list_models", "GET", &list_url, &e)),
     };
-    let chat_err_msg = match tokio::time::timeout(REQUEST_TIMEOUT, chat_ping(p, protocol, model_id)).await {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(err_envelope("chat", "POST", &chat_url, &e)),
-        Err(_) => Some(err_envelope(
-            "chat",
-            "POST",
-            &chat_url,
-            &format!("timeout after {REQUEST_TIMEOUT:?}"),
-        )),
-    };
+    let chat_err_msg =
+        match tokio::time::timeout(REQUEST_TIMEOUT, chat_ping(p, protocol, model_id)).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(err_envelope("chat", "POST", &chat_url, &e)),
+            Err(_) => Some(err_envelope(
+                "chat",
+                "POST",
+                &chat_url,
+                &format!("timeout after {REQUEST_TIMEOUT:?}"),
+            )),
+        };
     let latency_ms = started.elapsed().as_millis() as u64;
     let error = match (&list_err_msg, &chat_err_msg) {
         (None, None) => None,
@@ -159,7 +175,10 @@ async fn fetch_via_openai(p: &Provider) -> Result<Vec<(String, Option<String>)>>
         .build()
         .map_err(|e| anyhow!("openai client build: {e}"))?;
     let lister = rig_core::providers::openai::OpenAIModelLister::new(client);
-    let list = lister.list_all().await.map_err(|e| anyhow!("openai list: {e}"))?;
+    let list = lister
+        .list_all()
+        .await
+        .map_err(|e| anyhow!("openai list: {e}"))?;
     // rig 的 `ModelList` 通过 `Serialize` 反射出原始 JSON 结构，
     // 这里序列化成 Value，按 OpenAI `{data:[{id, owned_by?}]}` 解析，
     // 不依赖具体 Rust 类型，避免跨 rig 小版本字段名漂移。
@@ -189,7 +208,10 @@ async fn fetch_via_anthropic(p: &Provider) -> Result<Vec<(String, Option<String>
         if let Some(a) = after_id.as_deref() {
             req = req.query(&[("after_id", a)]);
         }
-        let resp = req.send().await.map_err(|e| anyhow!("anthropic list: {e}"))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| anyhow!("anthropic list: {e}"))?;
         let status = resp.status();
         let body = resp
             .text()
@@ -199,8 +221,8 @@ async fn fetch_via_anthropic(p: &Provider) -> Result<Vec<(String, Option<String>
             let snippet: String = body.chars().take(200).collect();
             return Err(anyhow!("anthropic list: HTTP {status}: {snippet}"));
         }
-        let payload: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|e| anyhow!("anthropic list: parse json: {e}"))?;
+        let payload: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| anyhow!("anthropic list: parse json: {e}"))?;
         out.extend(extract_anthropic_shape(&payload));
         let has_more = payload
             .get("has_more")
@@ -225,7 +247,10 @@ async fn fetch_via_gemini(p: &Provider) -> Result<Vec<(String, Option<String>)>>
         .build()
         .map_err(|e| anyhow!("gemini client build: {e}"))?;
     let lister = rig_core::providers::gemini::GeminiModelLister::new(client);
-    let list = lister.list_all().await.map_err(|e| anyhow!("gemini list: {e}"))?;
+    let list = lister
+        .list_all()
+        .await
+        .map_err(|e| anyhow!("gemini list: {e}"))?;
     // Gemini `/v1beta/models` 返回 `{models:[{name, ...}]}`，name 里通常带
     // `models/` 前缀；这里保留 rig 给我们的全名（与现状一致：直接把
     // `name` 当 model_id 落库）。

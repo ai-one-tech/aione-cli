@@ -1,4 +1,5 @@
 import type React from 'react'
+import { DirectoryField } from '../../components/DirectoryField'
 import { Button } from '../../components/ui/button'
 import { Dialog } from '../../components/ui/dialog'
 import { Input } from '../../components/ui/input'
@@ -40,10 +41,10 @@ export function Pm2FormDialog({
             placeholder="default"
           />
         </label>
-        <label className="space-y-1 text-sm text-muted-foreground">
+        <div className="space-y-1 text-sm text-muted-foreground">
           <span>{t('action.workingDirectory')}</span>
-          <Input value={form.cwd} onChange={(event) => onFormChange({ ...form, cwd: event.target.value })} placeholder="/path/to/project" />
-        </label>
+          <DirectoryField value={form.cwd} onChange={(cwd) => onFormChange({ ...form, cwd })} placeholder="/path/to/project" />
+        </div>
         <label className="space-y-1 text-sm text-muted-foreground">
           <span>{t('action.shellCommand')}</span>
           <Textarea value={form.command} onChange={(event) => onFormChange({ ...form, command: event.target.value })} placeholder="npm run dev" required />

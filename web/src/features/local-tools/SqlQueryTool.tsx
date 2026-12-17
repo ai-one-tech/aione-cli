@@ -115,7 +115,7 @@ export function SqlQueryTool() {
   return (
     <div className="space-y-3">
       <header className="space-y-1">
-        <h3 className="text-sm font-medium">{t('localTools.sql.title')}</h3>
+        <h3 className="text-xs font-medium">{t('localTools.sql.title')}</h3>
         <p className="text-xs text-muted-foreground">
           {t('localTools.sql.description')}
         </p>
@@ -132,12 +132,12 @@ export function SqlQueryTool() {
 
       <div className="flex items-center gap-2">
         {running ? (
-          <Button onClick={cancel} variant="destructive">
+          <Button className="h-8 px-2.5 text-xs" onClick={cancel} variant="destructive">
             <Square className="mr-1.5 h-3.5 w-3.5" />
             {t('localTools.sql.stop')}
           </Button>
         ) : (
-          <Button onClick={execute} disabled={!sql.trim()}>
+          <Button className="h-8 px-2.5 text-xs" onClick={execute} disabled={!sql.trim()}>
             <Play className="mr-1.5 h-3.5 w-3.5" />
             {t('localTools.sql.run')}
           </Button>

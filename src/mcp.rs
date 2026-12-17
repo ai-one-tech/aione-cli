@@ -12,6 +12,7 @@ use crate::config;
 use crate::db::ProbeEventFilter;
 use crate::pm2::{Pm2ProcessAction, Pm2StartRequest};
 use crate::probe;
+use crate::term_grid::{CellInput, CellPatch};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -150,6 +151,13 @@ async fn call_tool(state: &AppState, name: &str, args: Value) -> anyhow::Result<
         "term_grid_run_grid" => tool_term_grid_run_grid(state, args).await,
         "term_grid_get_run" => tool_term_grid_get_run(state, args).await,
         "term_grid_stop" => tool_term_grid_stop(state, args).await,
+        "term_grid_group_list" => tool_term_grid_group_list(state, args).await,
+        "term_grid_group_create" => tool_term_grid_group_create(state, args).await,
+        "term_grid_group_rename" => tool_term_grid_group_rename(state, args).await,
+        "term_grid_group_delete" => tool_term_grid_group_delete(state, args).await,
+        "term_grid_cell_add" => tool_term_grid_cell_add(state, args).await,
+        "term_grid_cell_update" => tool_term_grid_cell_update(state, args).await,
+        "term_grid_cell_clear" => tool_term_grid_cell_clear(state, args).await,
         "probe_event_query" => tool_probe_event_query(state, args).await,
         "probe_app_list" => tool_probe_app_list(state, args).await,
         "probe_session_list" => tool_probe_session_list(state, args).await,
@@ -536,6 +544,153 @@ async fn tool_term_grid_stop(state: &AppState, args: Value) -> anyhow::Result<Va
     Ok(serde_json::to_value(snapshot)?)
 }
 
+async fn term_grid_link(
+    state: &AppState,
+    link_id: &str,
+) -> anyhow::Result<crate::config::TermGridLink> {
+    state
+        .inner
+        .config
+        .read()
+        .await
+        .term_grid_links
+        .iter()
+        .find(|link| link.id == link_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("term-grid link `{link_id}` not found"))
+}
+
+#[derive(Debug, Deserialize)]
+struct TermGridGroupListArgs {
+    link_id: String,
+}
+
+async fn tool_term_grid_group_list(state: &AppState, args: Value) -> anyhow::Result<Value> {
+    let args: TermGridGroupListArgs =
+        serde_json::from_value(args).context("invalid term_grid_group_list arguments")?;
+    let link = term_grid_link(state, &args.link_id).await?;
+    Ok(serde_json::to_value(
+        state.inner.term_grid.list_groups(&link)?,
+    )?)
+}
+
+#[derive(Debug, Deserialize)]
+struct TermGridGroupCreateArgs {
+    link_id: String,
+    file: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn tool_term_grid_group_create(state: &AppState, args: Value) -> anyhow::Result<Value> {
+    let args: TermGridGroupCreateArgs =
+        serde_json::from_value(args).context("invalid term_grid_group_create arguments")?;
+    let link = term_grid_link(state, &args.link_id).await?;
+    let group = state
+        .inner
+        .term_grid
+        .create_group(&link, &args.file, args.name.as_deref())
+        .await?;
+    Ok(serde_json::to_value(group)?)
+}
+
+#[derive(Debug, Deserialize)]
+struct TermGridGroupRenameArgs {
+    link_id: String,
+    file: String,
+    name: String,
+}
+
+async fn tool_term_grid_group_rename(state: &AppState, args: Value) -> anyhow::Result<Value> {
+    let args: TermGridGroupRenameArgs =
+        serde_json::from_value(args).context("invalid term_grid_group_rename arguments")?;
+    let link = term_grid_link(state, &args.link_id).await?;
+    let group = state
+        .inner
+        .term_grid
+        .rename_group(&link, &args.file, &args.name)
+        .await?;
+    Ok(serde_json::to_value(group)?)
+}
+
+#[derive(Debug, Deserialize)]
+struct TermGridGroupDeleteArgs {
+    link_id: String,
+    file: String,
+}
+
+async fn tool_term_grid_group_delete(state: &AppState, args: Value) -> anyhow::Result<Value> {
+    let args: TermGridGroupDeleteArgs =
+        serde_json::from_value(args).context("invalid term_grid_group_delete arguments")?;
+    let link = term_grid_link(state, &args.link_id).await?;
+    api::delete_term_grid_group_and_runs(state, &link, &args.file)
+        .await
+        .map_err(|err| anyhow!(err.message().to_string()))?;
+    Ok(json!({ "ok": true }))
+}
+
+/// 取出并移除 `key` 对应的字符串参数，剩余字段原样交给 `CellInput` / `CellPatch`
+/// 解析（二者都 `deny_unknown_fields`，不能与定位参数 flatten 在一起）。
+fn take_string_arg(args: &mut serde_json::Map<String, Value>, key: &str) -> anyhow::Result<String> {
+    match args.remove(key) {
+        Some(Value::String(value)) => Ok(value),
+        _ => Err(anyhow!("`{key}` is required and must be a string")),
+    }
+}
+
+fn into_object(args: Value, tool: &str) -> anyhow::Result<serde_json::Map<String, Value>> {
+    match args {
+        Value::Object(map) => Ok(map),
+        _ => Err(anyhow!("invalid {tool} arguments: expected an object")),
+    }
+}
+
+async fn tool_term_grid_cell_add(state: &AppState, args: Value) -> anyhow::Result<Value> {
+    let mut args = into_object(args, "term_grid_cell_add")?;
+    let link_id = take_string_arg(&mut args, "link_id")?;
+    let file = take_string_arg(&mut args, "file")?;
+    let input: CellInput = serde_json::from_value(Value::Object(args))
+        .context("invalid term_grid_cell_add arguments")?;
+    let link = term_grid_link(state, &link_id).await?;
+    let group = state.inner.term_grid.add_cell(&link, &file, input).await?;
+    Ok(serde_json::to_value(group)?)
+}
+
+async fn tool_term_grid_cell_update(state: &AppState, args: Value) -> anyhow::Result<Value> {
+    let mut args = into_object(args, "term_grid_cell_update")?;
+    let link_id = take_string_arg(&mut args, "link_id")?;
+    let file = take_string_arg(&mut args, "file")?;
+    let cell_id = take_string_arg(&mut args, "cell_id")?;
+    let patch: CellPatch = serde_json::from_value(Value::Object(args))
+        .context("invalid term_grid_cell_update arguments")?;
+    let link = term_grid_link(state, &link_id).await?;
+    let group = state
+        .inner
+        .term_grid
+        .update_cell(&link, &file, &cell_id, patch)
+        .await?;
+    Ok(serde_json::to_value(group)?)
+}
+
+#[derive(Debug, Deserialize)]
+struct TermGridCellClearArgs {
+    link_id: String,
+    file: String,
+    cell_id: String,
+}
+
+async fn tool_term_grid_cell_clear(state: &AppState, args: Value) -> anyhow::Result<Value> {
+    let args: TermGridCellClearArgs =
+        serde_json::from_value(args).context("invalid term_grid_cell_clear arguments")?;
+    let link = term_grid_link(state, &args.link_id).await?;
+    let group = state
+        .inner
+        .term_grid
+        .clear_cell(&link, &args.file, &args.cell_id)
+        .await?;
+    Ok(serde_json::to_value(group)?)
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct ProbeEventQueryArgs {
     #[serde(default)]
@@ -791,6 +946,109 @@ fn list_tools() -> Vec<McpTool> {
                     "id": { "type": "string", "description": "grid id，格式 term-grid:{link}:{file}:{cell}" }
                 },
                 "required": ["id"]
+            }),
+        ),
+        tool(
+            "term_grid_group_list",
+            "列出某个 term-grid 项目下的全部分组（每个 .tg 文件一个分组），包含只有空槽位的分组与每个 cell 的完整可编辑字段（含空槽位）。解析失败的文件会带 error 字段。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "link_id": { "type": "string", "description": "term-grid link id，可通过 term_grid_list_links 获取" }
+                },
+                "required": ["link_id"]
+            }),
+        ),
+        tool(
+            "term_grid_group_create",
+            "新建分组：在项目的 .term-grid/ 目录下创建一个独立的 .tg 文件（默认 2x2 空槽位）。目录不存在时会自动创建。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "link_id": { "type": "string" },
+                    "file": { "type": "string", "description": "文件名（不含 .tg），仅限小写字母/数字/-/_，且以字母或数字开头；决定 grid id，创建后不可改" },
+                    "name": { "type": "string", "description": "可选，显示名，可为中文；缺省同 file" }
+                },
+                "required": ["link_id", "file"]
+            }),
+        ),
+        tool(
+            "term_grid_group_rename",
+            "重命名分组：只修改显示名 name，文件名不变（grid id 依赖文件名）。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "link_id": { "type": "string" },
+                    "file": { "type": "string", "description": "分组文件名（不含 .tg）" },
+                    "name": { "type": "string" }
+                },
+                "required": ["link_id", "file", "name"]
+            }),
+        ),
+        tool(
+            "term_grid_group_delete",
+            "删除分组（.tg 文件）。会先停止该分组下运行中的 grid，并清理它们的自启动记录，再删除文件。不可恢复。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "link_id": { "type": "string" },
+                    "file": { "type": "string", "description": "分组文件名（不含 .tg）" }
+                },
+                "required": ["link_id", "file"]
+            }),
+        ),
+        tool(
+            "term_grid_cell_add",
+            "在分组中新增 cell：优先填入第一个空槽位；没有空槽位时自动增加一行（最多 10 行）。其他 cell 的位置与合并单元格不变。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "link_id": { "type": "string" },
+                    "file": { "type": "string", "description": "分组文件名（不含 .tg）" },
+                    "title": { "type": "string", "description": "1-50 字符" },
+                    "command": { "type": "object", "description": "平台命令。default 必填；可选 win32 / darwin / linux 覆盖对应平台", "properties": { "default": { "type": "string" }, "win32": { "type": "string" }, "darwin": { "type": "string" }, "linux": { "type": "string" } }, "required": ["default"] },
+                    "cwd": { "type": "string", "description": "可选，相对项目根或绝对路径，默认 ." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "env_files": { "type": "array", "items": { "type": "string" } },
+                    "border_color": { "type": "string", "description": "可选，#rrggbb" },
+                    "delay": { "type": "integer", "description": "可选，启动延迟毫秒，0-60000" },
+                    "order": { "type": "integer", "description": "可选，启动/显示顺序 1-9999，小的在前，相同则并行启动" }
+                },
+                "required": ["link_id", "file", "title", "command"]
+            }),
+        ),
+        tool(
+            "term_grid_cell_update",
+            "更新 cell：只修改传入的字段；command 与 border_color 传 null 表示清除。id/colSpan/rowSpan 不可修改。已在运行的实例不会自动重启，修改在下次启动生效。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "link_id": { "type": "string" },
+                    "file": { "type": "string", "description": "分组文件名（不含 .tg）" },
+                    "cell_id": { "type": "string", "description": "cell id，可通过 term_grid_group_list 获取" },
+                    "title": { "type": "string" },
+                    "command": { "type": "object", "description": "平台命令。default 必填；可选 win32 / darwin / linux 覆盖对应平台", "properties": { "default": { "type": "string" }, "win32": { "type": "string" }, "darwin": { "type": "string" }, "linux": { "type": "string" } }, "required": ["default"] },
+                    "cwd": { "type": "string" },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "env_files": { "type": "array", "items": { "type": "string" } },
+                    "border_color": { "type": ["string", "null"] },
+                    "delay": { "type": "integer" },
+                    "order": { "type": "integer", "description": "启动/显示顺序 1-9999" }
+                },
+                "required": ["link_id", "file", "cell_id"]
+            }),
+        ),
+        tool(
+            "term_grid_cell_clear",
+            "清空 cell：该位置变回空槽位（去掉命令/环境变量/边框色），id、位置与其他 cell 不变。运行中的实例不会被自动停止。",
+            json!({
+                "type": "object",
+                "properties": {
+                    "link_id": { "type": "string" },
+                    "file": { "type": "string", "description": "分组文件名（不含 .tg）" },
+                    "cell_id": { "type": "string" }
+                },
+                "required": ["link_id", "file", "cell_id"]
             }),
         ),
         tool(

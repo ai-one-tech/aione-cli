@@ -213,18 +213,14 @@ pub fn render_for_apply(
             // settings) 但 cfg.format=Toml) → 退回老 render() 字符串占位符。
             if let Some(paths) = merge::provider_field_paths(&cfg.agent_id, &cfg.role) {
                 let merged: Option<String> = match (&paths, &cfg.format) {
-                    (
-                        merge::FieldPaths::Json(jp),
-                        ConfigFormat::Json,
-                    ) => {
+                    (merge::FieldPaths::Json(jp), ConfigFormat::Json) => {
                         // claude-code/settings: 用 ModelResolution 展开角色 env
                         // (ANTHROPIC_MODEL + SONNET/OPUS/FABLE/HAIKU 的
                         // _MODEL/_MODEL_NAME + 可选 SUBAGENT)。其它 JSON 角色
                         // extra_env 保持空。顶层 model 传 res.default_model
                         // (claude-code paths.model=None, 不会写顶层)。
-                        let jp = merge::json_paths_with_model_env(
-                            jp, &cfg.agent_id, &cfg.role, res,
-                        );
+                        let jp =
+                            merge::json_paths_with_model_env(jp, &cfg.agent_id, &cfg.role, res);
                         merge::merge_into_baseline_json(
                             &cfg.content,
                             &jp,
@@ -234,18 +230,17 @@ pub fn render_for_apply(
                         )
                         .ok()
                     }
-                    (
-                        merge::FieldPaths::Toml(tp),
-                        ConfigFormat::Toml,
-                    ) => merge::merge_into_baseline_toml(
-                        &cfg.content,
-                        tp,
-                        &provider.name,
-                        &provider.base_url,
-                        &provider.api_key,
-                        &res.default_model,
-                    )
-                    .ok(),
+                    (merge::FieldPaths::Toml(tp), ConfigFormat::Toml) => {
+                        merge::merge_into_baseline_toml(
+                            &cfg.content,
+                            tp,
+                            &provider.name,
+                            &provider.base_url,
+                            &provider.api_key,
+                            &res.default_model,
+                        )
+                        .ok()
+                    }
                     // paths 变体与 cfg.format 不匹配 (例: (claude-code, settings)
                     // 但 cfg.format=Toml) → 退回老 render() 字符串占位符分支。
                     _ => None,
@@ -266,65 +261,65 @@ pub fn render_for_apply(
                 action: PathAction::Write,
             })
         }
-        ProviderKind::Official => match official::render_official_config(&cfg.agent_id, &cfg.role) {
-            OfficialRender::Write(default_content, format) => {
-                // 选取基线: cfg.content 非空 → 用 cfg.content;否则用官方字面量作为起点。
-                let baseline = if !cfg.content.trim().is_empty() {
-                    cfg.content.clone()
-                } else {
-                    default_content.clone()
-                };
-                // 官方路径同样按 paths 变体 + format 匹配:
-                // - JSON + Json → merge_into_baseline_json (model="", official 不写 model)
-                // - TOML + Toml → merge_into_baseline_toml (model="", 同上)
-                // 不匹配时退回「用官方字面量」的旧行为。
-                if let Some(paths) = merge::provider_field_paths(&cfg.agent_id, &cfg.role) {
-                    let merged: Option<String> = match (&paths, &format) {
-                        (
-                            merge::FieldPaths::Json(jp),
-                            ConfigFormat::Json,
-                        ) => merge::merge_into_baseline_json(
-                            &baseline,
-                            jp,
-                            &provider.base_url,
-                            &provider.api_key,
-                            "",
-                        )
-                        .ok(),
-                        (
-                            merge::FieldPaths::Toml(tp),
-                            ConfigFormat::Toml,
-                        ) => merge::merge_into_baseline_toml(
-                            &baseline,
-                            tp,
-                            &provider.name,
-                            &provider.base_url,
-                            &provider.api_key,
-                            "",
-                        )
-                        .ok(),
-                        // paths 变体与 cfg.format 不匹配 → 退回「直接用官方字面量」。
-                        _ => None,
+        ProviderKind::Official => {
+            match official::render_official_config(&cfg.agent_id, &cfg.role) {
+                OfficialRender::Write(default_content, format) => {
+                    // 选取基线: cfg.content 非空 → 用 cfg.content;否则用官方字面量作为起点。
+                    let baseline = if !cfg.content.trim().is_empty() {
+                        cfg.content.clone()
+                    } else {
+                        default_content.clone()
                     };
-                    if let Some(content) = merged {
-                        return Some(RenderedForApply {
-                            content,
-                            action: PathAction::Write,
-                        });
+                    // 官方路径同样按 paths 变体 + format 匹配:
+                    // - JSON + Json → merge_into_baseline_json (model="", official 不写 model)
+                    // - TOML + Toml → merge_into_baseline_toml (model="", 同上)
+                    // 不匹配时退回「用官方字面量」的旧行为。
+                    if let Some(paths) = merge::provider_field_paths(&cfg.agent_id, &cfg.role) {
+                        let merged: Option<String> = match (&paths, &format) {
+                            (merge::FieldPaths::Json(jp), ConfigFormat::Json) => {
+                                merge::merge_into_baseline_json(
+                                    &baseline,
+                                    jp,
+                                    &provider.base_url,
+                                    &provider.api_key,
+                                    "",
+                                )
+                                .ok()
+                            }
+                            (merge::FieldPaths::Toml(tp), ConfigFormat::Toml) => {
+                                merge::merge_into_baseline_toml(
+                                    &baseline,
+                                    tp,
+                                    &provider.name,
+                                    &provider.base_url,
+                                    &provider.api_key,
+                                    "",
+                                )
+                                .ok()
+                            }
+                            // paths 变体与 cfg.format 不匹配 → 退回「直接用官方字面量」。
+                            _ => None,
+                        };
+                        if let Some(content) = merged {
+                            return Some(RenderedForApply {
+                                content,
+                                action: PathAction::Write,
+                            });
+                        }
                     }
+                    // merge 路径未覆盖 → 直接用官方字面量 (旧行为)。
+                    Some(RenderedForApply {
+                        content: default_content,
+                        action: PathAction::Write,
+                    })
                 }
-                // merge 路径未覆盖 → 直接用官方字面量 (旧行为)。
-                Some(RenderedForApply {
-                    content: default_content,
-                    action: PathAction::Write,
-                })
+                OfficialRender::Delete => Some(RenderedForApply {
+                    content: String::new(),
+                    action: PathAction::Delete,
+                }),
+                OfficialRender::Unsupported => None,
             }
-            OfficialRender::Delete => Some(RenderedForApply {
-                content: String::new(),
-                action: PathAction::Delete,
-            }),
-            OfficialRender::Unsupported => None,
-        },
+        }
     }
 }
 
@@ -358,7 +353,8 @@ pub fn apply_binding(
     req: ApplyBindingRequest,
 ) -> anyhow::Result<ApplyBindingResult> {
     let provider = get_provider(db, &req.provider_id)?;
-    let operation_id = crate::agent_provider::backups::begin_operation(db, "switch", Some(agent_id))?;
+    let operation_id =
+        crate::agent_provider::backups::begin_operation(db, "switch", Some(agent_id))?;
     // 旧的 source→target 映射查表(mappings_to_lookup)已不再消费:模型映射语义
     // 改为「按角色映射」(sonnet/opus/… → 实际模型 + 是否 1M), 在渲染时经
     // ModelResolution 展开到 settings.json 的 env 家族。保留 import 以维持
@@ -423,7 +419,16 @@ pub fn apply_binding(
                 reason: backup_reason.into(),
                 target_user: None,
                 target_path: target_path_for(agent_id, &cfg.role),
-                file_state: if target_path_for(agent_id, &cfg.role).as_deref().map(std::path::Path::new).map(|p| p.exists()).unwrap_or(false) { "present".into() } else { "absent".into() },
+                file_state: if target_path_for(agent_id, &cfg.role)
+                    .as_deref()
+                    .map(std::path::Path::new)
+                    .map(|p| p.exists())
+                    .unwrap_or(false)
+                {
+                    "present".into()
+                } else {
+                    "absent".into()
+                },
                 source: "disk".into(),
                 operation_id: Some(operation_id.clone()),
             },
@@ -479,7 +484,11 @@ pub fn apply_binding(
     // 持久化「按角色映射」: 复用 ap_agent_model_mappings, source_model=角色键。
     // actual_model 为空的角色不落库 (继承默认)。GET binding 时前端据此回填
     // 映射编辑器。空列表 → 整表清空, 与旧映射语义解耦。
-    replace_mappings(db, agent_id, role_models_to_new_mappings(&req.role_mappings))?;
+    replace_mappings(
+        db,
+        agent_id,
+        role_models_to_new_mappings(&req.role_mappings),
+    )?;
 
     // UPSERT binding. 官方 provider 由 `seed_official_providers` 在启动期
     // upsert 到 ap_providers, FK 已满足, 这里无需再写占位行.
@@ -519,11 +528,7 @@ pub fn apply_binding(
 ///
 /// 找不到对应行时静默跳过 (apply 路径里"行不存在"是合法状态——官方 provider
 /// 不依赖 DB 行)。upsert_config 路径依然负责用户编辑保存的完整 INSERT/UPDATE。
-pub(crate) fn mark_touched(
-    db: &Database,
-    agent_id: &str,
-    role: &str,
-) -> anyhow::Result<()> {
+pub(crate) fn mark_touched(db: &Database, agent_id: &str, role: &str) -> anyhow::Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     db.conn()?.execute(
         "update ap_agent_configs \
@@ -600,11 +605,7 @@ pub fn builtin_roles_for_agent(
 /// platforms — only the join separator changes.
 #[allow(dead_code)] // consumed by PR2's multi-user apply path.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn builtin_target_paths_unix(
-    agent_id: &str,
-    role: &str,
-    user_home: &Path,
-) -> Option<String> {
+pub fn builtin_target_paths_unix(agent_id: &str, role: &str, user_home: &Path) -> Option<String> {
     let rel = builtin_target_relpath(agent_id, role)?;
     let home = user_home.to_str()?;
     Some(format!("{home}/{rel}"))
@@ -673,11 +674,7 @@ pub fn target_path_for(agent_id: &str, role: &str) -> Option<String> {
 ///
 /// 路径分隔符跟随平台（`/` on unix，`\` on windows）。
 #[allow(dead_code)] // consumed by PR2's multi-user apply path.
-pub fn target_path_for_user(
-    agent_id: &str,
-    role: &str,
-    username: &str,
-) -> Option<String> {
+pub fn target_path_for_user(agent_id: &str, role: &str, username: &str) -> Option<String> {
     let home = crate::agent_provider::os_users::resolve_home_dir(username).ok()?;
     builtin_target_paths_for(agent_id, role, &home)
 }

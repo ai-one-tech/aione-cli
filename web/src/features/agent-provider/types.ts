@@ -304,6 +304,25 @@ export interface TestReport {
   error: string | null
 }
 
+export type AgentTestStatus =
+  | 'success'
+  | 'failed'
+  | 'idle_timeout'
+  | 'total_timeout'
+  | 'unknown_provider'
+  | 'binary_not_found'
+  | 'spawn_failed'
+
+export interface AgentTestReport {
+  agent_id: string
+  status: AgentTestStatus
+  exit_code: number | null
+  duration_ms: number
+  stdout_tail: string
+  stderr_tail: string
+  error: string | null
+}
+
 /**
  * PUT /api/agent-provider/providers/:id/models/:model_id body.
  * `protocol` 可选：缺省时由后端启发式（claude → anthropic, gemini → gemini, 其他 → openai）。

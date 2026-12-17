@@ -5,8 +5,8 @@
 //! 写入"拉取者协议"，或由启用接口用启发式（[`infer_protocol_from_model_id`]）
 //! 补值。
 
-use crate::db::Database;
 use crate::agent_provider::providers::Protocol;
+use crate::db::Database;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

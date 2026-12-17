@@ -118,17 +118,17 @@ export function TunnelEditorDialog({
             <Button
               type="button"
               variant="destructive"
-              className="mr-auto"
+              className="h-8 px-2.5 text-xs mr-auto"
               onClick={handleRemove}
               disabled={busy}
             >
               {removing ? t('common.saving') : t('ports.removeTunnel')}
             </Button>
           )}
-          <Button type="button" variant="outline" onClick={onClose} disabled={busy}>
+          <Button className="h-8 px-2.5 text-xs" type="button" variant="outline" onClick={onClose} disabled={busy}>
             {t('common.cancel')}
           </Button>
-          <Button type="button" onClick={handleSave} disabled={busy}>
+          <Button className="h-8 px-2.5 text-xs" type="button" onClick={handleSave} disabled={busy}>
             {saving ? t('common.saving') : t('ports.saveTunnel')}
           </Button>
         </>
@@ -136,10 +136,10 @@ export function TunnelEditorDialog({
     >
       <div className="space-y-4">
         <div className="space-y-2">
-          <label htmlFor="tunnel-subdomain" className="block text-sm font-medium">
+          <label htmlFor="tunnel-subdomain" className="block text-xs font-medium">
             {t('ports.subdomainLabel')}
           </label>
-          <Input
+          <Input className="h-8 text-xs"
             id="tunnel-subdomain"
             value={subdomain}
             onChange={(event) => setSubdomain(event.target.value)}
@@ -161,14 +161,14 @@ export function TunnelEditorDialog({
             onChange={(event) => setAutoStart(event.target.checked)}
           />
           <div className="space-y-0.5">
-            <span className="text-sm font-medium">{t('ports.autoStartLabel')}</span>
+            <span className="text-xs font-medium">{t('ports.autoStartLabel')}</span>
             <p className="text-xs text-muted-foreground">{t('ports.autoStartHint')}</p>
           </div>
         </label>
 
         {tunnel != null && (
           <div className="space-y-2 rounded-md border border-border/60 bg-muted/30 p-3">
-            <div className="flex items-center gap-2 text-sm">
+            <div className="flex items-center gap-2 text-xs">
               <span className="text-muted-foreground">{t('ports.status')}</span>
               <TunnelStatusLabel status={tunnel.status} />
             </div>
@@ -178,7 +178,7 @@ export function TunnelEditorDialog({
                   href={tunnel.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="flex min-w-0 items-center gap-1 text-sm text-primary hover:underline"
+                  className="flex min-w-0 items-center gap-1 text-xs text-primary hover:underline"
                 >
                   <span className="truncate font-mono">{tunnel.url}</span>
                   <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden />
