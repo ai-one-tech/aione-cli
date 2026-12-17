@@ -46,6 +46,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
-netapi32-sys = "0.2"
 # Windows 服务化安装（见 src/service.rs 的 windows `platform` 模块，8.1/8.2）。
 windows-service = "0.8"

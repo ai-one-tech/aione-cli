@@ -35,6 +35,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use tower_http::trace::TraceLayer;
 
+#[cfg(unix)]
 use crate::server::{cluster, reuseport};
 
 const GENERATE_AUTH_TOKEN: &str = "__AIONE_GENERATE_AUTH_TOKEN__";
@@ -384,6 +385,11 @@ async fn serve(
             });
         }
     }
+    #[cfg(not(unix))]
+    if workers_value > 1 && !is_child {
+        eprintln!("aione-cli: multi-worker mode is not supported on this platform; running a single process");
+    }
+    #[cfg(unix)]
     if workers_value > 1 && !is_child {
         return run_master(
             host,
@@ -761,6 +767,9 @@ async fn serve(
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     // SO_REUSEPORT lets every worker bind the same address simultaneously;
     // the kernel load-balances new connections across them.
+    #[cfg(not(unix))]
+    let std_listener = std::net::TcpListener::bind(addr)?;
+    #[cfg(unix)]
     let std_listener = match reuseport::build_reuseport_listener(addr) {
         Ok(l) => l,
         Err(err) if workers_value > 1 => {
@@ -789,6 +798,7 @@ async fn serve(
 /// Run the master process: fork N-1 worker subprocesses, supervise them,
 /// restart on crash, and clean up on SIGTERM / SIGINT. The master itself
 /// never serves HTTP requests.
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn run_master(
     host: String,

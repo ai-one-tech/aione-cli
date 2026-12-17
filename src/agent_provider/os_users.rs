@@ -170,23 +170,35 @@ fn resolve_home_dir_unix(username: &str) -> Result<PathBuf, HomeLookupError> {
 #[cfg(target_os = "windows")]
 fn resolve_home_dir_windows(username: &str) -> Result<PathBuf, HomeLookupError> {
     use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    // netapi32 的原生声明（不依赖已过时的 netapi32-sys / winapi 0.2）。
+    #[link(name = "netapi32")]
+    extern "system" {
+        fn NetUserGetInfo(
+            servername: *const u16,
+            username: *const u16,
+            level: u32,
+            bufptr: *mut *mut u8,
+        ) -> u32;
+        fn NetApiBufferFree(buffer: *mut core::ffi::c_void) -> u32;
+    }
 
     if username.is_empty() {
         return Err(HomeLookupError::UserNotFound);
     }
     // NetUserGetInfo wants a wide (UTF-16) NUL-terminated username.
-    let mut wide: Vec<u16> = OsString::from(username).encode_wide().collect();
+    let mut wide: Vec<u16> = OsString::from(username).as_os_str().encode_wide().collect();
     wide.push(0);
-    let server: Vec<u16> = Vec::new(); // NULL → local machine
-    let mut buf: *mut libc::c_void = std::ptr::null_mut();
+    // NULL servername → 本机
+    let mut buf: *mut u8 = std::ptr::null_mut();
 
     // SAFETY:
     // - `wide` / `server` are NUL-terminated UTF-16 buffers we own.
     // - level 4 → `USER_INFO_4` whose first wide-string field is
     //   `usri4_home_dir`.
     // - `buf` is an out-param we own after the call returns success.
-    let rc = unsafe { netapi32_sys::NetUserGetInfo(server.as_ptr(), wide.as_ptr(), 4, &mut buf) };
+    let rc = unsafe { NetUserGetInfo(std::ptr::null(), wide.as_ptr(), 4, &mut buf) };
 
     if rc != 0 {
         // `NERR_UserNotFound` (2221) is the canonical "no such
@@ -221,7 +233,7 @@ fn resolve_home_dir_windows(username: &str) -> Result<PathBuf, HomeLookupError> 
     let path = if home_dir_ptr.is_null() {
         // Account exists but has no home directory configured
         // (common for built-in service accounts). Nothing to write to.
-        unsafe { netapi32_sys::NetApiBufferFree(buf) };
+        unsafe { NetApiBufferFree(buf.cast()) };
         return Err(HomeLookupError::UserNotFound);
     } else {
         // SAFETY: a non-null LPWSTR here is NUL-terminated UTF-16 owned
@@ -233,7 +245,7 @@ fn resolve_home_dir_windows(username: &str) -> Result<PathBuf, HomeLookupError> 
     // Free the struct we received. Safe to call with the original
     // pointer even after we've copied out the home_dir string.
     // SAFETY: `buf` was allocated by NetUserGetInfo.
-    unsafe { netapi32_sys::NetApiBufferFree(buf) };
+    unsafe { NetApiBufferFree(buf.cast()) };
 
     Ok(path)
 }

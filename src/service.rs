@@ -602,7 +602,7 @@ mod platform {
         // 都是长驻循环，没有现成的取消令牌贯穿到这一层；直接退出对 SCM 而言
         // 等价于"服务已停止"（下一次 query_status 会看到进程不存在），
         // 代价是跳过了业务逻辑自身的优雅关闭钩子（例如 WS 正常关闭帧）。
-        std::thread::spawn(|| {
+        std::thread::spawn(move || {
             let _ = stop_rx.recv();
             std::process::exit(0);
         });
