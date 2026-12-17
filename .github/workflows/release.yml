@@ -2,8 +2,6 @@ name: Release
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -85,9 +83,30 @@ jobs:
           fi
           echo "matrix={\"include\":$(echo "${selected}" | jq -c '.')}" >> "${GITHUB_OUTPUT}"
 
+  prepare-release:
+    name: Prepare release
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      # 只要流水线执行就先确保 release 存在；已存在则复用，便于手动补传失败的平台。
+      - name: Create release if missing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "release ${TAG} 已存在，复用"
+          else
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" --title "${TAG}" --generate-notes
+          fi
+
   build:
     name: Build ${{ matrix.name }}
-    needs: version
+    needs:
+      - version
+      - prepare-release
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -132,30 +151,13 @@ jobs:
           Copy-Item "LICENSE" "$packageDir/LICENSE" -ErrorAction SilentlyContinue
           Compress-Archive -Path "$packageDir/*" -DestinationPath "dist/$assetName-v$version.zip" -Force
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.asset_name }}-v${{ needs.version.outputs.version }}
-          path: dist/${{ matrix.asset_name }}-v${{ needs.version.outputs.version }}.zip
-          if-no-files-found: error
-
-  release:
-    name: Create release
-    needs:
-      - version
-      - build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download artifacts
-        uses: actions/download-artifact@v7
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Create GitHub release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ needs.version.outputs.tag }}
-          name: ${{ needs.version.outputs.tag }}
-          files: dist/*.zip
-          generate_release_notes: true
+      # 每个平台打包成功后立即上传到 release；同名资源覆盖，失败平台可单独重跑补传。
+      - name: Upload asset to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          gh release upload "${TAG}" \
+            "dist/${{ matrix.asset_name }}-v${{ needs.version.outputs.version }}.zip" \
+            --repo "${GITHUB_REPOSITORY}" --clobber

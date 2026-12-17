@@ -16,6 +16,7 @@
 //! On Windows the file is not read; `verify` returns a deterministic
 //! `unsupported on this platform` error so callers can hide the UI.
 
+#[cfg(unix)]
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
@@ -24,6 +25,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context};
@@ -32,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 #[cfg(unix)]
 use tokio::process::Command;
+#[cfg(unix)]
 use tokio::time::{timeout, Duration};
 
 /// File format version. Bumped only when we make a backwards-incompatible
@@ -41,6 +44,7 @@ pub const CREDENTIALS_FILE_VERSION: u32 = 1;
 /// Hard timeout for a single verify attempt. `su` should return in <100ms
 /// when the password is correct; 5s is generous enough for slow systems
 /// without letting a hung PAM stack block the API indefinitely.
+#[cfg(unix)]
 pub const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -163,6 +167,7 @@ impl CredentialsFile {
 
     /// Drop the entry with the given id. Returns `true` when something
     /// was removed, `false` when the id was unknown.
+    #[cfg(unix)]
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.credentials.len();
         self.credentials.retain(|c| c.id != id);
@@ -172,6 +177,7 @@ impl CredentialsFile {
     /// Strip any `last_verified_at` values that the client tried to forge.
     /// Called before persisting a PUT body so the server is the only writer
     /// for that field.
+    #[cfg(unix)]
     pub fn sanitise_for_update(&mut self) {
         for c in &mut self.credentials {
             c.last_verified_at = None;
@@ -180,6 +186,7 @@ impl CredentialsFile {
 
     /// Update the `last_verified_at` of a single entry in place; no-op if
     /// the id is unknown.
+    #[cfg(unix)]
     pub fn mark_verified(&mut self, id: &str, unix_secs: u64) {
         if let Some(c) = self.credentials.iter_mut().find(|c| c.id == id) {
             c.last_verified_at = Some(unix_secs);
@@ -205,6 +212,7 @@ impl CredentialsFile {
 ///
 /// On failure returns a human-readable error that the API layer surfaces
 /// verbatim via `ApiError::bad_request`.
+#[cfg(unix)]
 pub fn validate_credentials(
     creds: &[Credential],
     existing_ids: &HashSet<String>,
@@ -240,6 +248,7 @@ pub struct VerifyResult {
 /// Public entry point. Spawns the platform-appropriate verifier and
 /// enforces a hard timeout. On unsupported platforms returns an
 /// `ok: false` result rather than panicking.
+#[cfg(unix)]
 pub async fn verify_credential(username: &str, password: &str) -> VerifyResult {
     if username.is_empty() {
         return VerifyResult {
@@ -283,11 +292,6 @@ async fn run_verify(username: &str, password: &str) -> Result<(), String> {
     } else {
         verify_linux_su(username, password).await
     }
-}
-
-#[cfg(not(unix))]
-async fn run_verify(_username: &str, _password: &str) -> Result<(), String> {
-    Err("user credential verification is not supported on this platform".to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -387,6 +391,7 @@ async fn verify_macos(_username: &str, _password: &str) -> Result<(), String> {
 
 /// Take the first non-empty line of stderr and trim it to a sane length
 /// so the API response never echoes megabytes of PAM debug output.
+#[cfg(unix)]
 fn summarise_stderr(stderr: &[u8]) -> Option<String> {
     let s = String::from_utf8_lossy(stderr);
     for line in s.lines() {
@@ -407,6 +412,7 @@ fn tmp_path(target: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+#[cfg(unix)]
 pub fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

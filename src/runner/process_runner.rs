@@ -26,6 +26,7 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// 总时长硬顶 = 空闲超时 × 该倍数。
 pub const TOTAL_TIMEOUT_MULTIPLIER: u64 = 4;
 /// 终止进程树时 SIGTERM 之后等待自行退出的时长，超时后 SIGKILL。
+#[cfg(unix)]
 const TERMINATE_GRACE: Duration = Duration::from_secs(3);
 
 /// 取消信号：可 clone，`cancel()` 之后所有持有者都能观察到。
