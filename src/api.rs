@@ -2144,6 +2144,7 @@ struct CredentialView {
 }
 
 impl CredentialView {
+    #[cfg(unix)]
     fn from_credential(c: &crate::credentials::Credential) -> Self {
         Self {
             id: c.id.clone(),
@@ -2160,6 +2161,7 @@ struct UsersListResponse {
     credentials: Vec<CredentialView>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct CredentialInput {
     id: String,
@@ -2170,6 +2172,7 @@ struct CredentialInput {
     display_name: Option<String>,
 }
 
+#[cfg(unix)]
 impl CredentialInput {
     fn into_credential(self, existing_password: Option<String>) -> crate::credentials::Credential {
         let password = self
@@ -2185,11 +2188,13 @@ impl CredentialInput {
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct UsersPutRequest {
     credentials: Vec<CredentialInput>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct UserVerifyRequest {
     #[serde(default)]
@@ -2392,7 +2397,6 @@ async fn verify_user(
 #[cfg(not(unix))]
 async fn verify_user(
     _state: State<AppState>,
-    _req: Json<UserVerifyRequest>,
 ) -> Result<Json<crate::credentials::VerifyResult>, ApiError> {
     Err(ApiError::not_found(
         "credentials are not supported on this platform",

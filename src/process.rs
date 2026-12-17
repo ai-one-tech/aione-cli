@@ -51,7 +51,7 @@ pub fn make_detached(cmd: &mut Command) {
     {
         // 切断与父进程的控制台/句柄关联；放在新进程组里便于后面
         // 用 taskkill /T 一次性杀掉整棵子树。
-        use std::os::windows::process::CommandExt;
+        // tokio::process::Command 在 Windows 下自带 `creation_flags`，无需引入 CommandExt。
         const DETACHED_PROCESS: u32 = 0x00000008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);

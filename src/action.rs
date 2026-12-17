@@ -18,6 +18,7 @@ use crate::db::Database;
 use crate::env_file;
 use crate::shell;
 
+#[cfg(unix)]
 const ACTION_STOP_GRACE_PERIOD: Duration = Duration::from_millis(500);
 
 /// Bundle of all log retention knobs. Held by `ActionRunManager` as

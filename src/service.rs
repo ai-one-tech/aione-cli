@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
 
 use anyhow::{anyhow, Context};
@@ -185,6 +186,7 @@ fn quote_env_value(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_status(mut command: Command, display: &str) -> anyhow::Result<()> {
     let status = command
         .status()
