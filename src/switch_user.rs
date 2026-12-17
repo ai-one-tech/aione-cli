@@ -13,6 +13,7 @@
 //! keeps the blast radius of any frontend compromise to non-root users
 //! the operator explicitly listed in `credentials.json`.
 
+#[cfg(unix)]
 use std::ffi::CString;
 
 use anyhow::anyhow;
@@ -24,7 +25,10 @@ use anyhow::anyhow;
 #[derive(Debug, Clone)]
 pub struct ResolvedUser {
     pub username: String,
+    #[cfg(unix)]
     pub uid: libc::uid_t,
+    #[cfg(not(unix))]
+    pub uid: u32,
 }
 
 /// Lookup an OS user by name. Returns a precise error so the run

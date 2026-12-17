@@ -19,8 +19,10 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,6 +30,7 @@ use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
@@ -103,6 +106,7 @@ impl CredentialsFile {
                 CREDENTIALS_FILE_VERSION
             ));
         }
+        #[cfg(unix)]
         if let Ok(meta) = fs::metadata(path) {
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
@@ -142,10 +146,13 @@ impl CredentialsFile {
         }
         fs::rename(&tmp, path)
             .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
-        let mut perms = fs::metadata(path)?.permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(path, perms)
-            .with_context(|| format!("setting 0600 permissions on {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(path)?.permissions();
+            perms.set_mode(0o600);
+            fs::set_permissions(path, perms)
+                .with_context(|| format!("setting 0600 permissions on {}", path.display()))?;
+        }
         Ok(())
     }
 

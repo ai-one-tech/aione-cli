@@ -127,6 +127,7 @@ pub async fn stop_process_group(pid: i32, grace: Duration) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
+        let _ = grace;
         let status = tokio::process::Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .status()
