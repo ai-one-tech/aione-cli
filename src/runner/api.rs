@@ -3,6 +3,8 @@
 //! 状态与控制命令经 sqlite 与 master 进程里的 Runner 客户端桥接，见
 //! [`super::control`]。`runner_secret` 永远不会通过接口返回明文。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -34,6 +36,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/runner", get(get_runner))
         .route("/api/runner/config", put(update_config))
+        .route("/api/runner/start", post(start))
         .route("/api/runner/restart", post(restart))
         .route("/api/runner/pause", post(pause))
         .route("/api/runner/resume", post(resume))
@@ -191,6 +194,61 @@ async fn send_command(state: AppState, command: &'static str) -> ApiResult {
         .await
         .map_err(internal)?
         .map_err(internal)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 本进程内是否已经拉起过 Runner 客户端任务（防止重复点击重复启动）。
+static RUNNER_SPAWNED: AtomicBool = AtomicBool::new(false);
+
+/// 启动 Runner：仅单 worker 模式支持（此时 HTTP 服务与 master 同进程）。
+/// 复用 `config.yaml` 中已保存的身份，不需要再传安装令牌。
+async fn start(State(state): State<AppState>) -> ApiResult {
+    if std::env::var_os("AIONE_WORKER_CHILD").is_some() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "多 worker 模式下不支持在页面启动 Runner，请使用 --workers 1 或带 --runner-* 参数重启服务",
+        ));
+    }
+
+    let paths = state.inner.paths.clone();
+    let db = state.inner.db.clone();
+    let (identity, alive) = tokio::task::spawn_blocking(move || {
+        let identity = config::load_config(Some(paths.config.clone())).map(|(_, c)| c.runner);
+        let alive = db
+            .conn()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row("select updated_at from runner_state where id = 1", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .ok()
+            })
+            .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+            .is_some_and(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds() <= SNAPSHOT_STALE_SECS);
+        (identity, alive)
+    })
+    .await
+    .map_err(internal)?;
+    let identity = identity
+        .map_err(internal)?
+        .ok_or_else(|| err(StatusCode::CONFLICT, "本机尚未生成 Runner 身份，需要先使用 --runner-* 参数启动一次"))?;
+
+    if alive {
+        return Err(err(StatusCode::CONFLICT, "Runner 已在运行"));
+    }
+    if RUNNER_SPAWNED.swap(true, Ordering::SeqCst) {
+        return Err(err(StatusCode::CONFLICT, "Runner 正在启动中"));
+    }
+
+    let paths = state.inner.paths.clone();
+    tokio::spawn(async move {
+        if let Err(error) =
+            super::client::run(paths, identity.workspace_id, identity.server_url, None, false).await
+        {
+            tracing::error!(error = %error, "runner client exited with error");
+        }
+        RUNNER_SPAWNED.store(false, Ordering::SeqCst);
+    });
     Ok(Json(json!({ "ok": true })))
 }
 

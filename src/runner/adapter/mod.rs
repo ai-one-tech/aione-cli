@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::protocol::{SkillInfo, SkillScope};
 
@@ -124,6 +125,76 @@ pub(crate) fn tool_call_content(name: &str, input: &serde_json::Value) -> String
 }
 
 /// 探测二进制版本：`<binary> --version` 的首行输出。
+/// 本地子进程模型探测的总超时。
+const MODEL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 拉起 `binary args…`（工作目录为系统临时目录，避免触发项目级 hooks / 配置），
+/// 依次向 stdin 写入 `requests`（每条一行 JSON），读取 stdout 直到 `pick` 从某一行
+/// JSON 中提取到结果，随后终止子进程。超时、启动失败或 `pick` 一直不命中均返回
+/// `Err`，错误信息包含完整命令与阶段，便于直接定位。
+pub(crate) fn probe_via_stdio<T: Send + 'static>(
+    binary: &str,
+    args: &[&str],
+    requests: &[Value],
+    pick: impl Fn(&Value) -> Option<T> + Send + 'static,
+) -> Result<T, String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let cmdline = format!("{binary} {}", args.join(" "));
+    let mut child = Command::new(binary)
+        .args(args)
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动模型探测进程失败（命令 `{cmdline}`）：{e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("模型探测进程无 stdin（命令 `{cmdline}`）"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("模型探测进程无 stdout（命令 `{cmdline}`）"))?;
+
+    let (tx, rx) = std::sync::mpsc::channel::<T>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(found) = pick(&value) {
+                let _ = tx.send(found);
+                return;
+            }
+        }
+    });
+
+    let result = (|| {
+        for request in requests {
+            writeln!(stdin, "{request}")
+                .map_err(|e| format!("向模型探测进程写入请求失败（命令 `{cmdline}`）：{e}"))?;
+        }
+        stdin
+            .flush()
+            .map_err(|e| format!("向模型探测进程写入请求失败（命令 `{cmdline}`）：{e}"))?;
+        rx.recv_timeout(MODEL_PROBE_TIMEOUT).map_err(|_| {
+            format!(
+                "等待模型探测响应超时或进程提前退出（命令 `{cmdline}`，超时 {}s）",
+                MODEL_PROBE_TIMEOUT.as_secs()
+            )
+        })
+    })();
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
 pub(crate) fn probe_binary_version(binary: &str) -> Detect {
     match crate::agent_provider::agents::probe_version(binary, "--version") {
         Some(version) => Detect::Installed { version },

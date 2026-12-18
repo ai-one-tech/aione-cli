@@ -80,6 +80,7 @@ export const runnerApi = {
   events: (limit = 200) => api<RunnerEvent[]>(`/api/runner/events?limit=${limit}`),
   tasks: (limit = 50) => api<RunnerTask[]>(`/api/runner/tasks?limit=${limit}`),
   task: (id: string) => api<RunnerTaskDetail>(`/api/runner/tasks/${encodeURIComponent(id)}`),
+  start: () => post('/api/runner/start'),
   restart: () => post('/api/runner/restart'),
   pause: () => post('/api/runner/pause'),
   resume: () => post('/api/runner/resume'),

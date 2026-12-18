@@ -1031,7 +1031,9 @@
       "unknown": "未运行"
     },
     "actions": {
-      "restart": "重启",
+      "start": "启动",
+      "startHint": "使用已保存的身份启动 Runner 上报（仅单 worker 模式）",
+      "restart": "重新上报",
       "pause": "停止上报",
       "resume": "恢复上报",
       "edit": "修改配置",

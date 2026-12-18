@@ -175,7 +175,7 @@ impl RunnerControl {
             );
             match command.as_str() {
                 CMD_RESTART => {
-                    self.event("info", "收到重启命令：断开当前连接，重新加载身份并重连");
+                    self.event("info", "收到重新上报命令：断开当前连接，重新加载身份并重连");
                     self.paused.store(false, Ordering::SeqCst);
                     self.bump_interrupt();
                 }

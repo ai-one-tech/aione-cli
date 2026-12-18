@@ -1031,7 +1031,9 @@
       "unknown": "Not running"
     },
     "actions": {
-      "restart": "Restart",
+      "start": "Start",
+      "startHint": "Start the Runner with the saved identity (single-worker mode only)",
+      "restart": "Re-report",
       "pause": "Stop reporting",
       "resume": "Resume reporting",
       "edit": "Edit config",

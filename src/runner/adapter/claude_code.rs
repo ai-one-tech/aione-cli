@@ -5,14 +5,137 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::{
-    probe_binary_version, scan_skills_dir, tool_call_content, truncate_chars, AgentAdapter,
-    AgentEvent, Detect, ExecContext, ModelInfo,
+    probe_binary_version, probe_via_stdio, scan_skills_dir, tool_call_content, truncate_chars,
+    AgentAdapter, AgentEvent, Detect, ExecContext, ModelInfo,
 };
 use crate::runner::protocol::{SkillInfo, SkillScope};
 
 pub struct ClaudeCodeAdapter;
 
 const TOOL_RESULT_MAX_CHARS: usize = 2000;
+
+fn probe_models_via_control_protocol(binary: &str) -> Result<Vec<ModelInfo>, String> {
+    let request = serde_json::json!({
+        "type": "control_request",
+        "request_id": "aione-models",
+        "request": { "subtype": "initialize" }
+    });
+    probe_via_stdio(
+        binary,
+        &[
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+        ],
+        &[request],
+        |value| {
+            if value.get("type").and_then(Value::as_str) != Some("control_response") {
+                return None;
+            }
+            let response = value.get("response")?;
+            if response.get("request_id").and_then(Value::as_str) != Some("aione-models") {
+                return None;
+            }
+            let models = response.get("response")?.get("models")?;
+            Some(parse_claude_models(models))
+        },
+    )
+}
+
+/// 解析 initialize 响应里的 `models`：取 `--model` 可接受的别名（`value`），
+/// 跳过 `default` 这类“跟随默认”的占位项，再按用户环境变量映射成真实模型 ID
+/// （见 [`resolve_alias`]），最后去重（多个别名可能指向同一个真实模型）。
+fn parse_claude_models(models: &Value) -> Vec<ModelInfo> {
+    parse_claude_models_with_env(models, &claude_env())
+}
+
+fn parse_claude_models_with_env(
+    models: &Value,
+    env: &std::collections::HashMap<String, String>,
+) -> Vec<ModelInfo> {
+    let mut seen = std::collections::HashSet::new();
+    models
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("value").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != "default")
+        .map(|alias| resolve_alias(alias, env))
+        .filter(|id| seen.insert(id.clone()))
+        .map(|id| ModelInfo { id })
+        .collect()
+}
+
+/// `~/.claude/settings.json` 的 `env` 段与进程环境变量合并（settings 优先）。
+fn claude_env() -> std::collections::HashMap<String, String> {
+    let mut env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let path = dirs::home_dir()
+        .unwrap_or_default()
+        .join(".claude/settings.json");
+    if let Some(map) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
+        .and_then(|v| v.get("env").and_then(Value::as_object).cloned())
+    {
+        for (k, v) in map {
+            if let Some(v) = v.as_str() {
+                env.insert(k, v.to_string());
+            }
+        }
+    }
+    env
+}
+
+/// 去掉模型 ID 末尾的上下文窗口后缀，如 `claude-sonnet-5-5[1m]` → `claude-sonnet-5-5`。
+fn strip_ctx_suffix(id: &str) -> &str {
+    id.split('[').next().unwrap_or(id).trim()
+}
+
+/// 把 `sonnet` / `opus` / `haiku` 等别名映射成用户实际配置的模型 ID：
+/// 优先 `ANTHROPIC_DEFAULT_<ALIAS>_MODEL_NAME`，其次 `ANTHROPIC_DEFAULT_<ALIAS>_MODEL`
+/// （去掉 `[1m]` 后缀）；都没有则保持别名不变。
+fn resolve_alias(alias: &str, env: &std::collections::HashMap<String, String>) -> String {
+    let base = strip_ctx_suffix(alias);
+    let key = base.to_ascii_uppercase().replace('-', "_");
+    for name in [
+        format!("ANTHROPIC_DEFAULT_{key}_MODEL_NAME"),
+        format!("ANTHROPIC_DEFAULT_{key}_MODEL"),
+    ] {
+        if let Some(v) = env.get(&name).map(|v| strip_ctx_suffix(v)).filter(|v| !v.is_empty()) {
+            return v.to_string();
+        }
+    }
+    alias.to_string()
+}
+
+/// 回退：只读用户在 `~/.claude/settings.json` 里配置的默认模型
+/// （`model` 字段，其次 `env.ANTHROPIC_MODEL`）。
+fn configured_model() -> Vec<ModelInfo> {
+    let path = dirs::home_dir()
+        .unwrap_or_default()
+        .join(".claude/settings.json");
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&content) else {
+        return Vec::new();
+    };
+    let env = claude_env();
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| env.get("ANTHROPIC_MODEL").cloned())
+        .map(|m| resolve_alias(strip_ctx_suffix(&m), &env))
+        .filter(|m| !m.trim().is_empty())
+        .map(|id| vec![ModelInfo { id }])
+        .unwrap_or_default()
+}
 
 impl AgentAdapter for ClaudeCodeAdapter {
     fn id(&self) -> &'static str {
@@ -32,19 +155,17 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     fn list_models(&self) -> Vec<ModelInfo> {
-        // Claude Code 没有"列出模型"的本地命令；只上报用户在 settings.json 里配置的默认模型。
-        let path = dirs::home_dir()
-            .unwrap_or_default()
-            .join(".claude/settings.json");
-        let Ok(content) = std::fs::read_to_string(path) else {
-            return Vec::new();
-        };
-        serde_json::from_str::<Value>(&content)
-            .ok()
-            .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
-            .filter(|m| !m.trim().is_empty())
-            .map(|id| vec![ModelInfo { id }])
-            .unwrap_or_default()
+        // 通过 stream-json 控制协议发一条 `initialize`，响应里的 `models` 即 CLI
+        // 自己解析出的可用模型（含别名 → 真实模型映射），不产生任何模型调用。
+        // 失败时回退为只上报 settings.json 里配置的默认模型。
+        match probe_models_via_control_protocol(self.binary()) {
+            Ok(models) if !models.is_empty() => models,
+            Ok(_) => configured_model(),
+            Err(err) => {
+                eprintln!("[agent_scan] claude-code 模型探测失败，回退读取 settings.json：{err}");
+                configured_model()
+            }
+        }
     }
 
     fn list_skills(&self) -> Vec<SkillInfo> {
@@ -249,6 +370,46 @@ mod tests {
             std::fs::metadata(&skill_md).expect("meta").modified().ok()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_claude_models_skips_default_and_dedups() {
+        let models = serde_json::json!([
+            {"value": "default"},
+            {"value": "opus", "resolvedModel": "x"},
+            {"value": "sonnet"},
+            {"value": "opus"},
+            {"value": " "}
+        ]);
+        let ids: Vec<String> = parse_claude_models_with_env(&models, &Default::default())
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, ["opus", "sonnet"]);
+    }
+
+    #[test]
+    fn resolves_aliases_to_configured_models_and_dedups() {
+        let env: std::collections::HashMap<String, String> = [
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-code/claude-sonnet-5-5[1m]"),
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME", "claude-code/claude-sonnet-5-5"),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-code/claude-sonnet-5-5[1m]"),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-code/claude-opus-4-8[1m]"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let models = serde_json::json!([
+            {"value": "opus"}, {"value": "sonnet"}, {"value": "haiku"}, {"value": "fable"}
+        ]);
+        let ids: Vec<String> = parse_claude_models_with_env(&models, &env)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["claude-code/claude-opus-4-8", "claude-code/claude-sonnet-5-5", "fable"]
+        );
     }
 
     #[test]

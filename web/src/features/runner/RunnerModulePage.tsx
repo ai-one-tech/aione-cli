@@ -1,5 +1,5 @@
 // web/src/features/runner/RunnerModulePage.tsx
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import Loader2 from 'lucide-react/dist/esm/icons/loader-2'
 import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
@@ -11,6 +11,7 @@ import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { Dialog } from '../../components/ui/dialog'
+import { Pagination } from '../../components/ui/pagination'
 import { Input } from '../../components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table'
 import { useI18n } from '../../i18n'
@@ -33,6 +34,8 @@ const stateTone: Record<RunnerState | 'unknown', 'success' | 'running' | 'danger
   paused: 'warning',
   unknown: 'default',
 }
+
+const TASK_PAGE_SIZE = 20
 
 function fmtTime(value?: string | null) {
   if (!value) return '—'
@@ -62,15 +65,15 @@ export function RunnerModulePage() {
 
   const infoQuery = useQuery({ queryKey: keys.info, queryFn: runnerApi.get, refetchInterval: 3000 })
   const eventsQuery = useQuery({ queryKey: keys.events, queryFn: () => runnerApi.events(), refetchInterval: 3000 })
-  const tasksQuery = useQuery({ queryKey: keys.tasks, queryFn: () => runnerApi.tasks(), refetchInterval: 5000 })
+  const tasksQuery = useQuery({ queryKey: keys.tasks, queryFn: () => runnerApi.tasks(200), refetchInterval: 5000 })
 
   const refreshAll = () => qc.invalidateQueries({ queryKey: ['runner'] })
 
   const control = useMutation({
-    mutationFn: (action: 'restart' | 'pause' | 'resume') => runnerApi[action](),
+    mutationFn: (action: 'start' | 'restart' | 'pause' | 'resume') => runnerApi[action](),
     onSuccess: () => {
       pushToast('success', t('runner.actions.ok'))
-      // 命令由 Runner 进程每秒轮询处理，稍等后刷新状态。
+      // 命令由 Runner 进程每秒轮询处理（start 则直接拉起任务），稍等后刷新状态。
       setTimeout(refreshAll, 1500)
     },
     onError: (err) => pushToast('error', err instanceof Error ? err.message : t('runner.actions.failed')),
@@ -82,8 +85,8 @@ export function RunnerModulePage() {
   const busy = control.isPending
 
   return (
-    <section className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <section className="flex min-h-0 flex-1 flex-col gap-4">
+      <div className="flex shrink-0 flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold">{t('runner.title')}</h2>
           <p className="text-xs text-muted-foreground">{t('runner.subtitle')}</p>
@@ -91,39 +94,53 @@ export function RunnerModulePage() {
         {info?.configured && (
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" onClick={refreshAll} title={t('runner.refresh')}>
-              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+              <RefreshCw className="mr-1.5 h-3.5 w-3.5 text-sky-500" />
               {t('runner.refresh')}
             </Button>
             <Button variant="outline" onClick={() => setEditing(true)}>
-              <Pencil className="mr-1.5 h-3.5 w-3.5" />
+              <Pencil className="mr-1.5 h-3.5 w-3.5 text-violet-500" />
               {t('runner.actions.edit')}
             </Button>
-            <Button
-              variant="outline"
-              disabled={busy || !info.alive}
-              title={t('runner.actions.restartHint')}
-              onClick={() => control.mutate('restart')}
-            >
-              <RotateCw className="mr-1.5 h-3.5 w-3.5" />
-              {t('runner.actions.restart')}
-            </Button>
-            {info.paused ? (
+            {!info.alive && (
               <Button
-                disabled={busy || !info.alive}
+                variant="outline"
+                disabled={busy}
+                title={t('runner.actions.startHint')}
+                onClick={() => control.mutate('start')}
+              >
+                <Play className="mr-1.5 h-3.5 w-3.5 text-emerald-500" />
+                {t('runner.actions.start')}
+              </Button>
+            )}
+            {info.alive && !info.paused && (
+              <Button
+                variant="outline"
+                disabled={busy}
+                title={t('runner.actions.restartHint')}
+                onClick={() => control.mutate('restart')}
+              >
+                <RotateCw className="mr-1.5 h-3.5 w-3.5 text-amber-500" />
+                {t('runner.actions.restart')}
+              </Button>
+            )}
+            {info.alive && info.paused && (
+              <Button
+                disabled={busy}
                 title={t('runner.actions.resumeHint')}
                 onClick={() => control.mutate('resume')}
               >
                 <Play className="mr-1.5 h-3.5 w-3.5" />
                 {t('runner.actions.resume')}
               </Button>
-            ) : (
+            )}
+            {info.alive && !info.paused && (
               <Button
                 variant="outline"
-                disabled={busy || !info.alive}
+                disabled={busy}
                 title={t('runner.actions.pauseHint')}
                 onClick={() => control.mutate('pause')}
               >
-                <Pause className="mr-1.5 h-3.5 w-3.5" />
+                <Pause className="mr-1.5 h-3.5 w-3.5 text-rose-500" />
                 {t('runner.actions.pause')}
               </Button>
             )}
@@ -148,7 +165,7 @@ export function RunnerModulePage() {
       )}
 
       {info?.configured && (
-        <div className="flex gap-1 border-b">
+        <div className="flex shrink-0 gap-1 border-b">
           {(
             [
               ['overview', t('runner.tabs.overview')],
@@ -180,7 +197,7 @@ export function RunnerModulePage() {
       )}
 
       {info?.configured && tab === 'overview' && (
-        <div className="grid gap-4 lg:grid-cols-2">
+        <div className="grid min-h-0 gap-4 overflow-auto lg:grid-cols-2">
           <Card className="space-y-3">
             <h3 className="text-sm font-semibold">{t('runner.info.title')}</h3>
             <div className="grid gap-3 sm:grid-cols-2">
@@ -272,12 +289,19 @@ function TasksCard({ tasks, onOpen }: { tasks: RunnerTask[]; onOpen: (id: string
       )
     return <Badge>{t('runner.tasks.reportPending')}</Badge>
   }
+  const [page, setPage] = useState(0)
+  const maxPage = Math.max(0, Math.ceil(tasks.length / TASK_PAGE_SIZE) - 1)
+  useEffect(() => {
+    if (page > maxPage) setPage(maxPage)
+  }, [page, maxPage])
+  const pageTasks = tasks.slice(page * TASK_PAGE_SIZE, (page + 1) * TASK_PAGE_SIZE)
   return (
-    <Card className="space-y-3">
-      <h3 className="text-sm font-semibold">{t('runner.tasks.title')}</h3>
+    <Card className="flex min-h-0 flex-1 flex-col gap-3">
+      <h3 className="shrink-0 text-sm font-semibold">{t('runner.tasks.title')}</h3>
       {tasks.length === 0 ? (
         <p className="text-xs text-muted-foreground">{t('runner.tasks.empty')}</p>
       ) : (
+        <div className="min-h-0 flex-1 overflow-auto">
         <Table>
           <TableHeader>
             <TableRow>
@@ -291,7 +315,7 @@ function TasksCard({ tasks, onOpen }: { tasks: RunnerTask[]; onOpen: (id: string
             </TableRow>
           </TableHeader>
           <TableBody>
-            {tasks.map((task) => (
+            {pageTasks.map((task) => (
               <TableRow key={task.id} className="cursor-pointer" onClick={() => onOpen(task.id)}>
                 <TableCell className="whitespace-nowrap text-xs">{fmtTime(task.started_at)}</TableCell>
                 <TableCell className="text-xs">
@@ -312,7 +336,9 @@ function TasksCard({ tasks, onOpen }: { tasks: RunnerTask[]; onOpen: (id: string
             ))}
           </TableBody>
         </Table>
+        </div>
       )}
+      <Pagination className="shrink-0" page={page} limit={TASK_PAGE_SIZE} total={tasks.length} onPageChange={setPage} />
     </Card>
   )
 }
@@ -322,12 +348,12 @@ function EventsCard({ events }: { events: { id: number; ts: string; level: strin
   const color = (level: string) =>
     level === 'error' ? 'text-rose-400' : level === 'warn' ? 'text-amber-400' : 'text-zinc-300'
   return (
-    <Card className="space-y-3">
-      <div className="flex items-center justify-between">
+    <Card className="flex min-h-0 flex-1 flex-col gap-3">
+      <div className="flex shrink-0 items-center justify-between">
         <h3 className="text-sm font-semibold">{t('runner.events.title')}</h3>
         <span className="text-xs text-muted-foreground">{t('runner.events.count', { n: events.length })}</span>
       </div>
-      <div className="max-h-72 overflow-auto rounded-md bg-black p-3 font-mono text-xs leading-5">
+      <div className="min-h-0 flex-1 overflow-auto rounded-md bg-black p-3 font-mono text-xs leading-5">
         {events.length === 0 ? (
           <span className="text-zinc-500">{t('runner.events.empty')}</span>
         ) : (

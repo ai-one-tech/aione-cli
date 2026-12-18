@@ -5,14 +5,78 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::{
-    probe_binary_version, scan_skills_dir, tool_call_content, truncate_chars, AgentAdapter,
-    AgentEvent, Detect, ExecContext, ModelInfo,
+    probe_binary_version, probe_via_stdio, scan_skills_dir, tool_call_content, truncate_chars,
+    AgentAdapter, AgentEvent, Detect, ExecContext, ModelInfo,
 };
 use crate::runner::protocol::{SkillInfo, SkillScope};
 
 pub struct CodexAdapter;
 
 const OUTPUT_MAX_CHARS: usize = 2000;
+
+const MODEL_LIST_REQUEST_ID: i64 = 2;
+
+fn probe_models_via_app_server(binary: &str) -> Result<Vec<ModelInfo>, String> {
+    let requests = [
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "clientInfo": { "name": "aione-cli", "version": env!("CARGO_PKG_VERSION") } }
+        }),
+        serde_json::json!({ "jsonrpc": "2.0", "method": "initialized" }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": MODEL_LIST_REQUEST_ID, "method": "model/list", "params": {}
+        }),
+    ];
+    probe_via_stdio(binary, &["app-server"], &requests, |value| {
+        if value.get("id").and_then(Value::as_i64) != Some(MODEL_LIST_REQUEST_ID) {
+            return None;
+        }
+        // 命中 id 但带 error 时返回空列表，由调用方回退。
+        Some(parse_codex_models(value.get("result")?))
+    })
+}
+
+/// 解析 `model/list` 的 `result.data`：跳过 `hidden` 项，按 `model`（缺省 `id`）去重。
+fn parse_codex_models(result: &Value) -> Vec<ModelInfo> {
+    let mut seen = std::collections::HashSet::new();
+    result
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.get("hidden").and_then(Value::as_bool) != Some(true))
+        .filter_map(|m| {
+            m.get("model")
+                .or_else(|| m.get("id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .filter(|id| seen.insert(id.to_string()))
+        .map(|id| ModelInfo { id: id.to_string() })
+        .collect()
+}
+
+/// 回退：只读 `~/.codex/config.toml` 顶层的默认模型。
+fn configured_model() -> Vec<ModelInfo> {
+    let path = dirs::home_dir()
+        .unwrap_or_default()
+        .join(".codex/config.toml");
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    content
+        .parse::<toml_edit::DocumentMut>()
+        .ok()
+        .and_then(|doc| {
+            doc.get("model")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+        })
+        .filter(|m| !m.trim().is_empty())
+        .map(|id| vec![ModelInfo { id }])
+        .unwrap_or_default()
+}
 
 impl AgentAdapter for CodexAdapter {
     fn id(&self) -> &'static str {
@@ -28,24 +92,16 @@ impl AgentAdapter for CodexAdapter {
     }
 
     fn list_models(&self) -> Vec<ModelInfo> {
-        // Codex 没有"列出模型"的本地命令；只上报 config.toml 里配置的默认模型。
-        let path = dirs::home_dir()
-            .unwrap_or_default()
-            .join(".codex/config.toml");
-        let Ok(content) = std::fs::read_to_string(path) else {
-            return Vec::new();
-        };
-        content
-            .parse::<toml_edit::DocumentMut>()
-            .ok()
-            .and_then(|doc| {
-                doc.get("model")
-                    .and_then(|m| m.as_str())
-                    .map(str::to_string)
-            })
-            .filter(|m| !m.trim().is_empty())
-            .map(|id| vec![ModelInfo { id }])
-            .unwrap_or_default()
+        // `codex app-server` 的 JSON-RPC `model/list` 返回 codex 自己（含自定义
+        // provider、鉴权）解析出的可用模型。失败时回退为只上报 config.toml 里的默认模型。
+        match probe_models_via_app_server(self.binary()) {
+            Ok(models) if !models.is_empty() => models,
+            Ok(_) => configured_model(),
+            Err(err) => {
+                eprintln!("[agent_scan] codex 模型探测失败，回退读取 config.toml：{err}");
+                configured_model()
+            }
+        }
     }
 
     fn list_skills(&self) -> Vec<SkillInfo> {
@@ -167,6 +223,21 @@ fn parse_item(value: &Value, started: bool, line: &str) -> Vec<AgentEvent> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_codex_models_skips_hidden_and_dedups() {
+        let result = serde_json::json!({"data": [
+            {"id": "a", "model": "gpt-a", "hidden": false},
+            {"id": "b", "model": "gpt-b", "hidden": true},
+            {"id": "c"},
+            {"id": "x", "model": "gpt-a"}
+        ]});
+        let ids: Vec<String> = parse_codex_models(&result)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, ["gpt-a", "c"]);
+    }
+
     use super::*;
 
     // 样例取自本机 codex-cli 0.172.0 的真实 `exec --json` 输出（精简）。

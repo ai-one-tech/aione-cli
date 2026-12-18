@@ -2087,7 +2087,7 @@ export function App() {
           </div>
         </header>
 
-        <div className="mx-auto w-full max-w-7xl flex-1 space-y-4 px-4 pb-5 pt-7">
+        <div className={`mx-auto w-full max-w-7xl flex-1 px-4 pb-5 pt-7 ${currentModule === 'runner' ? 'flex min-h-0 flex-col overflow-hidden' : 'space-y-4'}`}>
           {currentModule === 'actions' && (
           <ActionsModulePage
             searchQuery={searchQuery}
