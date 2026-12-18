@@ -36,11 +36,17 @@ pub const FS_LIST_REQUEST: &str = "FsListRequest";
 /// Runner → 服务端：目录列举结果。
 pub const FS_LIST_RESPONSE: &str = "FsListResponse";
 
+/// 服务端 → Runner：准备/清理流水线应用的代码目录。
+pub const PREPARE_CODE_REQUEST: &str = "PrepareCodeRequest";
+/// Runner → 服务端：代码目录准备/清理结果。
+pub const PREPARE_CODE_RESPONSE: &str = "PrepareCodeResponse";
+
 /// 能力标识：与服务端 `runners/protocol.rs` 的 `CAP_*` 保持一致。
 pub const CAP_LOG_STREAM: &str = "log_stream";
 pub const CAP_TASK_CANCEL: &str = "task_cancel";
 pub const CAP_WORK_DIR: &str = "work_dir";
 pub const CAP_FS_LIST: &str = "fs_list";
+pub const CAP_PREPARE_CODE: &str = "prepare_code";
 /// 单条 `AgentExecutionLog` 消息的最大分片数 / 单分片最大字节数（与服务端一致）。
 pub const MAX_LOG_CHUNKS_PER_MESSAGE: usize = 20;
 pub const MAX_LOG_CHUNK_BYTES: usize = 16 * 1024;
@@ -153,6 +159,47 @@ pub struct FsListResponsePayload {
     #[serde(default)]
     pub truncated: bool,
     #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `PrepareCodeRequest` 中的单个应用（与服务端字段一致）。凭证不下发，使用本机已有的 git 访问方式。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrepareCodeApp {
+    pub app_id: String,
+    pub app_name: String,
+    pub base_dir: String,
+    pub repository_url: String,
+    pub branch: String,
+    #[serde(default)]
+    pub worktree_dir: Option<String>,
+}
+
+/// `PrepareCodeRequest` 载荷：`action` 为 `prepare` 或 `cleanup`，`mode` 为 `shared` 或 `worktree`。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrepareCodeRequestPayload {
+    pub request_id: String,
+    pub action: String,
+    pub mode: String,
+    pub node_id: String,
+    pub apps: Vec<PrepareCodeApp>,
+}
+
+/// 单个应用的准备结果；失败时 `error` 非空（含仓库、分支、目录与环节）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PrepareCodeAppResult {
+    pub app_id: String,
+    pub dir: Option<String>,
+    pub sync: Option<String>,
+    pub notice: Option<String>,
+    pub temp_branch: Option<String>,
+    pub error: Option<String>,
+}
+
+/// `PrepareCodeResponse` 载荷。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PrepareCodeResponsePayload {
+    pub request_id: String,
+    pub apps: Vec<PrepareCodeAppResult>,
     pub error: Option<String>,
 }
 

@@ -22,11 +22,12 @@ use crate::db::Database;
 
 use super::protocol::{
     AgentExecutionLogAckPayload, AgentTaskCancelPayload, AgentTaskDispatchPayload,
-    FsListRequestPayload, ModelTestDispatchPayload, RunnerAgentScanPayload, RunnerEnvelope,
-    RunnerHeartbeatPayload, RunnerRegisterPayload, ACK, AGENT_SCAN_RESULT, HEARTBEAT,
-    MODEL_TEST_DISPATCH, NACK, PING, PONG, REGISTER, REGISTER_ACK, REGISTER_NACK,
-    SCAN_AGENTS_REQUEST,
+    FsListRequestPayload, ModelTestDispatchPayload, PrepareCodeRequestPayload,
+    RunnerAgentScanPayload, RunnerEnvelope, RunnerHeartbeatPayload, RunnerRegisterPayload, ACK,
+    AGENT_SCAN_RESULT, HEARTBEAT, MODEL_TEST_DISPATCH, NACK, PING, PONG, REGISTER, REGISTER_ACK,
+    REGISTER_NACK, SCAN_AGENTS_REQUEST,
 };
+use super::control::{RunnerControl, STATE_CONNECTING, STATE_OFFLINE, STATE_ONLINE, STATE_PAUSED};
 use super::{
     agent_scan, cli_invoker::CliInvoker, model_test_executor::ModelTestExecutor, signature,
     sysinfo_collector, task_executor::TaskExecutor, HEARTBEAT_INTERVAL,
@@ -105,32 +106,99 @@ pub async fn run(
     workspace_id: String,
     server_url: String,
     install_token: Option<String>,
+    force_rebind: bool,
 ) -> anyhow::Result<()> {
+    if force_rebind {
+        if let Some(old_workspace_id) =
+            super::identity::rebind_workspace_if_mismatch(&paths, &workspace_id)
+                .context("runner force rebind failed")?
+        {
+            tracing::warn!(
+                old_workspace_id = %old_workspace_id,
+                new_workspace_id = %workspace_id,
+                "--runner-force-rebind: cleared local runner identity bound to another workspace; registering as a new runner"
+            );
+        }
+    }
     super::identity::precheck_workspace(&paths, &workspace_id)
         .context("runner workspace precheck failed")?;
     let mut identity = super::identity::load_or_init_identity(&paths, &workspace_id, &server_url)
         .context("loading runner identity")?;
 
     let http_client = reqwest::Client::new();
-    let ws_endpoint = ws_url(&server_url)?;
-    // 公网 IP 在进程生命周期内基本不变，只在启动时探测一次并缓存在内存里，
-    // 避免每次 Register/Heartbeat（每 15s 一次）都重新请求公网回显服务。
-    let public_ip = sysinfo_collector::probe_public_ip(&http_client).await;
-    tracing::info!(public_ip = ?public_ip, "probed public ip once at startup");
     // cli_invoker 的历史落库指向与主程序相同的 sqlite 文件（WAL 模式下多个
     // Database/连接池实例访问同一文件是项目已验证的安全模式，见
     // docs/superpowers/specs/2026-10-09-cli-invoker-design.md）。
     let cli_db = Database::open(&paths.database).context("opening runner cli_invoker database")?;
+    let control = RunnerControl::new(cli_db.clone());
+    control.spawn_command_poller();
     let cli_invoker = CliInvoker::new(cli_db);
     cli_invoker.cleanup_old_history();
+    control.event("info", format!("Runner 启动，服务器：{server_url}"));
+
+    // 公网 IP 在进程生命周期内基本不变，只在启动时探测一次并缓存在内存里，
+    // 避免每次 Register/Heartbeat（每 15s 一次）都重新请求公网回显服务。
+    let public_ip = sysinfo_collector::probe_public_ip(&http_client).await;
+    tracing::info!(public_ip = ?public_ip, "probed public ip once at startup");
+
     // 任务执行器跨 WS 重连共享：本地 execution_id 状态与待重传结果保存在
     // 进程内存中，只有 Runner 进程本身重启才会丢失（已接受的已知局限）。
-    let task_executor = TaskExecutor::new(http_client.clone(), &server_url, cli_invoker.clone());
-    let model_test_executor = ModelTestExecutor::new(http_client.clone(), &server_url, cli_invoker);
+    // 执行器持有 server_url（结果回传用），UI 修改服务器地址后在下方重建。
+    let mut executor_server_url = identity.server_url.clone();
+    let mut task_executor =
+        TaskExecutor::new(http_client.clone(), &executor_server_url, cli_invoker.clone());
+    let mut model_test_executor =
+        ModelTestExecutor::new(http_client.clone(), &executor_server_url, cli_invoker.clone());
     let mut backoff = INITIAL_BACKOFF;
     let mut token_fallback = TokenFallback::new(install_token, identity.runner_id.is_some());
+    let mut first_round = true;
 
     loop {
+        if control.is_paused() {
+            control.update(|s| s.state = STATE_PAUSED.to_string());
+            control.wait_resumed().await;
+            backoff = INITIAL_BACKOFF;
+        }
+        // 每轮重连前从配置文件重新加载身份：UI 修改 worker_id / token / 服务器
+        // 地址后，通过 restart 命令触发重连即可生效。
+        if !first_round {
+            match reload_identity(&paths, &workspace_id) {
+                Ok(reloaded) => identity = reloaded,
+                Err(error) => {
+                    tracing::warn!(%error, "reloading runner identity failed; keeping previous one");
+                }
+            }
+        }
+        first_round = false;
+        if identity.server_url != executor_server_url {
+            executor_server_url = identity.server_url.clone();
+            task_executor =
+                TaskExecutor::new(http_client.clone(), &executor_server_url, cli_invoker.clone());
+            model_test_executor = ModelTestExecutor::new(
+                http_client.clone(),
+                &executor_server_url,
+                cli_invoker.clone(),
+            );
+            control.event("info", format!("服务器地址已变更为 {executor_server_url}"));
+        }
+        let ws_endpoint = match ws_url(&identity.server_url) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                control.update(|s| {
+                    s.state = STATE_OFFLINE.to_string();
+                    s.last_error = Some(error.to_string());
+                });
+                control.event("error", error.to_string());
+                tokio::time::sleep(MAX_BACKOFF).await;
+                continue;
+            }
+        };
+        control.update(|s| {
+            s.state = STATE_CONNECTING.to_string();
+            s.server_url = identity.server_url.clone();
+            s.ws_endpoint = ws_endpoint.clone();
+        });
+
         let connected_at = std::time::Instant::now();
         let mut attempt_token = token_fallback.token_for_attempt();
         let used_token = attempt_token.is_some();
@@ -142,16 +210,32 @@ pub async fn run(
             &task_executor,
             &model_test_executor,
             &mut attempt_token,
+            &control,
         )
         .await;
         let rejected = matches!(&result, Err(e) if e.downcast_ref::<RegisterRejected>().is_some());
         let retry_with_token =
             token_fallback.on_attempt_finished(used_token, attempt_token.is_none(), rejected);
+        let mut interrupted = false;
         match result {
-            Ok(()) => {
+            Ok(end) => {
                 tracing::info!(
                     connection_alive_secs = connected_at.elapsed().as_secs(),
                     "runner connection closed cleanly; reconnecting"
+                );
+                interrupted = end == ConnectionEnd::Interrupted;
+                control.update(|s| {
+                    s.state = STATE_OFFLINE.to_string();
+                    s.connected_at = None;
+                    s.reconnect_count += 1;
+                });
+                control.event(
+                    "info",
+                    if interrupted {
+                        "连接已按控制命令断开"
+                    } else {
+                        "连接被服务端关闭，准备重连"
+                    },
                 );
                 backoff = INITIAL_BACKOFF;
             }
@@ -161,7 +245,18 @@ pub async fn run(
                     connection_alive_secs = connected_at.elapsed().as_secs(),
                     "runner connection failed; retrying with backoff"
                 );
+                control.update(|s| {
+                    s.state = STATE_OFFLINE.to_string();
+                    s.connected_at = None;
+                    s.reconnect_count += 1;
+                    s.last_error = Some(format!("{error:#}"));
+                });
+                control.event("error", format!("连接失败：{error:#}"));
             }
+        }
+        if interrupted {
+            // restart / pause / resume：不退避，立刻进入下一轮（暂停由循环顶部处理）。
+            continue;
         }
         if retry_with_token {
             tracing::warn!("signature register rejected; retrying with the provided install token");
@@ -174,6 +269,32 @@ pub async fn run(
         tokio::time::sleep(backoff).await;
         backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
     }
+}
+
+/// 一次连接的结束原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionEnd {
+    /// 服务端关闭连接。
+    Closed,
+    /// 被 restart / pause / resume 控制命令打断。
+    Interrupted,
+}
+
+/// 从配置文件重新读取 Runner 身份（不会用启动参数覆盖 UI 的修改）。
+fn reload_identity(paths: &Paths, workspace_id: &str) -> anyhow::Result<RunnerIdentity> {
+    let (_, config) = crate::config::load_config(Some(paths.config.clone()))
+        .context("reloading aione-cli config")?;
+    let runner = config
+        .runner
+        .ok_or_else(|| anyhow!("runner identity missing from config"))?;
+    if runner.workspace_id != workspace_id {
+        bail!(
+            "runner workspace changed in config ({} -> {})",
+            workspace_id,
+            runner.workspace_id
+        );
+    }
+    Ok(runner)
 }
 
 fn ws_url(server_url: &str) -> anyhow::Result<String> {
@@ -211,7 +332,10 @@ async fn run_single_connection(
     task_executor: &TaskExecutor,
     model_test_executor: &ModelTestExecutor,
     install_token: &mut Option<String>,
-) -> anyhow::Result<()> {
+    control: &RunnerControl,
+) -> anyhow::Result<ConnectionEnd> {
+    // 先订阅打断信号：建连/握手期间到达的 restart / pause 也会在主循环里被立刻处理。
+    let mut interrupt_rx = control.subscribe_interrupt();
     // 建连在本任务中异步进行，本地系统信息采集可并行完成（公网 IP 已在
     // 启动时探测一次并缓存，这里直接复用，不再重复请求）。
     let connect_task = tokio::spawn(connect_websocket(ws_endpoint.to_string()));
@@ -280,6 +404,12 @@ async fn run_single_connection(
         .await;
     *install_token = None;
     tracing::info!(runner_id = %runner_id, msg_id = %register_msg_id, "runner registered");
+    control.update(|s| {
+        s.state = STATE_ONLINE.to_string();
+        s.connected_at = Some(chrono::Utc::now().to_rfc3339());
+        s.last_error = None;
+    });
+    control.event("info", format!("注册成功，worker_id = {runner_id}"));
 
     // ---- 主循环：心跳 + 下行指令 + 后台扫描结果回传 ----
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Message>();
@@ -287,6 +417,7 @@ async fn run_single_connection(
     task_executor.set_outbound(outbound_tx.clone()).await;
     tracing::info!("registration complete; triggering initial agent scan");
     spawn_scan(outbound_tx.clone(), identity.clone());
+    control.update(|s| s.last_scan_at = Some(chrono::Utc::now().to_rfc3339()));
 
     let mut heartbeat_timer = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat_timer.tick().await; // 首个 tick 立即触发，跳过避免重复首帧心跳
@@ -300,6 +431,16 @@ async fn run_single_connection(
                     .send(Message::Text(envelope.to_json()?))
                     .await
                     .context("sending Heartbeat envelope")?;
+                control.update(|s| {
+                    s.last_heartbeat_at = Some(chrono::Utc::now().to_rfc3339());
+                    s.heartbeat_count += 1;
+                });
+            }
+            changed = interrupt_rx.changed() => {
+                if changed.is_ok() {
+                    let _ = ws_write.send(Message::Close(None)).await;
+                }
+                return Ok(ConnectionEnd::Interrupted);
             }
             outbound = outbound_rx.recv() => {
                 match outbound {
@@ -319,6 +460,7 @@ async fn run_single_connection(
                             task_executor,
                             model_test_executor,
                             &mut ws_write,
+                            control,
                         )
                         .await?;
                     }
@@ -326,7 +468,7 @@ async fn run_single_connection(
                         let _ = ws_write.send(Message::Pong(bytes)).await;
                     }
                     Some(Ok(Message::Close(_))) | None => {
-                        return Ok(());
+                        return Ok(ConnectionEnd::Closed);
                     }
                     Some(Ok(_)) => {}
                     Some(Err(error)) => return Err(anyhow!(error)),
@@ -343,6 +485,7 @@ async fn handle_incoming(
     task_executor: &TaskExecutor,
     model_test_executor: &ModelTestExecutor,
     ws_write: &mut (impl SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
+    control: &RunnerControl,
 ) -> anyhow::Result<()> {
     let Ok(envelope) = RunnerEnvelope::from_json(text) else {
         tracing::warn!(
@@ -366,6 +509,8 @@ async fn handle_incoming(
         }
         SCAN_AGENTS_REQUEST => {
             tracing::info!(msg_id = %envelope.msg_id, "received scan agents request");
+            control.event("info", "收到服务端的智能体扫描请求");
+            control.update(|s| s.last_scan_at = Some(chrono::Utc::now().to_rfc3339()));
             spawn_scan(outbound_tx.clone(), identity.clone());
         }
         super::protocol::AGENT_TASK_DISPATCH => {
@@ -379,6 +524,13 @@ async fn handle_incoming(
                         execution_id = %payload.execution_id,
                         cli_provider = %payload.cli_provider,
                         "received agent task dispatch"
+                    );
+                    control.event(
+                        "info",
+                        format!(
+                            "收到智能体任务下发：execution_id={} provider={}",
+                            payload.execution_id, payload.cli_provider
+                        ),
                     );
                     task_executor.handle_dispatch(payload)
                 }
@@ -398,6 +550,10 @@ async fn handle_incoming(
             {
                 Some(Ok(payload)) => {
                     tracing::info!(execution_id = %payload.execution_id, "received agent task cancel");
+                    control.event(
+                        "warn",
+                        format!("收到任务取消：execution_id={}", payload.execution_id),
+                    );
                     task_executor.handle_cancel(payload)
                 }
                 _ => {
@@ -414,6 +570,20 @@ async fn handle_incoming(
                 Some(Ok(payload)) => spawn_fs_list(outbound_tx.clone(), identity.clone(), payload),
                 _ => {
                     tracing::warn!(msg_id = %envelope.msg_id, "FsListRequest payload missing or invalid");
+                }
+            }
+        }
+        super::protocol::PREPARE_CODE_REQUEST => {
+            match envelope
+                .payload
+                .as_ref()
+                .map(|value| serde_json::from_value::<PrepareCodeRequestPayload>(value.clone()))
+            {
+                Some(Ok(payload)) => {
+                    spawn_prepare_code(outbound_tx.clone(), identity.clone(), payload)
+                }
+                _ => {
+                    tracing::warn!(msg_id = %envelope.msg_id, "PrepareCodeRequest payload missing or invalid");
                 }
             }
         }
@@ -442,6 +612,13 @@ async fn handle_incoming(
                         model_id = %payload.model_id,
                         "received model test dispatch"
                     );
+                    control.event(
+                        "info",
+                        format!(
+                            "收到模型测试下发：test_id={} provider={} model={}",
+                            payload.test_id, payload.cli_provider, payload.model_id
+                        ),
+                    );
                     model_test_executor.handle_dispatch(payload)
                 }
                 _ => {
@@ -456,10 +633,27 @@ async fn handle_incoming(
             tracing::debug!(ref_msg_id = ?envelope.ref_msg_id, "server acknowledged a message");
         }
         NACK => {
-            tracing::warn!(
+            // NACK 意味着对应上报（如扫描结果）未被服务端接受，需要显著提示。
+            let error_code = envelope
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("error_code"))
+                .and_then(|v| v.as_i64());
+            let error_message = envelope
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("error_message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            tracing::error!(
                 ref_msg_id = ?envelope.ref_msg_id,
-                payload = ?envelope.payload,
-                "server rejected a message"
+                error_code = ?error_code,
+                error_message,
+                "server rejected a runner message (e.g. AgentScanResult not persisted); server-side data was NOT updated"
+            );
+            control.event(
+                "error",
+                format!("服务端拒绝了一条上报消息：{error_message}（code={error_code:?}）"),
             );
         }
         other => {
@@ -497,6 +691,7 @@ fn spawn_scan(outbound_tx: mpsc::UnboundedSender<Message>, identity: RunnerIdent
         };
 
         let agent_count = payload.agents.len();
+        let installed_count = payload.agents.iter().filter(|a| a.installed).count();
         let Ok(payload_value) = serde_json::to_value(&payload) else {
             tracing::warn!("failed to serialize agent scan payload; dropping scan result");
             return;
@@ -505,11 +700,59 @@ fn spawn_scan(outbound_tx: mpsc::UnboundedSender<Message>, identity: RunnerIdent
         sign_envelope(&mut envelope, &secret);
         match envelope.to_json() {
             Ok(json) => {
-                tracing::info!(agent_count, "agent scan completed; reporting result");
+                tracing::info!(
+                    agent_count,
+                    installed_count,
+                    "agent scan completed; reporting result"
+                );
                 let _ = outbound_tx.send(Message::Text(json));
             }
             Err(error) => {
                 tracing::warn!(%error, "failed to serialize agent scan envelope to json");
+            }
+        }
+    });
+}
+
+/// 异步处理一次代码目录准备/清理：git 操作阻塞，放进 `spawn_blocking`，结果签名后发回服务端。
+fn spawn_prepare_code(
+    outbound_tx: mpsc::UnboundedSender<Message>,
+    identity: RunnerIdentity,
+    request: PrepareCodeRequestPayload,
+) {
+    tokio::spawn(async move {
+        let Some(secret) = identity.runner_secret.clone() else {
+            return;
+        };
+        let request_id = request.request_id.clone();
+        let response = match tokio::task::spawn_blocking(move || {
+            super::prepare_code::handle_request(&request)
+        })
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(%error, "prepare code task panicked");
+                super::protocol::PrepareCodeResponsePayload {
+                    request_id,
+                    apps: Vec::new(),
+                    error: Some(format!("Runner 准备代码目录时内部出错：{error}")),
+                }
+            }
+        };
+        let Ok(payload_value) = serde_json::to_value(&response) else {
+            tracing::warn!("failed to serialize prepare code response; dropping");
+            return;
+        };
+        let mut envelope =
+            RunnerEnvelope::new(super::protocol::PREPARE_CODE_RESPONSE, Some(payload_value));
+        sign_envelope(&mut envelope, &secret);
+        match envelope.to_json() {
+            Ok(json) => {
+                let _ = outbound_tx.send(Message::Text(json));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to serialize prepare code envelope to json");
             }
         }
     });
@@ -590,6 +833,7 @@ fn build_register_envelope(
             super::protocol::CAP_TASK_CANCEL.to_string(),
             super::protocol::CAP_WORK_DIR.to_string(),
             super::protocol::CAP_FS_LIST.to_string(),
+            super::protocol::CAP_PREPARE_CODE.to_string(),
         ]),
     };
     let mut envelope = RunnerEnvelope::new(

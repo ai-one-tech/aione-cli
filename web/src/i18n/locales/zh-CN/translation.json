@@ -354,7 +354,8 @@
     "skillsHint": "查看 aione-cli 提供的 Skills 安装与使用示例",
     "refresh": "刷新",
     "refreshHint": "强制刷新网页",
-    "serverVersion": "服务端版本 {version}"
+    "serverVersion": "服务端版本 {version}",
+    "runner": "Runner"
   },
   "auth": {
     "token": "认证令牌",
@@ -1013,6 +1014,111 @@
     "banner": {
       "notRoot": "aione 当前不是 root 启动（uid={uid}），凭据功能不可用。请用 root 重启 aione serve。",
       "notRootHint": "在该状态下调用 Action 时，将以 aione 自身的用户身份执行，无法切换到凭据里的用户。"
+    }
+  },
+  "runner": {
+    "menuLabel": "Runner",
+    "title": "Runner",
+    "subtitle": "本机作为 Runner 连接 monihub 的运行状态、注册信息、上报内容与任务日志。",
+    "refresh": "刷新",
+    "notConfigured": "本机尚未启用 Runner。使用 --runner-workspace-id / --runner-server-url / --runner-token 参数启动服务后，这里会显示 Runner 信息。",
+    "notAlive": "Runner 进程未在运行（状态快照已过期），以下为最后一次记录的状态。",
+    "state": {
+      "connecting": "连接中",
+      "online": "在线",
+      "offline": "离线",
+      "paused": "已停止上报",
+      "unknown": "未运行"
+    },
+    "actions": {
+      "restart": "重启",
+      "pause": "停止上报",
+      "resume": "恢复上报",
+      "edit": "修改配置",
+      "restartHint": "断开并按最新配置重连（不重启进程）",
+      "pauseHint": "断开连接并暂停重连，不再向服务端上报",
+      "resumeHint": "重新连接并恢复上报",
+      "ok": "命令已下发",
+      "failed": "操作失败"
+    },
+    "info": {
+      "title": "基本信息",
+      "workerId": "worker_id",
+      "machineId": "机器 ID",
+      "workspaceId": "工作空间 ID",
+      "serverUrl": "服务器地址",
+      "wsEndpoint": "WebSocket 地址",
+      "token": "token（runner_secret）",
+      "tokenUnset": "未设置",
+      "version": "Runner 版本",
+      "pid": "进程 PID",
+      "startedAt": "启动时间",
+      "none": "—"
+    },
+    "status": {
+      "title": "连接与上报状态",
+      "state": "当前状态",
+      "connectedAt": "本次连接时间",
+      "lastHeartbeat": "最近心跳",
+      "heartbeatCount": "心跳次数",
+      "heartbeatInterval": "心跳间隔",
+      "lastScan": "最近一次扫描上报",
+      "reconnectCount": "重连次数",
+      "lastError": "最近错误",
+      "seconds": "{n} 秒"
+    },
+    "report": {
+      "title": "上报信息（Register / Heartbeat 内容）",
+      "computerName": "计算机名",
+      "os": "操作系统",
+      "mac": "MAC 地址",
+      "internalIps": "内网 IP",
+      "cpu": "CPU",
+      "memory": "内存"
+    },
+    "events": {
+      "title": "运行事件",
+      "empty": "暂无事件",
+      "count": "共 {n} 条"
+    },
+    "tasks": {
+      "title": "任务执行日志",
+      "empty": "暂无任务执行记录",
+      "purpose": "类型",
+      "provider": "智能体",
+      "model": "模型",
+      "status": "状态",
+      "duration": "耗时",
+      "startedAt": "开始时间",
+      "report": "回传",
+      "correlation": "任务 ID",
+      "detail": "任务详情",
+      "stdout": "标准输出（尾部）",
+      "stderr": "标准错误（尾部）",
+      "error": "错误信息",
+      "args": "调用参数",
+      "agent_task": "智能体任务",
+      "model_test": "模型测试",
+      "reportPending": "待回传",
+      "reportAccepted": "已回传",
+      "reportFailed": "回传失败"
+    },
+    "edit": {
+      "title": "修改 Runner 配置",
+      "workerId": "worker_id",
+      "token": "token（runner_secret）",
+      "tokenPlaceholder": "留空表示不修改",
+      "serverUrl": "服务器地址（monihub）",
+      "hint": "保存后会写入 config.yaml 并自动重连，新配置立即生效。注意：若服务启动参数中带有 --runner-server-url，进程重启后将以启动参数为准。",
+      "save": "保存并重连",
+      "cancel": "取消",
+      "saved": "配置已保存，正在重连"
+    },
+    "tabs": {
+      "overview": "概览",
+      "report": "上报信息",
+      "tasks": "任务日志",
+      "events": "运行事件"
     }
   }
 }

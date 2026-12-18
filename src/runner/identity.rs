@@ -55,6 +55,29 @@ pub fn precheck_workspace(paths: &Paths, requested_workspace_id: &str) -> anyhow
     Ok(())
 }
 
+/// 强制重绑：本地已有 `runner` 身份且 `workspace_id` 与请求的不一致时，
+/// 清除该身份（下一步 [`load_or_init_identity`] 会生成新的 `machine_id`
+/// 并重新注册），返回被清除的旧 `workspace_id`；其余情况（无记录 / 一致）
+/// 不做任何修改并返回 `None`，因此该参数可以长期保留在启动命令里。
+pub fn rebind_workspace_if_mismatch(
+    paths: &Paths,
+    requested_workspace_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let Some(mut config) = read_config_if_exists(paths)? else {
+        return Ok(None);
+    };
+    let Some(runner) = config.runner.as_ref() else {
+        return Ok(None);
+    };
+    if runner.workspace_id == requested_workspace_id {
+        return Ok(None);
+    }
+    let old_workspace_id = runner.workspace_id.clone();
+    config.runner = None;
+    write_config(paths, &config)?;
+    Ok(Some(old_workspace_id))
+}
+
 /// 加载（或首次生成）本机的 Runner 身份。
 ///
 /// 调用前应已经通过 [`precheck_workspace`]。不存在 `runner` 记录时生成新
@@ -204,6 +227,31 @@ mod tests {
 
         let reload = load_or_init_identity(&paths, "ws-2", "https://monihub.example.com");
         assert!(reload.is_err());
+    }
+
+    #[test]
+    fn force_rebind_clears_identity_only_on_workspace_mismatch() {
+        let _guard = TEST_GUARD.lock().unwrap();
+        let (_dir, paths) = temp_paths();
+        // 无配置 / 同 workspace：不改动
+        assert_eq!(rebind_workspace_if_mismatch(&paths, "ws-1").unwrap(), None);
+        let first = load_or_init_identity(&paths, "ws-1", "https://monihub.example.com")
+            .expect("first init");
+        assert_eq!(rebind_workspace_if_mismatch(&paths, "ws-1").unwrap(), None);
+        let same = load_or_init_identity(&paths, "ws-1", "https://monihub.example.com").unwrap();
+        assert_eq!(first.machine_id, same.machine_id);
+
+        // 不同 workspace：清除旧身份，随后可用新 workspace 生成新身份
+        assert_eq!(
+            rebind_workspace_if_mismatch(&paths, "ws-2")
+                .unwrap()
+                .as_deref(),
+            Some("ws-1")
+        );
+        assert!(precheck_workspace(&paths, "ws-2").is_ok());
+        let rebound = load_or_init_identity(&paths, "ws-2", "https://monihub.example.com").unwrap();
+        assert_eq!(rebound.workspace_id, "ws-2");
+        assert_ne!(rebound.machine_id, first.machine_id);
     }
 
     #[test]

@@ -435,6 +435,31 @@ create index if not exists idx_cli_invocations_correlation
     on cli_invocations(correlation_id);
 create index if not exists idx_cli_invocations_created
     on cli_invocations(created_at desc);
+-- ----------------------------------------------------------------------------
+-- Runner 控制面（跨进程桥接）
+-- ----------------------------------------------------------------------------
+-- Runner 客户端只在 master 进程里运行，而 HTTP 可能由多个 worker 子进程提供，
+-- 内存状态无法共享，所以 Runner 页面所需的状态 / 控制命令 / 事件日志都走 sqlite。
+-- runner_state：单行（id=1），Runner 当前状态快照（JSON）。
+create table if not exists runner_state (
+    id         integer primary key check (id = 1),
+    data       text not null,
+    updated_at text not null
+);
+-- runner_commands：HTTP 进程写入控制命令（restart/pause/resume），master 轮询消费。
+create table if not exists runner_commands (
+    id         integer primary key autoincrement,
+    command    text not null,
+    created_at text not null,
+    handled_at text
+);
+-- runner_events：Runner 运行事件日志（连接/注册/心跳失败/任务下发等），保留最近若干条。
+create table if not exists runner_events (
+    id      integer primary key autoincrement,
+    ts      text not null,
+    level   text not null,
+    message text not null
+);
 "#;
 
 /// Build the SQLite connection pool. WAL is enabled per-connection

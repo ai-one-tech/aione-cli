@@ -76,7 +76,49 @@ fn extract_mcp_servers(agent_id: &str) -> Vec<McpsServerInfo> {
             ConfigFormat::Toml => extract_mcp_from_toml(&content, &mut out),
         }
     }
+    // claude-code 的用户级 / 项目级 MCP 不在 settings.json，而是在 `~/.claude.json`。
+    if agent_id == "claude-code" {
+        if let Some(path) = dirs::home_dir().map(|h| h.join(".claude.json")) {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                let cwd = std::env::current_dir().ok();
+                extract_claude_json_mcps(&content, cwd.as_deref(), &mut out);
+            }
+        }
+    }
+    // 同名只保留先出现的（全局优先），与服务端 (provider_id, name) 唯一约束一致。
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|m| seen.insert(m.name.clone()));
     out
+}
+
+/// 解析 `~/.claude.json`：顶层 `mcpServers`（用户级）+ 当前工作目录对应
+/// `projects.<cwd>.mcpServers`（项目级），与 skills 的全局 + cwd 口径一致。
+fn extract_claude_json_mcps(
+    content: &str,
+    cwd: Option<&std::path::Path>,
+    out: &mut Vec<McpsServerInfo>,
+) {
+    extract_mcp_from_json(content, out);
+    let Some(cwd) = cwd.and_then(|c| c.to_str()) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+        return;
+    };
+    let Some(servers) = value
+        .get("projects")
+        .and_then(|p| p.get(cwd))
+        .and_then(|p| p.get("mcpServers"))
+        .and_then(|v| v.as_object())
+    else {
+        return;
+    };
+    for (name, config) in servers {
+        out.push(McpsServerInfo {
+            name: name.clone(),
+            config: config.clone(),
+        });
+    }
 }
 
 fn extract_mcp_from_json(content: &str, out: &mut Vec<McpsServerInfo>) {
@@ -174,6 +216,15 @@ mod tests {
         extract_mcp_from_json(json, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].name, "filesystem");
+    }
+
+    #[test]
+    fn extracts_claude_json_user_and_project_mcps() {
+        let json = r#"{"mcpServers":{"a":{}},"projects":{"/x":{"mcpServers":{"b":{}}},"/y":{"mcpServers":{"c":{}}}}}"#;
+        let mut out = Vec::new();
+        extract_claude_json_mcps(json, Some(std::path::Path::new("/x")), &mut out);
+        let names: Vec<_> = out.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import type { ActivePanel, TermGridLink } from '../types'
 
-export type AppModule = 'actions' | 'pm2' | 'termGrid' | 'probe' | 'agentProvider'
+export type AppModule = 'actions' | 'pm2' | 'termGrid' | 'probe' | 'agentProvider' | 'runner'
 
 export type ProbeSubPage = 'console-logs'
 
@@ -9,6 +9,7 @@ export function moduleForActivePanel(panel: ActivePanel): AppModule {
   if (panel === 'pm2') return 'pm2'
   if (panel === 'probe') return 'probe'
   if (panel === 'agent-provider') return 'agentProvider'
+  if (panel === 'runner') return 'runner'
   return 'termGrid'
 }
 

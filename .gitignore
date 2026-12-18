@@ -2,7 +2,7 @@
 /target/
 
 # Web dependencies and build output
-/web/node_modules/
+node_modules
 /web/dist/
 
 # TypeScript incremental build cache

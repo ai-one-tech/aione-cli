@@ -14,17 +14,23 @@
 //! - [`task_executor`]：智能体任务执行（AgentTaskDispatch → cli_invoker → HTTP 结果回传）。
 //! - [`model_test_executor`]：模型可用性测试（ModelTestDispatch → cli_invoker → HTTP 结果回传）。
 //! - [`fs_list`]：目录浏览（FsListRequest → FsListResponse，只读、仅目录）。
+//! - [`prepare_code`]：流水线代码目录准备（PrepareCodeRequest → PrepareCodeResponse，切分支、拉取、worktree）。
+//! - [`control`]：控制面（状态快照 / 事件日志 / restart·pause·resume 命令，经 sqlite 跨进程桥接）。
+//! - [`api`]：Runner 管理页面的 HTTP 接口（`/api/runner/*`）。
 //! - [`client`]：WebSocket 客户端本体（连接、握手、心跳、下行指令分发）。
 //! - [`upgrade`]：`aione-cli runner upgrade` 子命令的自更新流程。
 
 pub mod adapter;
 pub mod agent_scan;
 pub mod cli_invoker;
+pub mod api;
 pub mod client;
+pub mod control;
 pub mod exec_log;
 pub mod fs_list;
 pub mod identity;
 pub mod model_test_executor;
+pub mod prepare_code;
 pub mod process_runner;
 pub mod protocol;
 pub mod signature;

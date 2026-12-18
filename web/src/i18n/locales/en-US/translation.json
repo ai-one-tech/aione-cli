@@ -354,7 +354,8 @@
     "skillsHint": "Open the Skills install & usage guide for aione-cli",
     "refresh": "Refresh",
     "refreshHint": "Force refresh the page",
-    "serverVersion": "Server version {version}"
+    "serverVersion": "Server version {version}",
+    "runner": "Runner"
   },
   "auth": {
     "token": "Auth token",
@@ -1013,6 +1014,111 @@
     "banner": {
       "notRoot": "aione is not running as root (uid={uid}); credentials are unavailable. Restart `aione serve` as root.",
       "notRootHint": "While in this state, Actions run as the aione service user and cannot switch to a credential."
+    }
+  },
+  "runner": {
+    "menuLabel": "Runner",
+    "title": "Runner",
+    "subtitle": "Status, registration, reported info and task logs of this machine acting as a monihub Runner.",
+    "refresh": "Refresh",
+    "notConfigured": "Runner is not enabled on this machine. Start the service with --runner-workspace-id / --runner-server-url / --runner-token to see Runner info here.",
+    "notAlive": "The Runner process is not running (status snapshot is stale). Showing the last recorded state.",
+    "state": {
+      "connecting": "Connecting",
+      "online": "Online",
+      "offline": "Offline",
+      "paused": "Reporting stopped",
+      "unknown": "Not running"
+    },
+    "actions": {
+      "restart": "Restart",
+      "pause": "Stop reporting",
+      "resume": "Resume reporting",
+      "edit": "Edit config",
+      "restartHint": "Disconnect and reconnect with the latest config (process is not restarted)",
+      "pauseHint": "Disconnect and stop reconnecting; nothing is reported to the server",
+      "resumeHint": "Reconnect and resume reporting",
+      "ok": "Command sent",
+      "failed": "Operation failed"
+    },
+    "info": {
+      "title": "Basics",
+      "workerId": "worker_id",
+      "machineId": "Machine ID",
+      "workspaceId": "Workspace ID",
+      "serverUrl": "Server URL",
+      "wsEndpoint": "WebSocket endpoint",
+      "token": "token (runner_secret)",
+      "tokenUnset": "Not set",
+      "version": "Runner version",
+      "pid": "Process PID",
+      "startedAt": "Started at",
+      "none": "—"
+    },
+    "status": {
+      "title": "Connection & reporting",
+      "state": "State",
+      "connectedAt": "Connected at",
+      "lastHeartbeat": "Last heartbeat",
+      "heartbeatCount": "Heartbeats sent",
+      "heartbeatInterval": "Heartbeat interval",
+      "lastScan": "Last scan report",
+      "reconnectCount": "Reconnects",
+      "lastError": "Last error",
+      "seconds": "{n}s"
+    },
+    "report": {
+      "title": "Reported info (Register / Heartbeat payload)",
+      "computerName": "Computer name",
+      "os": "OS",
+      "mac": "MAC addresses",
+      "internalIps": "Internal IPs",
+      "cpu": "CPU",
+      "memory": "Memory"
+    },
+    "events": {
+      "title": "Runner events",
+      "empty": "No events yet",
+      "count": "{n} total"
+    },
+    "tasks": {
+      "title": "Task execution log",
+      "empty": "No task executions yet",
+      "purpose": "Type",
+      "provider": "Agent",
+      "model": "Model",
+      "status": "Status",
+      "duration": "Duration",
+      "startedAt": "Started at",
+      "report": "Reported",
+      "correlation": "Task ID",
+      "detail": "Task detail",
+      "stdout": "stdout (tail)",
+      "stderr": "stderr (tail)",
+      "error": "Error",
+      "args": "Arguments",
+      "agent_task": "Agent task",
+      "model_test": "Model test",
+      "reportPending": "Pending",
+      "reportAccepted": "Reported",
+      "reportFailed": "Report failed"
+    },
+    "edit": {
+      "title": "Edit Runner config",
+      "workerId": "worker_id",
+      "token": "token (runner_secret)",
+      "tokenPlaceholder": "Leave empty to keep unchanged",
+      "serverUrl": "Server URL (monihub)",
+      "hint": "Saved to config.yaml and the Runner reconnects automatically. Note: if the service was started with --runner-server-url, the startup argument wins after a process restart.",
+      "save": "Save & reconnect",
+      "cancel": "Cancel",
+      "saved": "Config saved, reconnecting"
+    },
+    "tabs": {
+      "overview": "Overview",
+      "report": "Reported info",
+      "tasks": "Task log",
+      "events": "Events"
     }
   }
 }

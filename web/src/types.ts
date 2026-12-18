@@ -24,6 +24,7 @@ export type ActivePanel =
   | 'pm2'
   | 'probe'
   | 'agent-provider'
+  | 'runner'
   | `term-grid:${string}`
 export type ToastTone = 'success' | 'error'
 

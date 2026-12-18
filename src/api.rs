@@ -565,6 +565,7 @@ pub fn router(state: AppState) -> Router {
             put(update_intranet_tunnel).delete(delete_intranet_tunnel),
         )
         .merge(crate::agent_provider::api::router())
+        .merge(crate::runner::api::router())
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let cors = CorsLayer::new()

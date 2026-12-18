@@ -20,6 +20,7 @@ import { ActionHistoryDialog } from './features/actions/ActionHistoryDialog'
 import { ActionLogsDialog } from './features/actions/ActionLogsDialog'
 import { ActionViewDialog } from './features/actions/ActionViewDialog'
 import { ActionsModulePage } from './features/actions/ActionsModulePage'
+import { RunnerModulePage } from './features/runner/RunnerModulePage'
 import { AgentProviderModulePage } from './features/agent-provider/AgentProviderModulePage'
 import { DeleteActionDialog } from './features/actions/DeleteActionDialog'
 import { DeletePm2Dialog } from './features/pm2/DeletePm2Dialog'
@@ -113,6 +114,7 @@ function savedActivePanel(): ActivePanel {
     saved === 'pm2' ||
     saved === 'probe' ||
     saved === 'agent-provider' ||
+    saved === 'runner' ||
     saved?.startsWith('term-grid:')
   )
     return saved as ActivePanel
@@ -1019,7 +1021,7 @@ export function App() {
         ? pm2Query.isLoading
         : activePanel === 'probe'
           ? probeEventsQuery.isLoading
-          : activePanel === 'agent-provider'
+          : activePanel === 'agent-provider' || activePanel === 'runner'
             ? false
             : termGridLinksQuery.isLoading || termGridActionsQuery.isLoading
     if (panelContentIsLoading) return
@@ -1989,9 +1991,9 @@ export function App() {
           className="sticky top-0 z-20 border-b bg-background"
         >
           <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-3 px-2">
-            <div className="flex-shrink-0">
+            <div className="flex-shrink-0 my-3">
               <div className="flex items-center gap-2">
-                <p className="text-sm font-medium text-primary">Aione CLI</p>
+                <p className="text-xl font-medium text-primary">Aione CLI</p>
                 {authQuery.data?.version && (
                   <Badge
                     tone="default"
@@ -2004,7 +2006,6 @@ export function App() {
                   </Badge>
                 )}
               </div>
-              <h1 className="text-2xl font-semibold tracking-tight">{t('app.controlCenter')}</h1>
             </div>
           <TabsList className="flex-1 justify-center">
             <TabsTrigger active={currentModule === 'actions'} onClick={() => selectPanel('actions')}>
@@ -2024,6 +2025,9 @@ export function App() {
             </TabsTrigger>
             <TabsTrigger active={currentModule === 'probe'} onClick={() => selectPanel('probe')}>
               {t('app.probe')}
+            </TabsTrigger>
+            <TabsTrigger active={currentModule === 'runner'} onClick={() => selectPanel('runner')}>
+              {t('app.runner')}
             </TabsTrigger>
           </TabsList>
           <div className="flex items-center gap-2">
@@ -2208,6 +2212,7 @@ export function App() {
         )}
 
         {currentModule === 'agentProvider' && <AgentProviderModulePage />}
+        {currentModule === 'runner' && <RunnerModulePage />}
 
         {currentModule === 'termGrid' && (
           <TermGridModulePage

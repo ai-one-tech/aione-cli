@@ -55,6 +55,10 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 SkillScope::Project,
             ));
         }
+        // 全局与项目目录可能存在同名技能；按名称去重，保留先出现的（全局优先），
+        // 避免服务端 (provider_id, name) 唯一索引冲突导致整份扫描结果被拒收。
+        let mut seen = std::collections::HashSet::new();
+        skills.retain(|skill| seen.insert(skill.name.clone()));
         skills
     }
 

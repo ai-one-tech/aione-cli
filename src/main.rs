@@ -92,6 +92,13 @@ enum Commands {
         /// 重连不需要传（忽略多余的 token）。
         #[arg(long)]
         runner_token: Option<String>,
+        /// 强制使用本次传入的 `--runner-workspace-id`：本机已绑定到其他
+        /// workspace 时，清除本地旧的 Runner 身份（machine_id / runner_id /
+        /// runner_secret）并以新身份重新注册，而不是报错退出。已绑定到同一
+        /// workspace 时无任何影响（身份保持不变）。旧 workspace 中对应的
+        /// Runner 记录不会被删除，会变成离线。
+        #[arg(long)]
+        runner_force_rebind: bool,
     },
     /// Install and enable the local service for the current operating system.
     Install {
@@ -226,6 +233,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
             runner_workspace_id,
             runner_server_url,
             runner_token,
+            runner_force_rebind,
         } => {
             serve(
                 host,
@@ -237,6 +245,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                 runner_workspace_id,
                 runner_server_url,
                 runner_token,
+                runner_force_rebind,
             )
             .await?;
         }
@@ -338,6 +347,7 @@ async fn serve(
     runner_workspace_id: Option<String>,
     runner_server_url: Option<String>,
     runner_token: Option<String>,
+    runner_force_rebind: bool,
 ) -> anyhow::Result<()> {
     config::ensure_home_layout(config.as_deref()).context("initializing ~/.aione-cli")?;
     if let Some(env_path) = service::load_synced_environment()? {
@@ -377,8 +387,14 @@ async fn serve(
             let runner_paths = config::Paths::resolve(config.clone(), database.clone())?;
             let token = runner_token.clone();
             tokio::spawn(async move {
-                if let Err(err) =
-                    runner::client::run(runner_paths, workspace_id, server_url, token).await
+                if let Err(err) = runner::client::run(
+                    runner_paths,
+                    workspace_id,
+                    server_url,
+                    token,
+                    runner_force_rebind,
+                )
+                .await
                 {
                     tracing::error!(error = %err, "runner client exited with error");
                 }
