@@ -20,6 +20,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::config::{Paths, RunnerIdentity};
 use crate::db::Database;
 
+use super::control::{RunnerControl, STATE_CONNECTING, STATE_OFFLINE, STATE_ONLINE, STATE_PAUSED};
 use super::protocol::{
     AgentExecutionLogAckPayload, AgentTaskCancelPayload, AgentTaskDispatchPayload,
     FsListRequestPayload, ModelTestDispatchPayload, PrepareCodeRequestPayload,
@@ -27,7 +28,6 @@ use super::protocol::{
     AGENT_SCAN_RESULT, HEARTBEAT, MODEL_TEST_DISPATCH, NACK, PING, PONG, REGISTER, REGISTER_ACK,
     REGISTER_NACK, SCAN_AGENTS_REQUEST,
 };
-use super::control::{RunnerControl, STATE_CONNECTING, STATE_OFFLINE, STATE_ONLINE, STATE_PAUSED};
 use super::{
     agent_scan, cli_invoker::CliInvoker, model_test_executor::ModelTestExecutor, signature,
     sysinfo_collector, task_executor::TaskExecutor, HEARTBEAT_INTERVAL,
@@ -145,10 +145,16 @@ pub async fn run(
     // 进程内存中，只有 Runner 进程本身重启才会丢失（已接受的已知局限）。
     // 执行器持有 server_url（结果回传用），UI 修改服务器地址后在下方重建。
     let mut executor_server_url = identity.server_url.clone();
-    let mut task_executor =
-        TaskExecutor::new(http_client.clone(), &executor_server_url, cli_invoker.clone());
-    let mut model_test_executor =
-        ModelTestExecutor::new(http_client.clone(), &executor_server_url, cli_invoker.clone());
+    let mut task_executor = TaskExecutor::new(
+        http_client.clone(),
+        &executor_server_url,
+        cli_invoker.clone(),
+    );
+    let mut model_test_executor = ModelTestExecutor::new(
+        http_client.clone(),
+        &executor_server_url,
+        cli_invoker.clone(),
+    );
     let mut backoff = INITIAL_BACKOFF;
     let mut token_fallback = TokenFallback::new(install_token, identity.runner_id.is_some());
     let mut first_round = true;
@@ -172,8 +178,11 @@ pub async fn run(
         first_round = false;
         if identity.server_url != executor_server_url {
             executor_server_url = identity.server_url.clone();
-            task_executor =
-                TaskExecutor::new(http_client.clone(), &executor_server_url, cli_invoker.clone());
+            task_executor = TaskExecutor::new(
+                http_client.clone(),
+                &executor_server_url,
+                cli_invoker.clone(),
+            );
             model_test_executor = ModelTestExecutor::new(
                 http_client.clone(),
                 &executor_server_url,
@@ -209,6 +218,7 @@ pub async fn run(
             public_ip.as_deref(),
             &task_executor,
             &model_test_executor,
+            &cli_invoker,
             &mut attempt_token,
             &control,
         )
@@ -331,6 +341,7 @@ async fn run_single_connection(
     public_ip: Option<&str>,
     task_executor: &TaskExecutor,
     model_test_executor: &ModelTestExecutor,
+    cli_invoker: &CliInvoker,
     install_token: &mut Option<String>,
     control: &RunnerControl,
 ) -> anyhow::Result<ConnectionEnd> {
@@ -421,6 +432,11 @@ async fn run_single_connection(
 
     let mut heartbeat_timer = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat_timer.tick().await; // 首个 tick 立即触发，跳过避免重复首帧心跳
+                                  // git 状态扫描器：每个连接一份，监控清单由服务端经 GitWatchSet 下发。
+    let git_scanner =
+        std::sync::Arc::new(tokio::sync::Mutex::new(super::git_report::GitScanner::new()));
+    let mut git_scan_timer = tokio::time::interval(super::git_report::GIT_SCAN_INTERVAL);
+    git_scan_timer.tick().await;
 
     loop {
         tokio::select! {
@@ -435,6 +451,9 @@ async fn run_single_connection(
                     s.last_heartbeat_at = Some(chrono::Utc::now().to_rfc3339());
                     s.heartbeat_count += 1;
                 });
+            }
+            _ = git_scan_timer.tick() => {
+                spawn_git_scan(outbound_tx.clone(), identity.clone(), git_scanner.clone());
             }
             changed = interrupt_rx.changed() => {
                 if changed.is_ok() {
@@ -459,6 +478,8 @@ async fn run_single_connection(
                             &outbound_tx,
                             task_executor,
                             model_test_executor,
+                            cli_invoker,
+                            &git_scanner,
                             &mut ws_write,
                             control,
                         )
@@ -484,6 +505,8 @@ async fn handle_incoming(
     outbound_tx: &mpsc::UnboundedSender<Message>,
     task_executor: &TaskExecutor,
     model_test_executor: &ModelTestExecutor,
+    cli_invoker: &CliInvoker,
+    git_scanner: &GitScannerHandle,
     ws_write: &mut (impl SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
     control: &RunnerControl,
 ) -> anyhow::Result<()> {
@@ -584,6 +607,50 @@ async fn handle_incoming(
                 }
                 _ => {
                     tracing::warn!(msg_id = %envelope.msg_id, "PrepareCodeRequest payload missing or invalid");
+                }
+            }
+        }
+        super::protocol::GIT_WATCH_SET => {
+            match envelope.payload.as_ref().map(|value| {
+                serde_json::from_value::<super::protocol::GitWatchSetPayload>(value.clone())
+            }) {
+                Some(Ok(payload)) => {
+                    git_scanner.lock().await.set_watch(payload.items);
+                    spawn_git_scan(outbound_tx.clone(), identity.clone(), git_scanner.clone());
+                }
+                _ => {
+                    tracing::warn!(msg_id = %envelope.msg_id, "GitWatchSet payload missing or invalid");
+                }
+            }
+        }
+        super::protocol::GIT_REFRESH_REQUEST => {
+            match envelope.payload.as_ref().map(|value| {
+                serde_json::from_value::<super::protocol::GitRefreshRequestPayload>(value.clone())
+            }) {
+                Some(Ok(payload)) => spawn_git_refresh(
+                    outbound_tx.clone(),
+                    identity.clone(),
+                    git_scanner.clone(),
+                    payload,
+                ),
+                _ => {
+                    tracing::warn!(msg_id = %envelope.msg_id, "GitRefreshRequest payload missing or invalid");
+                }
+            }
+        }
+        super::protocol::GIT_OP_REQUEST => {
+            match envelope.payload.as_ref().map(|value| {
+                serde_json::from_value::<super::protocol::GitOpRequestPayload>(value.clone())
+            }) {
+                Some(Ok(payload)) => spawn_git_op(
+                    outbound_tx.clone(),
+                    identity.clone(),
+                    git_scanner.clone(),
+                    cli_invoker.clone(),
+                    payload,
+                ),
+                _ => {
+                    tracing::warn!(msg_id = %envelope.msg_id, "GitOpRequest payload missing or invalid");
                 }
             }
         }
@@ -758,6 +825,133 @@ fn spawn_prepare_code(
     });
 }
 
+type GitScannerHandle = std::sync::Arc<tokio::sync::Mutex<super::git_report::GitScanner>>;
+
+/// 签名并发送一条 Runner → 服务端消息；序列化失败只记日志。
+fn send_signed<T: serde::Serialize>(
+    outbound_tx: &mpsc::UnboundedSender<Message>,
+    identity: &RunnerIdentity,
+    msg_type: &str,
+    payload: &T,
+) {
+    let Some(secret) = identity.runner_secret.as_deref() else {
+        return;
+    };
+    let Ok(value) = serde_json::to_value(payload) else {
+        tracing::warn!(msg_type, "failed to serialize git payload; dropping");
+        return;
+    };
+    let mut envelope = RunnerEnvelope::new(msg_type, Some(value));
+    sign_envelope(&mut envelope, secret);
+    match envelope.to_json() {
+        Ok(json) => {
+            let _ = outbound_tx.send(Message::Text(json));
+        }
+        Err(error) => tracing::warn!(%error, msg_type, "failed to serialize git envelope"),
+    }
+}
+
+/// 本地扫描 git 状态，有变化才上报（不联网）。
+fn spawn_git_scan(
+    outbound_tx: mpsc::UnboundedSender<Message>,
+    identity: RunnerIdentity,
+    scanner: GitScannerHandle,
+) {
+    tokio::spawn(async move {
+        let changed = scanner.lock().await.scan_changed().await;
+        if !changed.is_empty() {
+            send_signed(
+                &outbound_tx,
+                &identity,
+                super::protocol::GIT_STATUS_REPORT,
+                &super::protocol::GitStatusReportPayload { items: changed },
+            );
+        }
+    });
+}
+
+/// 手动刷新：逐项 fetch 后重算状态，结果经响应回传。
+fn spawn_git_refresh(
+    outbound_tx: mpsc::UnboundedSender<Message>,
+    identity: RunnerIdentity,
+    scanner: GitScannerHandle,
+    request: super::protocol::GitRefreshRequestPayload,
+) {
+    tokio::spawn(async move {
+        let items = scanner.lock().await.refresh(&request.items).await;
+        send_signed(
+            &outbound_tx,
+            &identity,
+            super::protocol::GIT_REFRESH_RESPONSE,
+            &super::protocol::GitRefreshResponsePayload {
+                request_id: request.request_id,
+                items,
+                error: None,
+            },
+        );
+    });
+}
+
+/// git 写操作：pull / push / commit；commit 先生成信息再提交。结束后回传最新状态。
+fn spawn_git_op(
+    outbound_tx: mpsc::UnboundedSender<Message>,
+    identity: RunnerIdentity,
+    scanner: GitScannerHandle,
+    invoker: CliInvoker,
+    request: super::protocol::GitOpRequestPayload,
+) {
+    tokio::spawn(async move {
+        let dir = std::path::PathBuf::from(&request.dir);
+        let result: Result<Option<String>, String> = match request.op.as_str() {
+            "pull" => super::git_report::run_pull(&dir).await.map(Some),
+            "push" => super::git_report::run_push(&dir).await.map(Some),
+            "commit" => run_commit_flow(&invoker, &dir, request.author.as_ref()).await,
+            other => Err(format!(
+                "不支持的 git 操作 {other:?}，允许：pull、push、commit"
+            )),
+        };
+        let status = scanner
+            .lock()
+            .await
+            .status_after_op(&request.app_id, &request.dir)
+            .await;
+        let (ok, output, error) = match result {
+            Ok(output) => (true, output, None),
+            Err(message) => (false, None, Some(message)),
+        };
+        send_signed(
+            &outbound_tx,
+            &identity,
+            super::protocol::GIT_OP_RESPONSE,
+            &super::protocol::GitOpResponsePayload {
+                request_id: request.request_id,
+                app_id: request.app_id,
+                ok,
+                output,
+                error,
+                status: Some(status),
+            },
+        );
+    });
+}
+
+async fn run_commit_flow(
+    invoker: &CliInvoker,
+    dir: &std::path::Path,
+    author: Option<&super::protocol::GitAuthor>,
+) -> Result<Option<String>, String> {
+    let author =
+        author.ok_or_else(|| format!("提交失败：缺少提交人信息（目录 {}）", dir.display()))?;
+    if !super::git_report::has_changes(dir).await? {
+        return Err(format!("没有可提交的改动：{}", dir.display()));
+    }
+    let diff = super::git_report::collect_diff_for_message(dir).await?;
+    let raw = super::commit_message::generate_commit_message(invoker, dir, &diff).await?;
+    let message = super::git_report::build_commit_message(&raw, author)?;
+    super::git_report::run_commit(dir, &message, author).await?;
+    Ok(Some(message))
+}
+
 /// 异步处理一次目录浏览：阻塞的文件系统读取放进 `spawn_blocking`，结果签名后经主循环发回。
 fn spawn_fs_list(
     outbound_tx: mpsc::UnboundedSender<Message>,
@@ -834,6 +1028,7 @@ fn build_register_envelope(
             super::protocol::CAP_WORK_DIR.to_string(),
             super::protocol::CAP_FS_LIST.to_string(),
             super::protocol::CAP_PREPARE_CODE.to_string(),
+            super::protocol::CAP_GIT.to_string(),
         ]),
     };
     let mut envelope = RunnerEnvelope::new(

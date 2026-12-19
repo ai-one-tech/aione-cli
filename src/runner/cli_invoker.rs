@@ -53,7 +53,9 @@ pub const CLI_REGISTRY: &[CliSpec] = &[
         id: "codex",
         aliases: &[],
         binary: "codex",
-        base_args: &["exec"],
+        // 模型测试不指定 cwd，继承 Runner 进程目录，未必是受信 git 仓库，
+        // 缺该参数时 codex 会直接拒绝执行。
+        base_args: &["exec", "--skip-git-repo-check"],
         model_flag: Some("--model"),
     },
     CliSpec {
@@ -543,7 +545,7 @@ async fn run_process(
         InvocationStatus::Failed => Some(format!(
             "CLI 子进程未成功退出（{}）；stderr：{}",
             output.exit_detail,
-            tail_chars(&output.stderr, 200)
+            summarize_failure_output(&output.stderr, &output.stdout)
         )),
         _ => None,
     };
@@ -559,6 +561,41 @@ async fn run_process(
         // invoke()/invoke_agent() 拿到返回值后统一写回真实 id。
         invocation_id: String::new(),
     }
+}
+
+/// 失败摘要最多保留的错误行数与总字符数。
+const SUMMARY_MAX_LINES: usize = 3;
+const SUMMARY_MAX_CHARS: usize = 600;
+
+/// 从 stderr/stdout 提取失败原因。CLI（如 codex）常在真正的错误之后还打
+/// 遥测 WARN/DEBUG 日志，只截末尾会把根因挤掉，所以优先取错误行：
+/// 1. 以 `ERROR` 开头的行（CLI 自己的最终报错，如 `ERROR: Scene 不存在…`）；
+/// 2. 其次是带 ` ERROR ` 级别的日志行；
+/// 3. 都没有则回退为 stderr 末尾 200 字符。
+fn summarize_failure_output(stderr: &str, stdout: &str) -> String {
+    for text in [stderr, stdout] {
+        let mut picked: Vec<&str> = Vec::new();
+        for pass in 0..2 {
+            for line in text.lines().map(str::trim) {
+                let hit = if pass == 0 {
+                    line.starts_with("ERROR")
+                } else {
+                    line.contains(" ERROR ")
+                };
+                if hit && !picked.contains(&line) {
+                    picked.push(line);
+                }
+            }
+            if !picked.is_empty() {
+                break;
+            }
+        }
+        if !picked.is_empty() {
+            let start = picked.len().saturating_sub(SUMMARY_MAX_LINES);
+            return tail_chars(&picked[start..].join(" | "), SUMMARY_MAX_CHARS);
+        }
+    }
+    tail_chars(stderr, 200)
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> String {
@@ -654,4 +691,28 @@ fn update_invocation_report_status(
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod summarize_tests {
+    use super::summarize_failure_output;
+
+    #[test]
+    fn prefers_cli_error_line_over_trailing_telemetry_warn() {
+        let stderr = "ERROR: Scene 不存在或没有生效版本\n2026 DEBUG reqwest::connect: x\n2026 WARN codex_analytics::client: failed to send events\n";
+        assert_eq!(
+            summarize_failure_output(stderr, ""),
+            "ERROR: Scene 不存在或没有生效版本"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_level_error_then_tail() {
+        let with_level = "2026 INFO a\n2026-12-19T08:02:53Z ERROR rmcp::x: boom\n2026 WARN b\n";
+        assert!(summarize_failure_output(with_level, "").contains("boom"));
+        assert_eq!(
+            summarize_failure_output("plain failure", ""),
+            "plain failure"
+        );
+    }
 }

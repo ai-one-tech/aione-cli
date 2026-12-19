@@ -41,12 +41,24 @@ pub const PREPARE_CODE_REQUEST: &str = "PrepareCodeRequest";
 /// Runner → 服务端：代码目录准备/清理结果。
 pub const PREPARE_CODE_RESPONSE: &str = "PrepareCodeResponse";
 
+/// 服务端 → Runner：全量下发需要监控 git 状态的应用目录。
+pub const GIT_WATCH_SET: &str = "GitWatchSet";
+/// Runner → 服务端：上报有变化的应用 git 状态（仅本地状态，不联网）。
+pub const GIT_STATUS_REPORT: &str = "GitStatusReport";
+/// 服务端 ↔ Runner：手动刷新（先 fetch 再重算状态）。
+pub const GIT_REFRESH_REQUEST: &str = "GitRefreshRequest";
+pub const GIT_REFRESH_RESPONSE: &str = "GitRefreshResponse";
+/// 服务端 ↔ Runner：git 写操作（pull / push / commit）。
+pub const GIT_OP_REQUEST: &str = "GitOpRequest";
+pub const GIT_OP_RESPONSE: &str = "GitOpResponse";
+
 /// 能力标识：与服务端 `runners/protocol.rs` 的 `CAP_*` 保持一致。
 pub const CAP_LOG_STREAM: &str = "log_stream";
 pub const CAP_TASK_CANCEL: &str = "task_cancel";
 pub const CAP_WORK_DIR: &str = "work_dir";
 pub const CAP_FS_LIST: &str = "fs_list";
 pub const CAP_PREPARE_CODE: &str = "prepare_code";
+pub const CAP_GIT: &str = "git";
 /// 单条 `AgentExecutionLog` 消息的最大分片数 / 单分片最大字节数（与服务端一致）。
 pub const MAX_LOG_CHUNKS_PER_MESSAGE: usize = 20;
 pub const MAX_LOG_CHUNK_BYTES: usize = 16 * 1024;
@@ -397,4 +409,92 @@ mod tests {
         assert_eq!(parsed.msg_type, REGISTER);
         assert_eq!(parsed.payload.unwrap()["machine_id"], "m-1");
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitWatchItem {
+    pub app_id: String,
+    pub dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GitWatchSetPayload {
+    #[serde(default)]
+    pub items: Vec<GitWatchItem>,
+}
+
+/// 单个应用目录的 git 状态；`ok=false` 时 `error` 含完整目录与原因。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct GitAppStatus {
+    pub app_id: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub detached: bool,
+    #[serde(default)]
+    pub upstream: Option<String>,
+    #[serde(default)]
+    pub ahead: Option<u32>,
+    #[serde(default)]
+    pub behind: Option<u32>,
+    #[serde(default)]
+    pub dirty_count: u32,
+    #[serde(default)]
+    pub operation: Option<String>,
+    #[serde(default)]
+    pub fetched_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GitStatusReportPayload {
+    pub items: Vec<GitAppStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitRefreshRequestPayload {
+    pub request_id: String,
+    #[serde(default)]
+    pub items: Vec<GitWatchItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitRefreshResponsePayload {
+    pub request_id: String,
+    #[serde(default)]
+    pub items: Vec<GitAppStatus>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitAuthor {
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitOpRequestPayload {
+    pub request_id: String,
+    pub app_id: String,
+    pub dir: String,
+    /// `pull` / `push` / `commit`
+    pub op: String,
+    #[serde(default)]
+    pub author: Option<GitAuthor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitOpResponsePayload {
+    pub request_id: String,
+    pub app_id: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub status: Option<GitAppStatus>,
 }

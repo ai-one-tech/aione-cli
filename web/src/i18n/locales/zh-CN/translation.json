@@ -1103,7 +1103,15 @@
       "model_test": "模型测试",
       "reportPending": "待回传",
       "reportAccepted": "已回传",
-      "reportFailed": "回传失败"
+      "reportFailed": "回传失败",
+      "searchPlaceholder": "搜索模型 / 任务 ID / 错误信息",
+      "refresh": "刷新",
+      "resetFilters": "重置筛选",
+      "noMatch": "没有符合筛选条件的任务",
+      "allPurposes": "全部类型",
+      "allProviders": "全部智能体",
+      "allStatuses": "全部状态",
+      "allReports": "全部回传"
     },
     "edit": {
       "title": "修改 Runner 配置",

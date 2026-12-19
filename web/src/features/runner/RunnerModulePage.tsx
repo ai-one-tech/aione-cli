@@ -1,11 +1,12 @@
 // web/src/features/runner/RunnerModulePage.tsx
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import Loader2 from 'lucide-react/dist/esm/icons/loader-2'
 import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw'
 import Pencil from 'lucide-react/dist/esm/icons/pencil'
 import Pause from 'lucide-react/dist/esm/icons/pause'
 import Play from 'lucide-react/dist/esm/icons/play'
+import RotateCcw from 'lucide-react/dist/esm/icons/rotate-ccw'
 import RotateCw from 'lucide-react/dist/esm/icons/rotate-cw'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -268,7 +269,12 @@ export function RunnerModulePage() {
           </Card>
       )}
 
-      {info?.configured && tab === 'tasks' && <TasksCard tasks={tasksQuery.data ?? []} onOpen={setTaskId} />}
+      {info?.configured && tab === 'tasks' && <TasksCard
+          tasks={tasksQuery.data ?? []}
+          refreshing={tasksQuery.isFetching}
+          onRefresh={() => void tasksQuery.refetch()}
+          onOpen={setTaskId}
+        />}
       {info?.configured && tab === 'events' && <EventsCard events={eventsQuery.data ?? []} />}
 
       <EditDialog open={editing} info={info} onClose={() => setEditing(false)} onSaved={refreshAll} />
@@ -277,8 +283,30 @@ export function RunnerModulePage() {
   )
 }
 
-function TasksCard({ tasks, onOpen }: { tasks: RunnerTask[]; onOpen: (id: string) => void }) {
+const SELECT_CLASS =
+  'flex h-9 rounded-md border border-input bg-background px-3 py-2 text-xs text-foreground ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2'
+
+function TasksCard({
+  tasks,
+  refreshing,
+  onRefresh,
+  onOpen,
+}: {
+  tasks: RunnerTask[]
+  refreshing: boolean
+  onRefresh: () => void
+  onOpen: (id: string) => void
+}) {
   const { t } = useI18n()
+  const [keyword, setKeyword] = useState('')
+  const [purposeFilter, setPurposeFilter] = useState('all')
+  const [providerFilter, setProviderFilter] = useState('all')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [reportFilter, setReportFilter] = useState('all')
+  const purposeLabel = (purpose: string) =>
+    purpose === 'agent_task' || purpose === 'model_test' ? t(`runner.tasks.${purpose}`) : purpose
+  const reportKey = (task: RunnerTask) =>
+    task.report_status === 'accepted' || task.report_status === 'failed' ? task.report_status : 'pending'
   const reportLabel = (task: RunnerTask) => {
     if (task.report_status === 'accepted') return <Badge tone="success">{t('runner.tasks.reportAccepted')}</Badge>
     if (task.report_status === 'failed')
@@ -289,17 +317,108 @@ function TasksCard({ tasks, onOpen }: { tasks: RunnerTask[]; onOpen: (id: string
       )
     return <Badge>{t('runner.tasks.reportPending')}</Badge>
   }
+  const options = useMemo(() => {
+    const uniq = (pick: (task: RunnerTask) => string) =>
+      Array.from(new Set(tasks.map(pick).filter(Boolean))).sort()
+    return {
+      purposes: uniq((task) => task.purpose),
+      providers: uniq((task) => task.provider),
+      statuses: uniq((task) => task.status),
+    }
+  }, [tasks])
+  const filtered = useMemo(() => {
+    const kw = keyword.trim().toLowerCase()
+    return tasks.filter((task) => {
+      if (purposeFilter !== 'all' && task.purpose !== purposeFilter) return false
+      if (providerFilter !== 'all' && task.provider !== providerFilter) return false
+      if (statusFilter !== 'all' && task.status !== statusFilter) return false
+      if (reportFilter !== 'all' && reportKey(task) !== reportFilter) return false
+      if (kw) {
+        const haystack = [task.model_id, task.id, task.correlation_id, task.error_message]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+        if (!haystack.includes(kw)) return false
+      }
+      return true
+    })
+  }, [tasks, keyword, purposeFilter, providerFilter, statusFilter, reportFilter])
+  const filterActive =
+    keyword !== '' ||
+    purposeFilter !== 'all' ||
+    providerFilter !== 'all' ||
+    statusFilter !== 'all' ||
+    reportFilter !== 'all'
+  const resetFilters = () => {
+    setKeyword('')
+    setPurposeFilter('all')
+    setProviderFilter('all')
+    setStatusFilter('all')
+    setReportFilter('all')
+  }
   const [page, setPage] = useState(0)
-  const maxPage = Math.max(0, Math.ceil(tasks.length / TASK_PAGE_SIZE) - 1)
+  const maxPage = Math.max(0, Math.ceil(filtered.length / TASK_PAGE_SIZE) - 1)
   useEffect(() => {
     if (page > maxPage) setPage(maxPage)
   }, [page, maxPage])
-  const pageTasks = tasks.slice(page * TASK_PAGE_SIZE, (page + 1) * TASK_PAGE_SIZE)
+  // 筛选条件变化后回到第一页。
+  useEffect(() => {
+    setPage(0)
+  }, [keyword, purposeFilter, providerFilter, statusFilter, reportFilter])
+  const pageTasks = filtered.slice(page * TASK_PAGE_SIZE, (page + 1) * TASK_PAGE_SIZE)
   return (
     <Card className="flex min-h-0 flex-1 flex-col gap-3">
       <h3 className="shrink-0 text-sm font-semibold">{t('runner.tasks.title')}</h3>
-      {tasks.length === 0 ? (
-        <p className="text-xs text-muted-foreground">{t('runner.tasks.empty')}</p>
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <Input
+          value={keyword}
+          onChange={(event) => setKeyword(event.target.value)}
+          placeholder={t('runner.tasks.searchPlaceholder')}
+          className="h-9 w-64"
+        />
+        <select value={purposeFilter} onChange={(event) => setPurposeFilter(event.target.value)} className={SELECT_CLASS}>
+          <option value="all">{t('runner.tasks.allPurposes')}</option>
+          {options.purposes.map((value) => (
+            <option key={value} value={value}>
+              {purposeLabel(value)}
+            </option>
+          ))}
+        </select>
+        <select value={providerFilter} onChange={(event) => setProviderFilter(event.target.value)} className={SELECT_CLASS}>
+          <option value="all">{t('runner.tasks.allProviders')}</option>
+          {options.providers.map((value) => (
+            <option key={value} value={value}>
+              {value}
+            </option>
+          ))}
+        </select>
+        <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className={SELECT_CLASS}>
+          <option value="all">{t('runner.tasks.allStatuses')}</option>
+          {options.statuses.map((value) => (
+            <option key={value} value={value}>
+              {value}
+            </option>
+          ))}
+        </select>
+        <select value={reportFilter} onChange={(event) => setReportFilter(event.target.value)} className={SELECT_CLASS}>
+          <option value="all">{t('runner.tasks.allReports')}</option>
+          <option value="pending">{t('runner.tasks.reportPending')}</option>
+          <option value="accepted">{t('runner.tasks.reportAccepted')}</option>
+          <option value="failed">{t('runner.tasks.reportFailed')}</option>
+        </select>
+        <Button variant="outline" className="h-9" onClick={onRefresh} disabled={refreshing}>
+          <RefreshCw className={cn('h-4 w-4', refreshing && 'animate-spin')} />
+          {t('runner.tasks.refresh')}
+        </Button>
+        <Button variant="outline" className="h-9" onClick={resetFilters} disabled={!filterActive}>
+          <RotateCcw className="h-4 w-4" />
+          {t('runner.tasks.resetFilters')}
+        </Button>
+      </div>
+      {filtered.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          {tasks.length === 0 ? t('runner.tasks.empty') : t('runner.tasks.noMatch')}
+        </p>
       ) : (
         <div className="min-h-0 flex-1 overflow-auto">
         <Table>
@@ -318,11 +437,7 @@ function TasksCard({ tasks, onOpen }: { tasks: RunnerTask[]; onOpen: (id: string
             {pageTasks.map((task) => (
               <TableRow key={task.id} className="cursor-pointer" onClick={() => onOpen(task.id)}>
                 <TableCell className="whitespace-nowrap text-xs">{fmtTime(task.started_at)}</TableCell>
-                <TableCell className="text-xs">
-                  {task.purpose === 'agent_task' || task.purpose === 'model_test'
-                    ? t(`runner.tasks.${task.purpose}`)
-                    : task.purpose}
-                </TableCell>
+                <TableCell className="text-xs">{purposeLabel(task.purpose)}</TableCell>
                 <TableCell className="text-xs">{task.provider}</TableCell>
                 <TableCell className="text-xs">{task.model_id || '—'}</TableCell>
                 <TableCell>
@@ -338,7 +453,7 @@ function TasksCard({ tasks, onOpen }: { tasks: RunnerTask[]; onOpen: (id: string
         </Table>
         </div>
       )}
-      <Pagination className="shrink-0" page={page} limit={TASK_PAGE_SIZE} total={tasks.length} onPageChange={setPage} />
+      <Pagination className="shrink-0" page={page} limit={TASK_PAGE_SIZE} total={filtered.length} onPageChange={setPage} />
     </Card>
   )
 }

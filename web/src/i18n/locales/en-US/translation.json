@@ -1103,7 +1103,15 @@
       "model_test": "Model test",
       "reportPending": "Pending",
       "reportAccepted": "Reported",
-      "reportFailed": "Report failed"
+      "reportFailed": "Report failed",
+      "searchPlaceholder": "Search model / task ID / error",
+      "refresh": "Refresh",
+      "resetFilters": "Reset filters",
+      "noMatch": "No tasks match the filters",
+      "allPurposes": "All types",
+      "allProviders": "All agents",
+      "allStatuses": "All statuses",
+      "allReports": "All report states"
     },
     "edit": {
       "title": "Edit Runner config",

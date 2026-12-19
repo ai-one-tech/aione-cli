@@ -26,10 +26,10 @@ use crate::config::{ActionType, CommandDefinition, ParserDefinition};
 
 /// 自动 fetch 的节流窗口：窗口内的重复刷新复用已有结果，不再 fetch。
 const FETCH_THROTTLE: Duration = Duration::from_secs(60);
-const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// 写操作整体上限，超时后停止对应 run 并报错。
-const WRITE_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 const SSH_CONNECT_TIMEOUT_SECS: u32 = 10;
 /// 同时进行的仓库状态刷新数上限。
 const MAX_CONCURRENT_REFRESH: usize = 4;
@@ -580,7 +580,11 @@ fn noninteractive_env() -> BTreeMap<String, String> {
 }
 
 /// 执行只读 git 命令。成功返回 stdout；失败返回 stderr（trim 后）。
-async fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+pub(crate) async fn run_git(
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(cwd)
@@ -608,7 +612,7 @@ async fn run_git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String,
 }
 
 /// `git rev-parse --show-toplevel`：由 git 自己判定仓库边界。非 git 目录返回 None。
-async fn resolve_repo_root(cwd: &Path) -> Option<PathBuf> {
+pub(crate) async fn resolve_repo_root(cwd: &Path) -> Option<PathBuf> {
     if !cwd.is_dir() {
         return None;
     }
@@ -621,7 +625,7 @@ async fn resolve_repo_root(cwd: &Path) -> Option<PathBuf> {
 
 /// `fetch`: `None` 表示完全不 fetch（仅取本地状态）；`Some(force)` 表示自动
 /// fetch，`force=false` 时受节流窗口约束。
-async fn collect_state(root: &Path, prev: &RepoState, fetch: Option<bool>) -> RepoState {
+pub(crate) async fn collect_state(root: &Path, prev: &RepoState, fetch: Option<bool>) -> RepoState {
     let mut st = prev.clone();
     st.loaded = true;
 
@@ -785,7 +789,7 @@ async fn build_command(
     Ok((command, params))
 }
 
-fn pick_remote(remotes: &str) -> Option<String> {
+pub(crate) fn pick_remote(remotes: &str) -> Option<String> {
     let names: Vec<&str> = remotes
         .lines()
         .map(str::trim)

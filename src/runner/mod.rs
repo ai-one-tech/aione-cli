@@ -22,12 +22,14 @@
 
 pub mod adapter;
 pub mod agent_scan;
-pub mod cli_invoker;
 pub mod api;
+pub mod cli_invoker;
 pub mod client;
+pub mod commit_message;
 pub mod control;
 pub mod exec_log;
 pub mod fs_list;
+pub mod git_report;
 pub mod identity;
 pub mod model_test_executor;
 pub mod prepare_code;
