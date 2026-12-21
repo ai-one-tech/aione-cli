@@ -59,6 +59,8 @@ pub const CAP_WORK_DIR: &str = "work_dir";
 pub const CAP_FS_LIST: &str = "fs_list";
 pub const CAP_PREPARE_CODE: &str = "prepare_code";
 pub const CAP_GIT: &str = "git";
+/// 支持把节点任务工具作为 MCP 注入 CLI（服务端据此决定是否下发 `task_tools`）。
+pub const CAP_TASK_TOOLS: &str = "task_tools";
 /// 单条 `AgentExecutionLog` 消息的最大分片数 / 单分片最大字节数（与服务端一致）。
 pub const MAX_LOG_CHUNKS_PER_MESSAGE: usize = 20;
 pub const MAX_LOG_CHUNK_BYTES: usize = 16 * 1024;
@@ -117,6 +119,16 @@ pub struct AgentTaskDispatchPayload {
     /// 本次执行选中的技能名称；Runner 启动前需确认本机已安装。旧服务端不下发。
     #[serde(default)]
     pub skills: Vec<String>,
+    /// MoniHub 节点任务工具的 MCP 入口与令牌；旧服务端不下发。
+    #[serde(default)]
+    pub task_tools: Option<TaskToolsGrant>,
+}
+
+/// 节点任务工具授权：拉起 CLI 时据此配置 MCP；令牌只经环境变量传递，不得写入命令行或日志。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskToolsGrant {
+    pub mcp_url: String,
+    pub token: String,
 }
 
 /// 单个日志分片：`seq` 在同一执行内从 1 起单调递增。
@@ -360,6 +372,7 @@ mod tests {
             idle_timeout_seconds: 300,
             work_dir: None,
             skills: vec![],
+            task_tools: None,
         };
         let value = serde_json::to_value(&payload).expect("serialize");
         let parsed: AgentTaskDispatchPayload = serde_json::from_value(value).expect("deserialize");
@@ -497,4 +510,26 @@ pub struct GitOpResponsePayload {
     pub error: Option<String>,
     #[serde(default)]
     pub status: Option<GitAppStatus>,
+}
+
+#[cfg(test)]
+mod task_tools_tests {
+    use super::*;
+
+    #[test]
+    fn payload_without_task_tools_still_parses() {
+        let json = r#"{"execution_id":"e1","cli_provider":"codex","resolved_prompt":"x","idle_timeout_seconds":1}"#;
+        let p: AgentTaskDispatchPayload = serde_json::from_str(json).expect("旧服务端载荷");
+        assert!(p.task_tools.is_none());
+    }
+
+    #[test]
+    fn payload_with_task_tools_parses() {
+        let json = r#"{"execution_id":"e1","cli_provider":"codex","resolved_prompt":"x","idle_timeout_seconds":1,
+            "task_tools":{"mcp_url":"http://h/mcp-node","token":"mhnt_x"}}"#;
+        let p: AgentTaskDispatchPayload = serde_json::from_str(json).expect("新服务端载荷");
+        let g = p.task_tools.expect("task_tools");
+        assert_eq!(g.mcp_url, "http://h/mcp-node");
+        assert_eq!(g.token, "mhnt_x");
+    }
 }

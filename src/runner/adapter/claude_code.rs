@@ -214,6 +214,22 @@ impl AgentAdapter for ClaudeCodeAdapter {
             args.push("--model".to_string());
             args.push(model.to_string());
         }
+        if let Some(grant) = &ctx.task_tools {
+            // 令牌用 ${VAR} 引用环境变量，不写入命令行
+            let config = serde_json::json!({
+                "mcpServers": {
+                    super::TASK_TOOLS_SERVER_NAME: {
+                        "type": "http",
+                        "url": grant.mcp_url,
+                        "headers": {
+                            "Authorization": format!("Bearer ${{{}}}", super::TASK_TOOLS_TOKEN_ENV)
+                        }
+                    }
+                }
+            });
+            args.push("--mcp-config".to_string());
+            args.push(config.to_string());
+        }
         args
     }
 
@@ -419,8 +435,32 @@ mod tests {
         assert_eq!(args, ["-p", "--output-format", "stream-json", "--verbose"]);
         let args = adapter.build_command(&ExecContext {
             model: Some("opus".into()),
-            work_dir: None,
+            ..Default::default()
         });
         assert_eq!(&args[4..], ["--model", "opus"]);
+    }
+
+    #[test]
+    fn adds_mcp_config_only_when_task_tools_present() {
+        let adapter = ClaudeCodeAdapter;
+        let args = adapter.build_command(&ExecContext {
+            task_tools: Some(crate::runner::protocol::TaskToolsGrant {
+                mcp_url: "http://h/mcp-node".into(),
+                token: "mhnt_secret".into(),
+            }),
+            ..Default::default()
+        });
+        let i = args.iter().position(|a| a == "--mcp-config").expect("--mcp-config");
+        let cfg: Value = serde_json::from_str(&args[i + 1]).expect("合法 JSON");
+        let server = &cfg["mcpServers"]["monihub_tasks"];
+        assert_eq!(server["type"], "http");
+        assert_eq!(server["url"], "http://h/mcp-node");
+        assert_eq!(server["headers"]["Authorization"], "Bearer ${MONIHUB_NODE_TOKEN}");
+        assert!(!args.join(" ").contains("mhnt_secret"), "令牌不得出现在命令行");
+        // 没有任务工具时命令与原来完全一致
+        assert_eq!(
+            adapter.build_command(&ExecContext::default()),
+            ["-p", "--output-format", "stream-json", "--verbose"]
+        );
     }
 }

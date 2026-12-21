@@ -135,6 +135,16 @@ impl AgentAdapter for CodexAdapter {
             args.push("-C".to_string());
             args.push(dir.display().to_string());
         }
+        if let Some(grant) = &ctx.task_tools {
+            let name = super::TASK_TOOLS_SERVER_NAME;
+            args.push("-c".to_string());
+            args.push(format!("mcp_servers.{name}.url=\"{}\"", grant.mcp_url));
+            args.push("-c".to_string());
+            args.push(format!(
+                "mcp_servers.{name}.bearer_token_env_var=\"{}\"",
+                super::TASK_TOOLS_TOKEN_ENV
+            ));
+        }
         args
     }
 
@@ -279,6 +289,7 @@ mod tests {
         let args = adapter.build_command(&ExecContext {
             model: Some("gpt-x".into()),
             work_dir: Some("/tmp/w".into()),
+            ..Default::default()
         });
         assert_eq!(
             args,
@@ -291,6 +302,27 @@ mod tests {
                 "-C",
                 "/tmp/w"
             ]
+        );
+    }
+
+    #[test]
+    fn adds_mcp_overrides_only_when_task_tools_present() {
+        let adapter = CodexAdapter;
+        let args = adapter.build_command(&ExecContext {
+            task_tools: Some(crate::runner::protocol::TaskToolsGrant {
+                mcp_url: "http://h/mcp-node".into(),
+                token: "mhnt_secret".into(),
+            }),
+            ..Default::default()
+        });
+        assert!(args.windows(2).any(|w| w[0] == "-c"
+            && w[1] == "mcp_servers.monihub_tasks.url=\"http://h/mcp-node\""));
+        assert!(args.windows(2).any(|w| w[0] == "-c"
+            && w[1] == "mcp_servers.monihub_tasks.bearer_token_env_var=\"MONIHUB_NODE_TOKEN\""));
+        assert!(!args.join(" ").contains("mhnt_secret"), "令牌不得出现在命令行");
+        assert_eq!(
+            adapter.build_command(&ExecContext::default()),
+            ["exec", "--json", "--skip-git-repo-check"]
         );
     }
 }

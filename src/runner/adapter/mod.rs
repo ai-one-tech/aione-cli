@@ -61,7 +61,14 @@ pub struct ModelInfo {
 pub struct ExecContext {
     pub model: Option<String>,
     pub work_dir: Option<PathBuf>,
+    /// 节点任务工具授权；`Some` 时适配器把它配置成 MCP（令牌走环境变量 [`TASK_TOOLS_TOKEN_ENV`]）。
+    pub task_tools: Option<super::protocol::TaskToolsGrant>,
 }
+
+/// 任务工具令牌的环境变量名；命令行与日志里只出现这个名字，不出现令牌本身。
+pub const TASK_TOOLS_TOKEN_ENV: &str = "MONIHUB_NODE_TOKEN";
+/// 任务工具在 CLI 里的 MCP 服务名。
+pub const TASK_TOOLS_SERVER_NAME: &str = "monihub_tasks";
 
 pub trait AgentAdapter: Send + Sync {
     /// 与服务端 `cli_provider` 对齐的标识，如 `claude-code`。

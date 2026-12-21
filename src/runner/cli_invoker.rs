@@ -124,6 +124,8 @@ pub struct AgentInvocation {
     pub prompt: String,
     pub work_dir: Option<PathBuf>,
     pub idle_timeout_seconds: u64,
+    /// 节点任务工具授权（MCP 配置由适配器生成，令牌经环境变量传给子进程）。
+    pub task_tools: Option<super::protocol::TaskToolsGrant>,
 }
 
 /// 调用结果状态；比旧版 `Success/Failed/Timeout` 三态更细——把失败原因在
@@ -327,7 +329,14 @@ impl CliInvoker {
         let args = adapter.build_command(&ExecContext {
             model: request.model.clone(),
             work_dir: request.work_dir.clone(),
+            task_tools: request.task_tools.clone(),
         });
+        // 令牌只放子进程环境变量（日志只记录 key，见 log_and_persist 对 extra_env 的处理）
+        let env: Vec<(String, String)> = request
+            .task_tools
+            .iter()
+            .map(|g| (adapter::TASK_TOOLS_TOKEN_ENV.to_string(), g.token.clone()))
+            .collect();
         let _permit = self.semaphore.acquire().await;
         let mut outcome = run_process(
             RunSpec {
@@ -335,7 +344,7 @@ impl CliInvoker {
                 args: args.clone(),
                 stdin_text: request.prompt.clone(),
                 cwd: request.work_dir.clone(),
-                env: Vec::new(),
+                env,
                 idle_timeout_seconds: request.idle_timeout_seconds,
             },
             Some(on_line),

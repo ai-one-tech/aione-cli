@@ -440,6 +440,7 @@ impl TaskExecutor {
                                     prompt,
                                     work_dir,
                                     idle_timeout_seconds: payload.idle_timeout_seconds,
+                                    task_tools: payload.task_tools.clone(),
                                 },
                                 on_line,
                                 token,
@@ -996,6 +997,7 @@ mod tests {
             idle_timeout_seconds: 1,
             work_dir: None,
             skills: vec![],
+            task_tools: None,
         }
     }
 

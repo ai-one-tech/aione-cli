@@ -77,6 +77,7 @@ pub async fn generate_commit_message(
                 prompt: build_prompt(diff),
                 work_dir: Some(dir.to_path_buf()),
                 idle_timeout_seconds: IDLE_TIMEOUT_SECONDS,
+                task_tools: None,
             },
             on_line,
             CancelToken::new(),

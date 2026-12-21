@@ -1029,6 +1029,7 @@ fn build_register_envelope(
             super::protocol::CAP_FS_LIST.to_string(),
             super::protocol::CAP_PREPARE_CODE.to_string(),
             super::protocol::CAP_GIT.to_string(),
+            super::protocol::CAP_TASK_TOOLS.to_string(),
         ]),
     };
     let mut envelope = RunnerEnvelope::new(
