@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::adapter::{self, ExecContext};
 use super::process_runner::{self, CancelToken, EndReason, LineCallback, RunSpec};
+use super::session_runner::{Session, SessionSpec};
 use crate::db::Database;
 
 /// 落库 tail 字段的最大字符数（比内存里保留的全量输出更短，SQLite 行不需要存全量）。
@@ -126,6 +127,8 @@ pub struct AgentInvocation {
     pub idle_timeout_seconds: u64,
     /// 节点任务工具授权（MCP 配置由适配器生成，令牌经环境变量传给子进程）。
     pub task_tools: Option<super::protocol::TaskToolsGrant>,
+    /// 额外可访问的应用目录（`--add-dir`）。
+    pub extra_dirs: Vec<PathBuf>,
 }
 
 /// 调用结果状态；比旧版 `Success/Failed/Timeout` 三态更细——把失败原因在
@@ -330,6 +333,7 @@ impl CliInvoker {
             model: request.model.clone(),
             work_dir: request.work_dir.clone(),
             task_tools: request.task_tools.clone(),
+            extra_dirs: request.extra_dirs.clone(),
         });
         // 令牌只放子进程环境变量（日志只记录 key，见 log_and_persist 对 extra_env 的处理）
         let env: Vec<(String, String)> = request
@@ -354,6 +358,106 @@ impl CliInvoker {
         outcome.invocation_id = invocation_id.clone();
         self.log_and_persist(&invocation_id, &log_request, &args, &outcome);
         outcome
+    }
+
+    /// 占用一个全局并发许可（会话的一轮执行期间持有）。
+    pub async fn permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.semaphore.clone().acquire_owned().await.ok()
+    }
+
+    #[allow(clippy::result_large_err)]
+    /// 为智能体任务启动会话式（stream）进程。`resume` 为 provider 会话 id 时续接该会话。
+    /// 失败时返回带原因的 [`InvocationOutcome`]（已落库），调用方直接据此回传终态。
+    pub fn open_agent_session(
+        &self,
+        request: &AgentInvocation,
+        resume: Option<&str>,
+    ) -> Result<(Arc<Session>, Vec<String>), InvocationOutcome> {
+        let invocation_id = Uuid::new_v4().to_string();
+        let log_request = self.agent_log_request(request);
+        let fail = |this: &Self, status: InvocationStatus, message: String| {
+            let mut outcome = InvocationOutcome::immediate_failure(status, message);
+            outcome.invocation_id = invocation_id.clone();
+            this.log_and_persist(&invocation_id, &log_request, &[], &outcome);
+            outcome
+        };
+        let Some(adapter) = adapter::find(&request.provider) else {
+            return Err(fail(
+                self,
+                InvocationStatus::UnknownProvider,
+                format!(
+                    "不支持的 cli_provider：{}（Runner 未内置该智能体的适配器）",
+                    request.provider
+                ),
+            ));
+        };
+        let ctx = ExecContext {
+            model: request.model.clone(),
+            work_dir: request.work_dir.clone(),
+            task_tools: request.task_tools.clone(),
+            extra_dirs: request.extra_dirs.clone(),
+        };
+        let Some(launch) = adapter.session(&ctx, resume) else {
+            return Err(fail(
+                self,
+                InvocationStatus::Failed,
+                format!("{} 不支持会话式（stream）集成", adapter.id()),
+            ));
+        };
+        let Ok(binary_path) = resolve_binary_path(adapter.binary()) else {
+            return Err(fail(
+                self,
+                InvocationStatus::BinaryNotFound,
+                format!("未找到可执行文件：{}（PATH 中不存在）", adapter.binary()),
+            ));
+        };
+        let env: Vec<(String, String)> = request
+            .task_tools
+            .iter()
+            .map(|g| (adapter::TASK_TOOLS_TOKEN_ENV.to_string(), g.token.clone()))
+            .collect();
+        let args = launch.args.clone();
+        match Session::spawn(
+            SessionSpec {
+                program: binary_path,
+                args: launch.args,
+                cwd: request.work_dir.clone(),
+                env,
+            },
+            launch.codec,
+        ) {
+            Ok(session) => Ok((session, args)),
+            Err(error) => Err(fail(self, InvocationStatus::SpawnFailed, error.0)),
+        }
+    }
+
+    /// 记录会话一轮的历史（与一次性调用共用 `cli_invocations`），并写入 `outcome.invocation_id`。
+    pub fn record_session_turn(
+        &self,
+        request: &AgentInvocation,
+        args: &[String],
+        outcome: &mut InvocationOutcome,
+    ) {
+        let invocation_id = Uuid::new_v4().to_string();
+        outcome.invocation_id = invocation_id.clone();
+        self.log_and_persist(
+            &invocation_id,
+            &self.agent_log_request(request),
+            args,
+            outcome,
+        );
+    }
+
+    fn agent_log_request(&self, request: &AgentInvocation) -> InvocationRequest {
+        InvocationRequest {
+            correlation_id: request.correlation_id.clone(),
+            purpose: InvocationPurpose::AgentTask,
+            provider: request.provider.clone(),
+            model: request.model.clone(),
+            prompt: request.prompt.clone(),
+            idle_timeout_seconds: request.idle_timeout_seconds,
+            extra_env: Vec::new(),
+        }
     }
 
     /// 结果已成功回传给 monihub server；更新 `cli_invocations.report_status`

@@ -30,20 +30,26 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::adapter::{self, AgentAdapter, AgentEvent};
+use super::adapter::{self, AgentAdapter, AgentEvent, IntegrationMode, TurnEnd};
 use super::cli_invoker::{AgentInvocation, CliInvoker, InvocationOutcome, InvocationStatus};
 use super::exec_log::{into_batches, LogBuffer};
 use super::process_runner::{check_work_dir, CancelToken, LineCallback, OutputStream};
 use super::protocol::{
     AgentExecutionLogAckPayload, AgentExecutionLogPayload, AgentLogChunk, AgentTaskCancelPayload,
-    AgentTaskDispatchPayload, RunnerEnvelope, AGENT_EXECUTION_LOG,
+    AgentTaskDispatchPayload, AgentTaskInputPayload, RunnerEnvelope, AGENT_EXECUTION_LOG,
 };
+use super::session_runner::{EventSink, Session, TurnOutcome};
 use super::signature;
 
 /// 未确认结果的 HTTP 回传重试间隔。
 const RESULT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// result_summary 的最大字符数。
 const SUMMARY_MAX_CHARS: usize = 500;
+/// 会话在两轮之间保持存活的最长空闲时间；到点后结束进程，之后续聊改用 CLI 续接。
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+/// 同时保留的空闲会话上限，超出时淘汰最久未用的。
+const MAX_IDLE_SESSIONS: usize = 8;
+const SESSION_REAP_INTERVAL: Duration = Duration::from_secs(30);
 /// 日志聚合窗口：窗口内产生的输出合并为一条（或少数几条）上报消息。
 const LOG_AGGREGATE_WINDOW: Duration = Duration::from_millis(150);
 
@@ -93,6 +99,9 @@ pub struct ExecutionResult {
     /// 服务端（协议不需要、也不应该知道这个内部实现细节）。
     #[serde(skip_serializing)]
     pub invocation_id: String,
+    /// provider 会话 id（会话式执行）：服务端据此在后续一轮续聊。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// 适配器解析出的最终答复，用于生成结果摘要（比原始 stdout 更准确）。
@@ -150,6 +159,7 @@ impl ExecutionResult {
             finished_at: outcome.finished_at,
             duration_ms: outcome.duration_ms,
             invocation_id: outcome.invocation_id,
+            session_id: None,
         }
     }
 
@@ -165,6 +175,7 @@ impl ExecutionResult {
             finished_at: now,
             duration_ms: 0,
             invocation_id: String::new(),
+            session_id: None,
         }
     }
 }
@@ -232,6 +243,24 @@ pub struct TaskExecutor {
     cli_invoker: CliInvoker,
     /// 当前 WS 连接的出站通道；断线期间为过期通道，发送失败的分片留在未确认缓冲里。
     outbound: Arc<Mutex<Option<mpsc::UnboundedSender<Message>>>>,
+    /// 会话式执行的存活进程（按 execution_id）；两轮之间保持，空闲超时后回收。
+    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+}
+
+struct SessionEntry {
+    session: Arc<Session>,
+    provider: String,
+    last_used: tokio::time::Instant,
+    /// 会话进程启动时授予的额外目录（排序去重）；`--add-dir` 只在启动时生效。
+    extra_dirs: Vec<PathBuf>,
+}
+
+/// 额外目录集合（排序去重），用于判断存活会话能否复用。
+fn normalized_dirs(dirs: &[super::protocol::ExtraDir]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = dirs.iter().map(|d| PathBuf::from(&d.dir)).collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 impl TaskExecutor {
@@ -243,8 +272,10 @@ impl TaskExecutor {
             identity: Arc::new(Mutex::new(None)),
             cli_invoker,
             outbound: Arc::new(Mutex::new(None)),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
         };
         executor.start_result_retry_ticker();
+        executor.start_session_reaper();
         executor
     }
 
@@ -389,9 +420,16 @@ impl TaskExecutor {
             ) {
                 return Ok(());
             }
-            core.logs
-                .entry(execution_id.clone())
-                .or_insert_with(LogBuffer::new);
+            match core.logs.get_mut(&execution_id) {
+                // 续聊：沿用同一执行的序号，从服务端已落库的最大序号之后继续
+                Some(buffer) => buffer.reopen(payload.log_base_seq),
+                None => {
+                    core.logs.insert(
+                        execution_id.clone(),
+                        LogBuffer::with_base(payload.log_base_seq),
+                    );
+                }
+            }
             core.tokens.get(&execution_id).cloned().unwrap_or_default()
         };
 
@@ -427,6 +465,24 @@ impl TaskExecutor {
                         pipeline.send("error", &message);
                         InvocationOutcome::immediate_failure(InvocationStatus::Failed, message)
                     }
+                    Ok(prompt) if adapter.integration() == IntegrationMode::Stream => {
+                        let outcome = self
+                            .run_session_turn(
+                                &payload,
+                                work_dir,
+                                prompt,
+                                &pipeline,
+                                capture.clone(),
+                                token,
+                            )
+                            .await;
+                        if outcome.status != InvocationStatus::Success {
+                            if let Some(message) = &outcome.error_message {
+                                pipeline.send("error", message);
+                            }
+                        }
+                        outcome
+                    }
                     Ok(prompt) => {
                         let on_line =
                             build_line_callback(adapter, pipeline.sender(), capture.clone());
@@ -441,6 +497,7 @@ impl TaskExecutor {
                                     work_dir,
                                     idle_timeout_seconds: payload.idle_timeout_seconds,
                                     task_tools: payload.task_tools.clone(),
+                                    extra_dirs: normalized_dirs(&payload.extra_dirs),
                                 },
                                 on_line,
                                 token,
@@ -458,9 +515,12 @@ impl TaskExecutor {
         };
         // 最终分片入缓冲并发出后，再回传终态，保证"历史日志完整"。
         pipeline.finish().await;
+        // 本轮图片已交给智能体，临时文件不再需要
+        super::rich_input::cleanup(&execution_id);
 
         let capture = capture.lock().map(|c| c.clone()).unwrap_or_default();
-        let result = ExecutionResult::from_outcome(outcome, &capture);
+        let mut result = ExecutionResult::from_outcome(outcome, &capture);
+        result.session_id = self.session_id_of(&execution_id, &payload).await;
         tracing::info!(
             execution_id = %execution_id,
             status = result.status.as_str(),
@@ -481,6 +541,324 @@ impl TaskExecutor {
         // 回传在后台执行，失败由重试 ticker 兜底；队列推进不等待回传成功。
         self.spawn_report(execution_id, result);
         Ok(())
+    }
+
+    /// 会话式执行的一轮：复用存活进程；进程已丢失且有 `session_id` 时用 CLI 续接。
+    #[allow(clippy::too_many_arguments)]
+    async fn run_session_turn(
+        &self,
+        payload: &AgentTaskDispatchPayload,
+        work_dir: Option<PathBuf>,
+        prompt: String,
+        pipeline: &LogPipeline,
+        capture: Arc<std::sync::Mutex<OutputCapture>>,
+        token: CancelToken,
+    ) -> InvocationOutcome {
+        let execution_id = payload.execution_id.as_str();
+        let invocation = AgentInvocation {
+            correlation_id: execution_id.to_string(),
+            provider: payload.cli_provider.clone(),
+            model: payload.model_id.clone(),
+            prompt: prompt.clone(),
+            work_dir,
+            idle_timeout_seconds: payload.idle_timeout_seconds,
+            task_tools: payload.task_tools.clone(),
+            extra_dirs: normalized_dirs(&payload.extra_dirs),
+        };
+        let live = {
+            let mut sessions = self.sessions.lock().await;
+            match sessions.get(execution_id) {
+                Some(entry) if entry.session.is_alive() => {
+                    if entry.extra_dirs == invocation.extra_dirs {
+                        Some(entry.session.clone())
+                    } else {
+                        // 额外目录变了：`--add-dir` 只在进程启动时生效，关闭旧会话后按会话 id 续接重开
+                        let stale = entry.session.clone();
+                        sessions.remove(execution_id);
+                        drop(sessions);
+                        pipeline.send("raw", "可访问目录已变化，重启会话进程并续接");
+                        stale.close().await;
+                        None
+                    }
+                }
+                Some(_) => {
+                    sessions.remove(execution_id);
+                    None
+                }
+                None => None,
+            }
+        };
+        let (session, args) = match live {
+            Some(session) => (session, vec!["（复用存活会话）".to_string()]),
+            None => {
+                if payload.session_id.is_some() {
+                    pipeline.send("raw", "会话进程已结束，按 CLI 会话续接");
+                }
+                match self
+                    .cli_invoker
+                    .open_agent_session(&invocation, payload.session_id.as_deref())
+                {
+                    Ok(opened) => opened,
+                    Err(outcome) => return outcome,
+                }
+            }
+        };
+        // 续聊的用户输入是对话的一部分，记入日志（首轮的 prompt 含上下文，不展示）
+        if payload.session_id.is_some() {
+            let shown = payload
+                .display_text
+                .as_deref()
+                .unwrap_or(&payload.resolved_prompt);
+            pipeline.send("user", shown);
+        }
+        // 轮开始前先登记会话，进行中追加输入才能找到它（含新开会话的首轮）
+        self.sessions.lock().await.insert(
+            execution_id.to_string(),
+            SessionEntry {
+                session: session.clone(),
+                provider: payload.cli_provider.clone(),
+                last_used: tokio::time::Instant::now(),
+                extra_dirs: invocation.extra_dirs.clone(),
+            },
+        );
+        let _permit = self.cli_invoker.permit().await;
+        let started_at = Utc::now();
+        let sink = build_event_sink(pipeline.sender(), capture);
+        let turn = session
+            .run_turn(&prompt, sink, token, payload.idle_timeout_seconds)
+            .await;
+        let finished_at = Utc::now();
+
+        let alive = session.is_alive();
+        {
+            let mut sessions = self.sessions.lock().await;
+            if alive {
+                sessions.insert(
+                    execution_id.to_string(),
+                    SessionEntry {
+                        session: session.clone(),
+                        provider: payload.cli_provider.clone(),
+                        last_used: tokio::time::Instant::now(),
+                        extra_dirs: invocation.extra_dirs.clone(),
+                    },
+                );
+                evict_idle_sessions(&mut sessions, MAX_IDLE_SESSIONS);
+            } else {
+                sessions.remove(execution_id);
+            }
+        }
+        // 会话已不可用时确保进程树被清理。
+        if !alive {
+            session.close().await;
+        }
+
+        let (status, error_message) = turn_outcome_status(&turn);
+        let mut outcome = InvocationOutcome {
+            status,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            error_message,
+            started_at,
+            finished_at,
+            duration_ms: (finished_at - started_at).num_milliseconds(),
+            invocation_id: String::new(),
+        };
+        self.cli_invoker
+            .record_session_turn(&invocation, &args, &mut outcome);
+        outcome
+    }
+
+    async fn session_id_of(
+        &self,
+        execution_id: &str,
+        payload: &AgentTaskDispatchPayload,
+    ) -> Option<String> {
+        let live = self
+            .sessions
+            .lock()
+            .await
+            .get(execution_id)
+            .and_then(|entry| entry.session.session_id());
+        // 进程已不在时沿用下发时带来的会话 id，保证后续仍可续接
+        live.or_else(|| payload.session_id.clone())
+    }
+
+    /// WS 主循环收到 `AgentTaskInput` 时调用：向执行中的会话追加输入。
+    pub fn handle_input(&self, payload: AgentTaskInputPayload) {
+        let executor = self.clone();
+        tokio::spawn(async move {
+            executor.handle_input_inner(payload).await;
+        });
+    }
+
+    async fn handle_input_inner(&self, payload: AgentTaskInputPayload) {
+        let execution_id = payload.execution_id.clone();
+        let entry = self
+            .sessions
+            .lock()
+            .await
+            .get(&execution_id)
+            .map(|entry| (entry.session.clone(), entry.provider.clone()));
+        let (session, provider) = match entry {
+            Some((session, provider)) => (Some(session), provider),
+            None => (None, String::new()),
+        };
+        let running = matches!(
+            self.core.lock().await.states.get(&execution_id),
+            Some(LocalExecutionState::Running)
+        );
+        let Some(session) = session.filter(|s| running && s.turn_active()) else {
+            tracing::warn!(execution_id = %execution_id, "agent task input ignored: no active turn");
+            self.append_logs(
+                &execution_id,
+                vec![(
+                    "error",
+                    format!(
+                        "追加输入失败：该执行当前没有进行中的轮（execution_id={execution_id}）"
+                    ),
+                )],
+                false,
+            )
+            .await;
+            return;
+        };
+        // 进行中的轮无法再新增可访问目录（`--add-dir` 只在进程启动时生效）
+        let granted = self
+            .sessions
+            .lock()
+            .await
+            .get(&execution_id)
+            .map(|entry| entry.extra_dirs.clone())
+            .unwrap_or_default();
+        if let Some(missing) = normalized_dirs(&payload.extra_dirs)
+            .into_iter()
+            .find(|dir| !granted.contains(dir))
+        {
+            self.append_logs(
+                &execution_id,
+                vec![(
+                    "error",
+                    format!(
+                        "追加输入失败：本轮正在执行，无法新增可访问目录 {}，请等本轮结束后再发送（execution_id={execution_id}）",
+                        missing.display()
+                    ),
+                )],
+                false,
+            )
+            .await;
+            return;
+        }
+        let text = match self.prepare_input(&provider, &payload).await {
+            Ok(text) => text,
+            Err(message) => {
+                self.append_logs(&execution_id, vec![("error", message)], false)
+                    .await;
+                return;
+            }
+        };
+        let images = match super::rich_input::save_images(&execution_id, &payload.images) {
+            Ok(paths) => paths,
+            Err(message) => {
+                self.append_logs(
+                    &execution_id,
+                    vec![("error", format!("追加输入失败：处理图片出错：{message}"))],
+                    false,
+                )
+                .await;
+                return;
+            }
+        };
+        let text = super::rich_input::append_image_paths(&text, &images);
+        let shown = payload
+            .display_text
+            .clone()
+            .unwrap_or_else(|| payload.text.clone());
+        self.append_logs(&execution_id, vec![("user", shown)], false)
+            .await;
+        if !session.steer(&text) {
+            self.append_logs(
+                &execution_id,
+                vec![(
+                    "error",
+                    format!("追加输入失败：本轮已在写入前结束（execution_id={execution_id}）"),
+                )],
+                false,
+            )
+            .await;
+        }
+    }
+
+    /// 追加输入的技能前缀处理（与首轮一致）。
+    async fn prepare_input(
+        &self,
+        provider: &str,
+        payload: &AgentTaskInputPayload,
+    ) -> Result<String, String> {
+        if payload.skills.is_empty() {
+            return Ok(payload.text.clone());
+        }
+        let runner_id = self
+            .identity
+            .lock()
+            .await
+            .as_ref()
+            .map(|i| i.runner_id.clone())
+            .unwrap_or_default();
+        let Some(adapter) = adapter::find(provider) else {
+            return Err(format!(
+                "追加输入失败：Runner {runner_id} 找不到执行 {} 的智能体适配器",
+                payload.execution_id
+            ));
+        };
+        let installed: Vec<String> = adapter.list_skills().into_iter().map(|s| s.name).collect();
+        adapter::apply_skills(
+            adapter,
+            &runner_id,
+            &payload.skills,
+            &installed,
+            &payload.text,
+        )
+    }
+
+    /// 周期回收超过空闲上限的会话（正在执行轮的不回收）。
+    fn start_session_reaper(&self) {
+        let executor = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SESSION_REAP_INTERVAL).await;
+                executor.reap_idle_sessions(SESSION_IDLE_TTL).await;
+            }
+        });
+    }
+
+    async fn reap_idle_sessions(&self, ttl: Duration) {
+        let running: Vec<String> = {
+            let core = self.core.lock().await;
+            core.states
+                .iter()
+                .filter(|(_, s)| matches!(s, LocalExecutionState::Running))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let expired: Vec<(String, Arc<Session>)> = {
+            let mut sessions = self.sessions.lock().await;
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(id, entry)| {
+                    !running.contains(id)
+                        && (entry.last_used.elapsed() >= ttl || !entry.session.is_alive())
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id).map(|e| (id, e.session)))
+                .collect()
+        };
+        for (execution_id, session) in expired {
+            tracing::info!(execution_id = %execution_id, "closing idle agent session");
+            session.close().await;
+        }
     }
 
     fn spawn_report(&self, execution_id: String, result: ExecutionResult) {
@@ -866,21 +1244,85 @@ fn build_line_callback(
                 if let Ok(mut capture) = capture.lock() {
                     capture.record(&event);
                 }
-                let content = match &event {
-                    AgentEvent::Text(c)
-                    | AgentEvent::ToolCall(c)
-                    | AgentEvent::Error(c)
-                    | AgentEvent::Raw(c) => c.clone(),
-                    // 结束标记本身不带正文（最终答复已作为文本上报过）。
-                    AgentEvent::Done(_) => String::new(),
-                };
-                let _ = tx.send((event.kind(), content));
+                let _ = tx.send(event_to_draft(&event));
             }
         }
         OutputStream::Stderr => {
             let _ = tx.send(("raw", line));
         }
     })
+}
+
+/// 把统一事件转为日志草稿（kind, content）。
+fn event_to_draft(event: &AgentEvent) -> LogDraft {
+    let content = match event {
+        AgentEvent::Text(c)
+        | AgentEvent::ToolCall(c)
+        | AgentEvent::Error(c)
+        | AgentEvent::Raw(c) => c.clone(),
+        // 结束标记本身不带正文（最终答复已作为文本上报过）。
+        AgentEvent::Done(_) => String::new(),
+    };
+    (event.kind(), content)
+}
+
+/// 会话式执行的事件出口：记录最终答复并写入日志管道。
+fn build_event_sink(
+    tx: mpsc::UnboundedSender<LogDraft>,
+    capture: Arc<std::sync::Mutex<OutputCapture>>,
+) -> EventSink {
+    Arc::new(move |event| {
+        if let Ok(mut capture) = capture.lock() {
+            capture.record(&event);
+        }
+        let _ = tx.send(event_to_draft(&event));
+    })
+}
+
+/// 一轮的结果 → 调用状态与错误说明。
+fn turn_outcome_status(turn: &TurnOutcome) -> (InvocationStatus, Option<String>) {
+    match turn {
+        TurnOutcome::Ended(TurnEnd::Completed) => (InvocationStatus::Success, None),
+        TurnOutcome::Ended(TurnEnd::Interrupted) => (
+            InvocationStatus::Cancelled,
+            Some("本轮已被中断".to_string()),
+        ),
+        TurnOutcome::Ended(TurnEnd::Failed(message)) => {
+            (InvocationStatus::Failed, Some(message.clone()))
+        }
+        TurnOutcome::Cancelled { .. } => (
+            InvocationStatus::Cancelled,
+            Some("任务已被用户取消".to_string()),
+        ),
+        TurnOutcome::IdleTimeout => (
+            InvocationStatus::IdleTimeout,
+            Some("会话长时间无输出，已超时终止".to_string()),
+        ),
+        TurnOutcome::TotalTimeout => (
+            InvocationStatus::TotalTimeout,
+            Some("本轮执行总时长超限，已终止".to_string()),
+        ),
+        TurnOutcome::ProcessExited(detail) => (
+            InvocationStatus::Failed,
+            Some(format!("CLI 会话进程在执行中退出：{detail}")),
+        ),
+    }
+}
+
+/// 空闲会话超过上限时淘汰最久未用的（只移出表，进程随 `Session` 丢弃时由 kill_on_drop 清理）。
+fn evict_idle_sessions(sessions: &mut HashMap<String, SessionEntry>, max: usize) {
+    while sessions.len() > max {
+        let oldest = sessions
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(id, _)| id.clone());
+        match oldest {
+            Some(id) => {
+                sessions.remove(&id);
+            }
+            None => break,
+        }
+    }
 }
 
 fn summarize_output(stdout: &str, stderr: &str) -> String {
@@ -918,17 +1360,26 @@ fn prepare_prompt(
     runner_id: &str,
     payload: &AgentTaskDispatchPayload,
 ) -> Result<String, String> {
-    if payload.skills.is_empty() {
-        return Ok(payload.resolved_prompt.clone());
-    }
-    let installed: Vec<String> = adapter.list_skills().into_iter().map(|s| s.name).collect();
-    adapter::apply_skills(
-        adapter,
-        runner_id,
-        &payload.skills,
-        &installed,
-        &payload.resolved_prompt,
-    )
+    let images =
+        super::rich_input::save_images(&payload.execution_id, &payload.images).map_err(|e| {
+            format!(
+                "Runner {runner_id} 处理执行 {} 的图片失败：{e}",
+                payload.execution_id
+            )
+        })?;
+    let base = if payload.skills.is_empty() {
+        payload.resolved_prompt.clone()
+    } else {
+        let installed: Vec<String> = adapter.list_skills().into_iter().map(|s| s.name).collect();
+        adapter::apply_skills(
+            adapter,
+            runner_id,
+            &payload.skills,
+            &installed,
+            &payload.resolved_prompt,
+        )?
+    };
+    Ok(super::rich_input::append_image_paths(&base, &images))
 }
 
 #[cfg(test)]
@@ -945,6 +1396,7 @@ mod tests {
             finished_at: Utc::now(),
             duration_ms: 10,
             invocation_id: "test-invocation-id".to_string(),
+            session_id: None,
         }
     }
 
@@ -998,6 +1450,11 @@ mod tests {
             work_dir: None,
             skills: vec![],
             task_tools: None,
+            session_id: None,
+            log_base_seq: 0,
+            display_text: None,
+            images: vec![],
+            extra_dirs: vec![],
         }
     }
 
@@ -1049,5 +1506,43 @@ mod tests {
             "{error}"
         );
         assert!(resolve_work_dir("r1", Some("/tmp")).unwrap().is_some());
+    }
+
+    #[test]
+    fn turn_outcomes_map_to_invocation_status() {
+        use super::InvocationStatus as S;
+        let status = |t: TurnOutcome| turn_outcome_status(&t).0;
+        assert_eq!(status(TurnOutcome::Ended(TurnEnd::Completed)), S::Success);
+        assert_eq!(
+            status(TurnOutcome::Ended(TurnEnd::Interrupted)),
+            S::Cancelled
+        );
+        assert_eq!(
+            status(TurnOutcome::Ended(TurnEnd::Failed("x".into()))),
+            S::Failed
+        );
+        assert_eq!(
+            status(TurnOutcome::Cancelled {
+                session_alive: true
+            }),
+            S::Cancelled
+        );
+        assert_eq!(status(TurnOutcome::IdleTimeout), S::IdleTimeout);
+        assert_eq!(status(TurnOutcome::TotalTimeout), S::TotalTimeout);
+        let (s, message) = turn_outcome_status(&TurnOutcome::ProcessExited("退出码：1".into()));
+        assert_eq!(s, S::Failed);
+        assert!(message.unwrap().contains("退出码：1"));
+    }
+
+    #[test]
+    fn event_to_draft_keeps_kind_and_blanks_done_content() {
+        assert_eq!(
+            event_to_draft(&AgentEvent::Text("a".into())),
+            ("text", "a".into())
+        );
+        assert_eq!(
+            event_to_draft(&AgentEvent::Done(Some("最终".into()))),
+            ("done", String::new())
+        );
     }
 }

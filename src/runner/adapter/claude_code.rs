@@ -6,7 +6,8 @@ use serde_json::Value;
 
 use super::{
     probe_binary_version, probe_via_stdio, scan_skills_dir, tool_call_content, truncate_chars,
-    AgentAdapter, AgentEvent, Detect, ExecContext, ModelInfo,
+    AgentAdapter, AgentEvent, CodecStep, Detect, ExecContext, IntegrationMode, ModelInfo,
+    SessionCodec, SessionLaunch, TurnEnd,
 };
 use crate::runner::protocol::{SkillInfo, SkillScope};
 
@@ -106,7 +107,11 @@ fn resolve_alias(alias: &str, env: &std::collections::HashMap<String, String>) -
         format!("ANTHROPIC_DEFAULT_{key}_MODEL_NAME"),
         format!("ANTHROPIC_DEFAULT_{key}_MODEL"),
     ] {
-        if let Some(v) = env.get(&name).map(|v| strip_ctx_suffix(v)).filter(|v| !v.is_empty()) {
+        if let Some(v) = env
+            .get(&name)
+            .map(|v| strip_ctx_suffix(v))
+            .filter(|v| !v.is_empty())
+        {
             return v.to_string();
         }
     }
@@ -135,6 +140,134 @@ fn configured_model() -> Vec<ModelInfo> {
         .filter(|m| !m.trim().is_empty())
         .map(|id| vec![ModelInfo { id }])
         .unwrap_or_default()
+}
+
+/// 一次性与会话模式共用的参数：模型与任务工具 MCP。
+fn common_args(ctx: &ExecContext) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(model) = ctx.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    if let Some(grant) = &ctx.task_tools {
+        // 令牌用 ${VAR} 引用环境变量，不写入命令行
+        let config = serde_json::json!({
+            "mcpServers": {
+                super::TASK_TOOLS_SERVER_NAME: {
+                    "type": "http",
+                    "url": grant.mcp_url,
+                    "headers": {
+                        "Authorization": format!("Bearer ${{{}}}", super::TASK_TOOLS_TOKEN_ENV)
+                    }
+                }
+            }
+        });
+        args.push("--mcp-config".to_string());
+        args.push(config.to_string());
+    }
+    for dir in &ctx.extra_dirs {
+        args.push("--add-dir".to_string());
+        args.push(dir.display().to_string());
+    }
+    args
+}
+
+/// claude 的流式会话 codec：stdin 写 user 消息 / control_request，stdout 读事件。
+#[derive(Default)]
+pub struct ClaudeCodec {
+    interrupt_seq: u32,
+    /// 已请求中断、尚未收到本轮结束事件。
+    interrupting: bool,
+    /// 已写入 stdin、尚未收到 `result` 的用户消息数。claude 把轮进行中收到的消息排到
+    /// 下一轮处理（每轮一个 `result`），这里把它们合并成同一个「轮」，全部处理完才算结束。
+    outstanding: u32,
+    /// 中断时被丢弃的排队消息仍会各产生一个 `result`，到达时直接吞掉。
+    stale_results: u32,
+}
+
+impl SessionCodec for ClaudeCodec {
+    fn open(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn send_input(&mut self, text: &str) -> Vec<String> {
+        self.outstanding += 1;
+        vec![serde_json::json!({
+            "type": "user",
+            "message": { "role": "user", "content": [{ "type": "text", "text": text }] }
+        })
+        .to_string()]
+    }
+
+    fn interrupt(&mut self) -> Vec<String> {
+        self.interrupt_seq += 1;
+        self.interrupting = true;
+        // 当前轮之外排队的消息不再属于这一轮：其结果到达时吞掉
+        self.stale_results += self.outstanding.saturating_sub(1);
+        self.outstanding = 1;
+        vec![serde_json::json!({
+            "type": "control_request",
+            "request_id": format!("aione-interrupt-{}", self.interrupt_seq),
+            "request": { "subtype": "interrupt" }
+        })
+        .to_string()]
+    }
+
+    fn on_line(&mut self, line: &str) -> CodecStep {
+        let mut step = CodecStep::default();
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            step.events.push(AgentEvent::Raw(line.to_string()));
+            return step;
+        };
+        if let Some(id) = value.get("session_id").and_then(Value::as_str) {
+            if !id.is_empty() {
+                step.session_id = Some(id.to_string());
+            }
+        }
+        match value.get("type").and_then(Value::as_str) {
+            // 控制通道的应答对用户无意义。
+            Some("control_response") => {}
+            Some("result") => {
+                let is_error = value
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let text = value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if self.interrupting {
+                    // 被打断的一轮：不当作错误，也不带最终答复。
+                    self.interrupting = false;
+                    self.outstanding = 0;
+                    step.events.push(AgentEvent::Done(None));
+                    step.turn_end = Some(TurnEnd::Interrupted);
+                } else if self.stale_results > 0 {
+                    self.stale_results -= 1;
+                } else if self.outstanding > 1 {
+                    // 还有排队中的追加输入：本轮继续，等它们处理完
+                    self.outstanding -= 1;
+                    if is_error {
+                        step.events.push(AgentEvent::Error(
+                            text.unwrap_or_else(|| "执行出错".to_string()),
+                        ));
+                    }
+                } else if is_error {
+                    self.outstanding = 0;
+                    let message = text.clone().unwrap_or_else(|| "执行出错".to_string());
+                    step.events.push(AgentEvent::Error(message.clone()));
+                    step.events.push(AgentEvent::Done(text));
+                    step.turn_end = Some(TurnEnd::Failed(message));
+                } else {
+                    self.outstanding = 0;
+                    step.events.push(AgentEvent::Done(text));
+                    step.turn_end = Some(TurnEnd::Completed);
+                }
+            }
+            _ => step.events = ClaudeCodeAdapter.parse_output(line),
+        }
+        step
+    }
 }
 
 impl AgentAdapter for ClaudeCodeAdapter {
@@ -210,27 +343,32 @@ impl AgentAdapter for ClaudeCodeAdapter {
             "stream-json".to_string(),
             "--verbose".to_string(),
         ];
-        if let Some(model) = ctx.model.as_deref().filter(|m| !m.trim().is_empty()) {
-            args.push("--model".to_string());
-            args.push(model.to_string());
-        }
-        if let Some(grant) = &ctx.task_tools {
-            // 令牌用 ${VAR} 引用环境变量，不写入命令行
-            let config = serde_json::json!({
-                "mcpServers": {
-                    super::TASK_TOOLS_SERVER_NAME: {
-                        "type": "http",
-                        "url": grant.mcp_url,
-                        "headers": {
-                            "Authorization": format!("Bearer ${{{}}}", super::TASK_TOOLS_TOKEN_ENV)
-                        }
-                    }
-                }
-            });
-            args.push("--mcp-config".to_string());
-            args.push(config.to_string());
-        }
+        args.extend(common_args(ctx));
         args
+    }
+
+    fn integration(&self) -> IntegrationMode {
+        IntegrationMode::Stream
+    }
+
+    fn session(&self, ctx: &ExecContext, resume: Option<&str>) -> Option<SessionLaunch> {
+        let mut args = vec![
+            "-p".to_string(),
+            "--input-format".to_string(),
+            "stream-json".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+        ];
+        args.extend(common_args(ctx));
+        if let Some(id) = resume.map(str::trim).filter(|v| !v.is_empty()) {
+            args.push("--resume".to_string());
+            args.push(id.to_string());
+        }
+        Some(SessionLaunch {
+            args,
+            codec: Box::new(ClaudeCodec::default()),
+        })
     }
 
     fn parse_output(&self, line: &str) -> Vec<AgentEvent> {
@@ -407,10 +545,22 @@ mod tests {
     #[test]
     fn resolves_aliases_to_configured_models_and_dedups() {
         let env: std::collections::HashMap<String, String> = [
-            ("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-code/claude-sonnet-5-5[1m]"),
-            ("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME", "claude-code/claude-sonnet-5-5"),
-            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "claude-code/claude-sonnet-5-5[1m]"),
-            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "claude-code/claude-opus-4-8[1m]"),
+            (
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "claude-code/claude-sonnet-5-5[1m]",
+            ),
+            (
+                "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+                "claude-code/claude-sonnet-5-5",
+            ),
+            (
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "claude-code/claude-sonnet-5-5[1m]",
+            ),
+            (
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "claude-code/claude-opus-4-8[1m]",
+            ),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -424,7 +574,11 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["claude-code/claude-opus-4-8", "claude-code/claude-sonnet-5-5", "fable"]
+            [
+                "claude-code/claude-opus-4-8",
+                "claude-code/claude-sonnet-5-5",
+                "fable"
+            ]
         );
     }
 
@@ -450,17 +604,135 @@ mod tests {
             }),
             ..Default::default()
         });
-        let i = args.iter().position(|a| a == "--mcp-config").expect("--mcp-config");
+        let i = args
+            .iter()
+            .position(|a| a == "--mcp-config")
+            .expect("--mcp-config");
         let cfg: Value = serde_json::from_str(&args[i + 1]).expect("合法 JSON");
         let server = &cfg["mcpServers"]["monihub_tasks"];
         assert_eq!(server["type"], "http");
         assert_eq!(server["url"], "http://h/mcp-node");
-        assert_eq!(server["headers"]["Authorization"], "Bearer ${MONIHUB_NODE_TOKEN}");
-        assert!(!args.join(" ").contains("mhnt_secret"), "令牌不得出现在命令行");
+        assert_eq!(
+            server["headers"]["Authorization"],
+            "Bearer ${MONIHUB_NODE_TOKEN}"
+        );
+        assert!(
+            !args.join(" ").contains("mhnt_secret"),
+            "令牌不得出现在命令行"
+        );
         // 没有任务工具时命令与原来完全一致
         assert_eq!(
             adapter.build_command(&ExecContext::default()),
             ["-p", "--output-format", "stream-json", "--verbose"]
         );
+    }
+
+    // ---- 会话（stream）codec ----
+
+    #[test]
+    fn claude_session_command_uses_stream_input_and_resume() {
+        let adapter = ClaudeCodeAdapter;
+        assert_eq!(adapter.integration(), IntegrationMode::Stream);
+        let ctx = ExecContext::default();
+        let fresh = adapter.session(&ctx, None).unwrap();
+        assert!(fresh
+            .args
+            .windows(2)
+            .any(|w| w == ["--input-format", "stream-json"]));
+        assert!(!fresh.args.contains(&"--resume".to_string()));
+        let resumed = adapter.session(&ctx, Some("sess-9")).unwrap();
+        assert!(resumed.args.windows(2).any(|w| w == ["--resume", "sess-9"]));
+        // 空白会话 id 不触发续接
+        assert!(!adapter
+            .session(&ctx, Some("  "))
+            .unwrap()
+            .args
+            .contains(&"--resume".to_string()));
+    }
+
+    #[test]
+    fn claude_codec_encodes_user_message_and_interrupt() {
+        let mut codec = ClaudeCodec::default();
+        assert!(codec.open().is_empty());
+        let input = codec.send_input("你好");
+        let v: Value = serde_json::from_str(&input[0]).unwrap();
+        assert_eq!(v["type"], "user");
+        assert_eq!(v["message"]["role"], "user");
+        assert_eq!(v["message"]["content"][0]["text"], "你好");
+        let int = codec.interrupt();
+        let v: Value = serde_json::from_str(&int[0]).unwrap();
+        assert_eq!(v["type"], "control_request");
+        assert_eq!(v["request"]["subtype"], "interrupt");
+    }
+
+    #[test]
+    fn claude_codec_turn_end_and_session_id() {
+        let mut codec = ClaudeCodec::default();
+        let init = codec.on_line(r#"{"type":"system","subtype":"init","session_id":"s-1"}"#);
+        assert_eq!(init.session_id.as_deref(), Some("s-1"));
+        assert!(init.turn_end.is_none() && init.events.is_empty());
+
+        let text = codec
+            .on_line(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#);
+        assert_eq!(text.events, vec![AgentEvent::Text("hi".into())]);
+        assert!(text.turn_end.is_none());
+
+        let done = codec
+            .on_line(r#"{"type":"result","result":"完成","is_error":false,"session_id":"s-1"}"#);
+        assert_eq!(done.turn_end, Some(TurnEnd::Completed));
+        assert_eq!(done.events, vec![AgentEvent::Done(Some("完成".into()))]);
+
+        let failed = codec.on_line(r#"{"type":"result","result":"boom","is_error":true}"#);
+        assert_eq!(failed.turn_end, Some(TurnEnd::Failed("boom".into())));
+        assert!(failed.events.contains(&AgentEvent::Error("boom".into())));
+    }
+
+    #[test]
+    fn claude_codec_marks_interrupted_turn_and_ignores_control_response() {
+        let mut codec = ClaudeCodec::default();
+        codec.interrupt();
+        let ack = codec.on_line(r#"{"type":"control_response","response":{"subtype":"success"}}"#);
+        assert!(ack.events.is_empty() && ack.turn_end.is_none());
+        // 中断后到达的 result 视为「被打断」，不是错误，也不带最终答复
+        let end = codec.on_line(r#"{"type":"result","result":"x","is_error":false}"#);
+        assert_eq!(end.turn_end, Some(TurnEnd::Interrupted));
+        assert_eq!(end.events, vec![AgentEvent::Done(None)]);
+        // 打断标记只作用于那一轮
+        let next = codec.on_line(r#"{"type":"result","result":"ok","is_error":false}"#);
+        assert_eq!(next.turn_end, Some(TurnEnd::Completed));
+    }
+
+    #[test]
+    fn claude_codec_merges_queued_inputs_into_one_turn() {
+        let mut codec = ClaudeCodec::default();
+        codec.send_input("第一条");
+        codec.send_input("轮进行中追加的第二条");
+        // 第一个 result 只是第一条处理完，本轮尚未结束
+        let first = codec.on_line(r#"{"type":"result","result":"a","is_error":false}"#);
+        assert!(first.turn_end.is_none(), "还有排队的追加输入时不应结束本轮");
+        assert!(!first
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done(_))));
+        // 第二个 result 才是整轮结束，最终答复取最后一个
+        let second = codec.on_line(r#"{"type":"result","result":"b","is_error":false}"#);
+        assert_eq!(second.turn_end, Some(TurnEnd::Completed));
+        assert_eq!(second.events, vec![AgentEvent::Done(Some("b".into()))]);
+    }
+
+    #[test]
+    fn claude_codec_interrupt_discards_queued_turns() {
+        let mut codec = ClaudeCodec::default();
+        codec.send_input("一");
+        codec.send_input("二（排队）");
+        codec.interrupt();
+        let end = codec.on_line(r#"{"type":"result","result":"x","is_error":false}"#);
+        assert_eq!(end.turn_end, Some(TurnEnd::Interrupted));
+        // 被丢弃的排队消息产生的 result 被吞掉，不会提前结束下一轮
+        codec.send_input("三");
+        let stale = codec.on_line(r#"{"type":"result","result":"stale","is_error":false}"#);
+        assert!(stale.turn_end.is_none() && stale.events.is_empty());
+        let real = codec.on_line(r#"{"type":"result","result":"ok","is_error":false}"#);
+        assert_eq!(real.turn_end, Some(TurnEnd::Completed));
     }
 }

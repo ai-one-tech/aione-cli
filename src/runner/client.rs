@@ -23,10 +23,10 @@ use crate::db::Database;
 use super::control::{RunnerControl, STATE_CONNECTING, STATE_OFFLINE, STATE_ONLINE, STATE_PAUSED};
 use super::protocol::{
     AgentExecutionLogAckPayload, AgentTaskCancelPayload, AgentTaskDispatchPayload,
-    FsListRequestPayload, ModelTestDispatchPayload, PrepareCodeRequestPayload,
-    RunnerAgentScanPayload, RunnerEnvelope, RunnerHeartbeatPayload, RunnerRegisterPayload, ACK,
-    AGENT_SCAN_RESULT, HEARTBEAT, MODEL_TEST_DISPATCH, NACK, PING, PONG, REGISTER, REGISTER_ACK,
-    REGISTER_NACK, SCAN_AGENTS_REQUEST,
+    AgentTaskInputPayload, FsListRequestPayload, FsReadRequestPayload, ModelTestDispatchPayload,
+    PrepareCodeRequestPayload, RunnerAgentScanPayload, RunnerEnvelope, RunnerHeartbeatPayload,
+    RunnerRegisterPayload, ACK, AGENT_SCAN_RESULT, HEARTBEAT, MODEL_TEST_DISPATCH, NACK, PING,
+    PONG, REGISTER, REGISTER_ACK, REGISTER_NACK, SCAN_AGENTS_REQUEST,
 };
 use super::{
     agent_scan, cli_invoker::CliInvoker, model_test_executor::ModelTestExecutor, signature,
@@ -584,6 +584,25 @@ async fn handle_incoming(
                 }
             }
         }
+        super::protocol::AGENT_TASK_INPUT => {
+            match envelope
+                .payload
+                .as_ref()
+                .map(|value| serde_json::from_value::<AgentTaskInputPayload>(value.clone()))
+            {
+                Some(Ok(payload)) => {
+                    tracing::info!(execution_id = %payload.execution_id, "received agent task input");
+                    control.event(
+                        "info",
+                        format!("收到追加输入：execution_id={}", payload.execution_id),
+                    );
+                    task_executor.handle_input(payload)
+                }
+                _ => {
+                    tracing::warn!(msg_id = %envelope.msg_id, "AgentTaskInput payload missing or invalid");
+                }
+            }
+        }
         super::protocol::FS_LIST_REQUEST => {
             match envelope
                 .payload
@@ -593,6 +612,18 @@ async fn handle_incoming(
                 Some(Ok(payload)) => spawn_fs_list(outbound_tx.clone(), identity.clone(), payload),
                 _ => {
                     tracing::warn!(msg_id = %envelope.msg_id, "FsListRequest payload missing or invalid");
+                }
+            }
+        }
+        super::protocol::FS_READ_REQUEST => {
+            match envelope
+                .payload
+                .as_ref()
+                .map(|value| serde_json::from_value::<FsReadRequestPayload>(value.clone()))
+            {
+                Some(Ok(payload)) => spawn_fs_read(outbound_tx.clone(), identity.clone(), payload),
+                _ => {
+                    tracing::warn!(msg_id = %envelope.msg_id, "FsReadRequest payload missing or invalid");
                 }
             }
         }
@@ -878,7 +909,11 @@ fn spawn_git_refresh(
     request: super::protocol::GitRefreshRequestPayload,
 ) {
     tokio::spawn(async move {
-        let items = scanner.lock().await.refresh(&request.items).await;
+        let items = if request.inspect {
+            scanner.lock().await.inspect(&request.items).await
+        } else {
+            scanner.lock().await.refresh(&request.items).await
+        };
         send_signed(
             &outbound_tx,
             &identity,
@@ -965,7 +1000,12 @@ fn spawn_fs_list(
         let request_id = request.request_id.clone();
         let path = request.path.clone();
         let response = match tokio::task::spawn_blocking(move || {
-            super::fs_list::handle_request(&request.request_id, request.path.as_deref())
+            super::fs_list::handle_request(
+                &request.request_id,
+                request.path.as_deref(),
+                request.include_files,
+                request.root.as_deref(),
+            )
         })
         .await
         {
@@ -977,6 +1017,7 @@ fn spawn_fs_list(
                     path: path.unwrap_or_default(),
                     parent: None,
                     dirs: Vec::new(),
+                    files: Vec::new(),
                     truncated: false,
                     error: Some(format!("Runner 浏览目录时内部出错：{error}")),
                 }
@@ -995,6 +1036,59 @@ fn spawn_fs_list(
             }
             Err(error) => {
                 tracing::warn!(%error, "failed to serialize fs list envelope to json");
+            }
+        }
+    });
+}
+
+/// 异步处理一次文件读取：阻塞读取放进 `spawn_blocking`，结果签名后发回。
+fn spawn_fs_read(
+    outbound_tx: mpsc::UnboundedSender<Message>,
+    identity: RunnerIdentity,
+    request: FsReadRequestPayload,
+) {
+    tokio::spawn(async move {
+        let Some(secret) = identity.runner_secret.clone() else {
+            return;
+        };
+        let request_id = request.request_id.clone();
+        let path = request.path.clone();
+        let response = match tokio::task::spawn_blocking(move || {
+            super::fs_read::handle_request(
+                &request.request_id,
+                &request.path,
+                &request.root,
+                request.max_bytes,
+            )
+        })
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(%error, "fs read task panicked");
+                super::protocol::FsReadResponsePayload {
+                    request_id,
+                    path: path.clone(),
+                    size: 0,
+                    content: None,
+                    reason: None,
+                    error: Some(format!("Runner 读取文件 {path} 时内部出错：{error}")),
+                }
+            }
+        };
+        let Ok(payload_value) = serde_json::to_value(&response) else {
+            tracing::warn!("failed to serialize fs read response; dropping");
+            return;
+        };
+        let mut envelope =
+            RunnerEnvelope::new(super::protocol::FS_READ_RESPONSE, Some(payload_value));
+        sign_envelope(&mut envelope, &secret);
+        match envelope.to_json() {
+            Ok(json) => {
+                let _ = outbound_tx.send(Message::Text(json));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to serialize fs read envelope to json");
             }
         }
     });
@@ -1027,10 +1121,14 @@ fn build_register_envelope(
             super::protocol::CAP_TASK_CANCEL.to_string(),
             super::protocol::CAP_WORK_DIR.to_string(),
             super::protocol::CAP_FS_LIST.to_string(),
+            super::protocol::CAP_FS_READ.to_string(),
             super::protocol::CAP_PREPARE_CODE.to_string(),
             super::protocol::CAP_GIT.to_string(),
             super::protocol::CAP_TASK_TOOLS.to_string(),
+            super::protocol::CAP_TASK_INPUT.to_string(),
+            super::protocol::CAP_TASK_RICH_INPUT.to_string(),
         ]),
+        code_root: super::prepare_code::code_root(),
     };
     let mut envelope = RunnerEnvelope::new(
         REGISTER,

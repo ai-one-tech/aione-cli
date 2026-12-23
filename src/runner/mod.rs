@@ -13,7 +13,8 @@
 //!   设计见 `docs/superpowers/specs/2026-10-09-cli-invoker-design.md`。
 //! - [`task_executor`]：智能体任务执行（AgentTaskDispatch → cli_invoker → HTTP 结果回传）。
 //! - [`model_test_executor`]：模型可用性测试（ModelTestDispatch → cli_invoker → HTTP 结果回传）。
-//! - [`fs_list`]：目录浏览（FsListRequest → FsListResponse，只读、仅目录）。
+//! - [`fs_list`]：目录浏览（FsListRequest → FsListResponse，只读；可选返回文件）。
+//! - [`fs_read`]：文本文件读取（FsReadRequest → FsReadResponse，只读、限定查看目录内）。
 //! - [`prepare_code`]：流水线代码目录准备（PrepareCodeRequest → PrepareCodeResponse，切分支、拉取、worktree）。
 //! - [`control`]：控制面（状态快照 / 事件日志 / restart·pause·resume 命令，经 sqlite 跨进程桥接）。
 //! - [`api`]：Runner 管理页面的 HTTP 接口（`/api/runner/*`）。
@@ -29,12 +30,15 @@ pub mod commit_message;
 pub mod control;
 pub mod exec_log;
 pub mod fs_list;
+pub mod fs_read;
 pub mod git_report;
 pub mod identity;
 pub mod model_test_executor;
 pub mod prepare_code;
 pub mod process_runner;
 pub mod protocol;
+pub mod rich_input;
+pub mod session_runner;
 pub mod signature;
 pub mod sysinfo_collector;
 pub mod task_executor;

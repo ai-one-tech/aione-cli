@@ -11,11 +11,34 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use super::protocol::{GitAppStatus, GitAuthor, GitWatchItem};
+use super::protocol::{GitAppStatus, GitAuthor, GitDirtyFile, GitWatchItem};
 use crate::git::{
     collect_state, pick_remote, resolve_repo_root, run_git, RepoState, FETCH_TIMEOUT, READ_TIMEOUT,
     WRITE_TIMEOUT,
 };
+
+/// 检查模式最多返回的未提交文件数。
+const MAX_DIRTY_FILES: usize = 200;
+
+/// 解析 `git status --porcelain -z` 输出：每项 `XY path`，重命名/复制后面多跟一个原路径（跳过）。
+pub fn parse_porcelain_z(raw: &str) -> Vec<GitDirtyFile> {
+    let mut out = Vec::new();
+    let mut parts = raw.split('\0');
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 || entry.as_bytes().get(2) != Some(&b' ') {
+            continue;
+        }
+        let status = &entry[..2];
+        out.push(GitDirtyFile {
+            status: status.to_string(),
+            path: entry[3..].to_string(),
+        });
+        if status.contains('R') || status.contains('C') {
+            parts.next();
+        }
+    }
+    out
+}
 
 /// 本地状态扫描周期。
 pub const GIT_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -67,6 +90,7 @@ fn to_status(app_id: &str, dir: &str, st: &RepoState) -> GitAppStatus {
         operation: st.operation.clone(),
         fetched_at: st.last_fetch_at.map(|t| t.to_rfc3339()),
         error: fetch_error,
+        ..Default::default()
     }
 }
 
@@ -157,6 +181,46 @@ impl GitScanner {
             let (status, st) = collect(&item.app_id, &item.dir, &entry.prev, Some(true)).await;
             entry.prev = st;
             entry.last_reported = Some(status.clone());
+            out.push(status);
+        }
+        out
+    }
+
+    /// 检查模式：只读本地状态并带回未提交文件，不 fetch、不记入监控清单。
+    /// 目录不存在视为「没有未提交内容」（`ok=true`、`dirty_count=0`）。
+    pub async fn inspect(&self, items: &[GitWatchItem]) -> Vec<GitAppStatus> {
+        let mut out = Vec::new();
+        for item in items {
+            if !Path::new(&item.dir).is_dir() {
+                out.push(GitAppStatus {
+                    app_id: item.app_id.clone(),
+                    ok: true,
+                    ..Default::default()
+                });
+                continue;
+            }
+            let (mut status, _) =
+                collect(&item.app_id, &item.dir, &RepoState::default(), None).await;
+            if status.ok {
+                match run_git(
+                    Path::new(&item.dir),
+                    &["status", "--porcelain", "-z"],
+                    READ_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(raw) => {
+                        let mut files = parse_porcelain_z(&raw);
+                        status.dirty_count = files.len() as u32;
+                        files.truncate(MAX_DIRTY_FILES);
+                        status.dirty_files = files;
+                    }
+                    Err(e) => {
+                        status.ok = false;
+                        status.error = Some(format!("读取未提交文件失败：目录 {}：{e}", item.dir));
+                    }
+                }
+            }
             out.push(status);
         }
         out
@@ -403,6 +467,42 @@ mod tests {
         assert!(s.scan_changed().await.is_empty(), "无变化不应再上报");
         std::fs::write(d.join("c.txt"), "y").unwrap();
         assert_eq!(s.scan_changed().await[0].dirty_count, 2);
+    }
+
+    #[test]
+    fn porcelain_z_parses_status_paths_and_skips_rename_source() {
+        let raw = " M a.txt\0?? dir/b.txt\0R  new name.txt\0old.txt\0A  c.txt\0";
+        let files = parse_porcelain_z(raw);
+        let got: Vec<(&str, &str)> = files
+            .iter()
+            .map(|f| (f.status.as_str(), f.path.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (" M", "a.txt"),
+                ("??", "dir/b.txt"),
+                ("R ", "new name.txt"),
+                ("A ", "c.txt"),
+            ]
+        );
+        assert!(parse_porcelain_z("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn inspect_lists_dirty_files_without_touching_watch_set() {
+        let d = repo();
+        std::fs::write(d.join("b.txt"), "x").unwrap();
+        let missing = d.join("nope");
+        let s = GitScanner::new();
+        let out = s.inspect(&[item("w1", &d), item("w2", &missing)]).await;
+        assert!(out[0].ok);
+        assert_eq!(out[0].dirty_count, 1);
+        assert_eq!(out[0].dirty_files[0].path, "b.txt");
+        assert_eq!(out[0].dirty_files[0].status, "??");
+        // 目录不存在 = 没有未提交内容
+        assert!(out[1].ok && out[1].dirty_count == 0 && out[1].dirty_files.is_empty());
+        assert!(s.entries.is_empty(), "检查不应写入监控清单");
     }
 
     #[tokio::test]

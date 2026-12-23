@@ -26,6 +26,20 @@ impl LogBuffer {
         }
     }
 
+    /// 续聊：序号接着服务端已有的最大序号继续（同一执行跨轮序号不重复）。
+    pub fn with_base(base_seq: i64) -> Self {
+        Self {
+            next_seq: base_seq.max(0) + 1,
+            ..Self::new()
+        }
+    }
+
+    /// 新一轮开始：重新打开已关闭的缓冲，序号保持连续。
+    pub fn reopen(&mut self, base_seq: i64) {
+        self.closed = false;
+        self.next_seq = self.next_seq.max(base_seq.max(0) + 1);
+    }
+
     /// 追加一条日志；超长内容切成多个连续序号的分片。返回本次新产生的分片。
     pub fn push(&mut self, kind: &str, content: &str, ts: DateTime<Utc>) -> Vec<AgentLogChunk> {
         let mut created = Vec::new();
@@ -103,6 +117,20 @@ pub fn into_batches(chunks: Vec<AgentLogChunk>) -> Vec<Vec<AgentLogChunk>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_up_turn_continues_seq_from_base() {
+        let mut buffer = LogBuffer::with_base(7);
+        let chunks = buffer.push("text", "a", Utc::now());
+        assert_eq!(chunks[0].seq, 8);
+        buffer.close();
+        buffer.reopen(3); // base 小于已分配序号时不回退
+        assert!(!buffer.is_finished());
+        assert_eq!(buffer.push("text", "b", Utc::now())[0].seq, 9);
+        buffer.close();
+        buffer.reopen(20);
+        assert_eq!(buffer.push("text", "c", Utc::now())[0].seq, 21);
+    }
 
     #[test]
     fn long_content_is_split_on_char_boundaries_with_continuous_seq() {

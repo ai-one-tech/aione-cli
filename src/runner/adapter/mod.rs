@@ -14,9 +14,11 @@ use super::protocol::{SkillInfo, SkillScope};
 
 mod claude_code;
 mod codex;
+mod session;
 
 pub use claude_code::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
+pub use session::{CodecStep, IntegrationMode, SessionCodec, SessionLaunch, TurnEnd};
 
 /// 统一输出事件：适配器把各智能体的原始输出行解析为这几类。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +65,8 @@ pub struct ExecContext {
     pub work_dir: Option<PathBuf>,
     /// 节点任务工具授权；`Some` 时适配器把它配置成 MCP（令牌走环境变量 [`TASK_TOOLS_TOKEN_ENV`]）。
     pub task_tools: Option<super::protocol::TaskToolsGrant>,
+    /// 额外可访问的目录（CLI 的 `--add-dir`）；只在进程启动时生效。
+    pub extra_dirs: Vec<PathBuf>,
 }
 
 /// 任务工具令牌的环境变量名；命令行与日志里只出现这个名字，不出现令牌本身。
@@ -94,6 +98,14 @@ pub trait AgentAdapter: Send + Sync {
     fn build_command(&self, ctx: &ExecContext) -> Vec<String>;
     /// 把一行 stdout 解析为统一事件；无法识别的行必须落为 [`AgentEvent::Raw`]。
     fn parse_output(&self, line: &str) -> Vec<AgentEvent>;
+    /// 集成方式：默认 stream（长驻进程 + 双向流）；不支持的智能体回退为一次性执行。
+    fn integration(&self) -> IntegrationMode {
+        IntegrationMode::OneShot
+    }
+    /// stream 模式的启动方案；`resume` 为 provider 会话 id 时续接该会话（进程已丢失时的回退）。
+    fn session(&self, _ctx: &ExecContext, _resume: Option<&str>) -> Option<SessionLaunch> {
+        None
+    }
 }
 
 /// 内置适配器注册表。未在此注册的智能体不会被上报为可执行。

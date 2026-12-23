@@ -72,9 +72,9 @@ async fn get_runner(State(state): State<AppState>) -> ApiResult {
             )
             .ok()
         });
-        let parsed = snapshot.as_ref().and_then(|(data, _)| {
-            serde_json::from_str::<RunnerSnapshot>(data).ok()
-        });
+        let parsed = snapshot
+            .as_ref()
+            .and_then(|(data, _)| serde_json::from_str::<RunnerSnapshot>(data).ok());
         (identity, parsed, snapshot.map(|(_, t)| t))
     })
     .await
@@ -155,7 +155,12 @@ async fn update_config(
             }
             runner.runner_id = Some(worker_id.to_string());
         }
-        if let Some(token) = req.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(token) = req
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
             runner.runner_secret = Some(token.to_string());
         }
         if let Some(server_url) = req.server_url.as_deref().map(str::trim) {
@@ -218,20 +223,27 @@ async fn start(State(state): State<AppState>) -> ApiResult {
             .conn()
             .ok()
             .and_then(|conn| {
-                conn.query_row("select updated_at from runner_state where id = 1", [], |row| {
-                    row.get::<_, String>(0)
-                })
+                conn.query_row(
+                    "select updated_at from runner_state where id = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
                 .ok()
             })
             .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
-            .is_some_and(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds() <= SNAPSHOT_STALE_SECS);
+            .is_some_and(|t| {
+                (Utc::now() - t.with_timezone(&Utc)).num_seconds() <= SNAPSHOT_STALE_SECS
+            });
         (identity, alive)
     })
     .await
     .map_err(internal)?;
-    let identity = identity
-        .map_err(internal)?
-        .ok_or_else(|| err(StatusCode::CONFLICT, "本机尚未生成 Runner 身份，需要先使用 --runner-* 参数启动一次"))?;
+    let identity = identity.map_err(internal)?.ok_or_else(|| {
+        err(
+            StatusCode::CONFLICT,
+            "本机尚未生成 Runner 身份，需要先使用 --runner-* 参数启动一次",
+        )
+    })?;
 
     if alive {
         return Err(err(StatusCode::CONFLICT, "Runner 已在运行"));
@@ -242,8 +254,14 @@ async fn start(State(state): State<AppState>) -> ApiResult {
 
     let paths = state.inner.paths.clone();
     tokio::spawn(async move {
-        if let Err(error) =
-            super::client::run(paths, identity.workspace_id, identity.server_url, None, false).await
+        if let Err(error) = super::client::run(
+            paths,
+            identity.workspace_id,
+            identity.server_url,
+            None,
+            false,
+        )
+        .await
         {
             tracing::error!(error = %error, "runner client exited with error");
         }
@@ -274,8 +292,9 @@ async fn list_events(State(state): State<AppState>, Query(q): Query<LimitQuery>)
     let db = state.inner.db.clone();
     let items = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
         let conn = db.conn()?;
-        let mut stmt = conn
-            .prepare("select id, ts, level, message from runner_events order by id desc limit ?1")?;
+        let mut stmt = conn.prepare(
+            "select id, ts, level, message from runner_events order by id desc limit ?1",
+        )?;
         let rows = stmt.query_map([limit], |row| {
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,

@@ -7,12 +7,27 @@
 //! - 凭证不由服务端下发，沿用本机已有的 git 访问方式（ssh 密钥、credential helper）。
 //! - 所有错误信息都带仓库地址、分支、绝对目录与失败环节。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use super::protocol::{
     PrepareCodeApp, PrepareCodeAppResult, PrepareCodeRequestPayload, PrepareCodeResponsePayload,
 };
+
+/// 本 Runner 的代码根目录：环境变量 `AIONE_CODE_ROOT`（须为绝对路径）优先，
+/// 否则 `~/.aione/workspaces`。注册时上报给服务端，由服务端在其下统一规划各应用目录。
+pub fn code_root() -> Option<String> {
+    if let Ok(v) = std::env::var("AIONE_CODE_ROOT") {
+        let v = v.trim().trim_end_matches('/').to_string();
+        if Path::new(&v).is_absolute() {
+            return Some(v);
+        }
+        tracing::warn!(value = %v, "AIONE_CODE_ROOT 不是绝对路径，已忽略");
+    }
+    dirs::home_dir().map(|h| h.join(".aione").join("workspaces").display().to_string())
+}
 
 pub fn handle_request(request: &PrepareCodeRequestPayload) -> PrepareCodeResponsePayload {
     let apps = request
@@ -35,21 +50,102 @@ pub fn handle_request(request: &PrepareCodeRequestPayload) -> PrepareCodeRespons
     }
 }
 
+/// 网络类 git 命令（clone / fetch）的超时；需明显小于服务端等待 Runner 响应的 600 秒。
+const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(240);
+/// 本地 git 命令（status / checkout / worktree 等）的超时。
+const GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// ssh 连接参数：禁止交互、限制建连时间，并用心跳让半开连接在约 45 秒内断开，
+/// 避免 `git fetch` 在网络抖动后永远挂起。用户已配置 `GIT_SSH_COMMAND` 时不覆盖。
+const DEFAULT_GIT_SSH_COMMAND: &str =
+    "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3";
+
+fn git_timeout(args: &[&str]) -> Duration {
+    match args.first().copied() {
+        Some("clone") | Some("fetch") => GIT_NETWORK_TIMEOUT,
+        _ => GIT_LOCAL_TIMEOUT,
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
+    run_git(dir, args, git_timeout(args))
+}
+
+fn run_git(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| format!("无法执行 git：{e}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr)
-            .chars()
-            .take(1500)
-            .collect())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", DEFAULT_GIT_SSH_COMMAND);
     }
+    // 独立进程组：超时时连同 git 派生的 ssh 等子进程一并结束
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("无法执行 git：{e}"))?;
+    let pid = child.id();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(r) = stdout.as_mut() {
+            let _ = r.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(r) = stderr.as_mut() {
+            let _ = r.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                kill_process_group(&mut child, pid);
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!(
+                    "git {} 执行超过 {} 秒未完成，已终止（目录 {}，请检查到远端仓库的网络与 ssh 连通性）",
+                    args.join(" "),
+                    timeout.as_secs(),
+                    dir.display()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("等待 git 结束失败：{e}")),
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    if status.success() {
+        Ok(stdout.trim().to_string())
+    } else {
+        Err(stderr.chars().take(1500).collect())
+    }
+}
+
+fn kill_process_group(child: &mut Child, pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill();
 }
 
 /// `git worktree list --porcelain` 输出中，`branch` 是否已被某个工作树检出。
@@ -108,6 +204,20 @@ fn prepare_app(app: &PrepareCodeApp, mode: &str, node_id: &str) -> PrepareCodeAp
             return result;
         }
     }
+    // 应用的仓库地址可能被修改：保证 origin 指向服务端下发的当前地址（不动工作区）
+    match git(base, &["remote", "get-url", "origin"]) {
+        Ok(cur) if cur.trim() != app.repository_url.trim() => {
+            if let Err(e) = git(base, &["remote", "set-url", "origin", &app.repository_url]) {
+                result.error = Some(ctx("更新 origin 地址", e));
+                return result;
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            result.error = Some(ctx("读取 origin 地址", e));
+            return result;
+        }
+    }
     match git(base, &["status", "--porcelain"]) {
         Err(e) => {
             result.error = Some(ctx("检查工作区状态", e));
@@ -128,6 +238,7 @@ fn prepare_app(app: &PrepareCodeApp, mode: &str, node_id: &str) -> PrepareCodeAp
             result.sync = Some("synced".into());
         }
     }
+    cleanup_stale_branch_dirs(base);
     if mode == "worktree" {
         match create_worktree(base, &app.branch, node_id) {
             Ok((dir, temp)) => {
@@ -140,6 +251,51 @@ fn prepare_app(app: &PrepareCodeApp, mode: &str, node_id: &str) -> PrepareCodeAp
         result.dir = Some(app.base_dir.clone());
     }
     result
+}
+
+/// 清理同一应用下旧分支留下的目录（`<应用编码>@<其他分支段>`，与当前目录同级）。
+/// 只清理「工作区干净、没有未推送提交、没有节点 worktree」的目录，否则保留并记 warn。
+fn cleanup_stale_branch_dirs(current: &Path) {
+    let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+        return;
+    };
+    let name = name.to_string_lossy().to_string();
+    let Some((code, _)) = name.split_once('@') else {
+        return;
+    };
+    let prefix = format!("{code}@");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let other = entry.file_name().to_string_lossy().to_string();
+        let dir = entry.path();
+        if other == name || !other.starts_with(&prefix) || !dir.join(".git").exists() {
+            continue;
+        }
+        let wt_root = parent.join(".aione-worktrees").join(&other);
+        let has_worktrees = std::fs::read_dir(&wt_root)
+            .map(|mut r| r.next().is_some())
+            .unwrap_or(false);
+        let clean = matches!(
+            (
+                git(&dir, &["status", "--porcelain"]),
+                git(&dir, &["log", "--branches", "--not", "--remotes", "--oneline"]),
+            ),
+            (Ok(d), Ok(u)) if d.is_empty() && u.is_empty()
+        );
+        if has_worktrees || !clean {
+            tracing::warn!(dir = %dir.display(), "旧分支目录有未提交/未推送内容或节点 worktree，已保留未清理");
+            continue;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&wt_root);
+                tracing::info!(dir = %dir.display(), "已清理旧分支目录");
+            }
+            Err(e) => tracing::warn!(dir = %dir.display(), error = %e, "清理旧分支目录失败"),
+        }
+    }
 }
 
 /// fetch 后切到开发分支并快进，不重置：保留智能体此前在本地分支上的提交。
@@ -238,6 +394,21 @@ fn cleanup_app(app: &PrepareCodeApp) -> PrepareCodeAppResult {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn run_git_超时后终止进程() {
+        let dir = std::env::temp_dir();
+        // 假的 ssh：挂起不返回，模拟半开连接
+        let started = Instant::now();
+        let r = run_git(
+            &dir,
+            &["-c", "alias.hang=!sleep 30", "hang"],
+            Duration::from_millis(500),
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(r.unwrap_err().contains("已终止"));
+    }
+
     fn run(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
             .args(args)
@@ -328,6 +499,43 @@ mod tests {
         let c = cleanup_app(&a);
         assert_eq!(c.error, None);
         assert!(!Path::new(&wt).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_branch_dirs_are_cleaned_only_when_clean_and_origin_is_repaired() {
+        let (root, bare, _seed) = setup();
+        let mk = |n: &str| {
+            let mut a = app(&root, &bare);
+            a.base_dir = root.join(format!("wf/{n}")).display().to_string();
+            a
+        };
+        let cur = mk("app@dev-1");
+        let clean_old = mk("app@old-2");
+        let dirty_old = mk("app@old-3");
+        // 旧分支目录用 clone 直接造，避免 prepare 本身触发清理
+        for a in [&clean_old, &dirty_old] {
+            std::fs::create_dir_all(Path::new(&a.base_dir).parent().unwrap()).unwrap();
+            run(
+                &root,
+                &["clone", bare.to_str().unwrap(), a.base_dir.as_str()],
+            );
+        }
+        std::fs::write(Path::new(&dirty_old.base_dir).join("a.txt"), "wip").unwrap();
+        assert_eq!(prepare_app(&cur, "shared", "n").error, None);
+        // origin 被改错后，再次准备应被修正
+        git(
+            Path::new(&cur.base_dir),
+            &["remote", "set-url", "origin", "/nonexistent/x.git"],
+        )
+        .unwrap();
+        assert_eq!(prepare_app(&cur, "shared", "n").error, None);
+        assert_eq!(
+            git(Path::new(&cur.base_dir), &["remote", "get-url", "origin"]).unwrap(),
+            cur.repository_url
+        );
+        assert!(!Path::new(&clean_old.base_dir).exists());
+        assert!(Path::new(&dirty_old.base_dir).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

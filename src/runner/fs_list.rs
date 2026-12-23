@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::protocol::{FsDirEntry, FsListResponsePayload};
+use super::protocol::{FsDirEntry, FsFileEntry, FsListResponsePayload};
 
 /// 可浏览根目录配置项（绝对路径）。未设置或为空表示不限制。
 pub const FS_ROOT_ENV: &str = "AIONE_RUNNER_FS_ROOT";
@@ -17,12 +17,33 @@ pub const FS_ROOT_ENV: &str = "AIONE_RUNNER_FS_ROOT";
 pub const MAX_DIR_ENTRIES: usize = 500;
 
 /// 处理一次目录浏览请求；失败时 `error` 非空（含绝对路径），`dirs` 为空。
-pub fn handle_request(request_id: &str, path: Option<&str>) -> FsListResponsePayload {
+pub fn handle_request(
+    request_id: &str,
+    path: Option<&str>,
+    include_files: bool,
+    view_root: Option<&str>,
+) -> FsListResponsePayload {
     let root = browse_root_from_env();
-    list_dirs(request_id, path, root.as_deref())
+    let opts = ListOptions {
+        include_files,
+        view_root: view_root
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(PathBuf::from),
+    };
+    list_entries(request_id, path, root.as_deref(), &opts)
 }
 
-fn browse_root_from_env() -> Option<PathBuf> {
+/// 目录列举选项。
+#[derive(Debug, Default, Clone)]
+pub struct ListOptions {
+    /// 同时返回文件；此时只隐藏 `.git`，其他点文件/目录正常展示。
+    pub include_files: bool,
+    /// 访问范围根目录（须为绝对路径，规范化后比较）。
+    pub view_root: Option<PathBuf>,
+}
+
+pub(crate) fn browse_root_from_env() -> Option<PathBuf> {
     let raw = std::env::var(FS_ROOT_ENV).ok()?;
     let raw = raw.trim();
     if raw.is_empty() {
@@ -36,10 +57,20 @@ fn browse_root_from_env() -> Option<PathBuf> {
     )
 }
 
+#[cfg(test)]
 pub fn list_dirs(
     request_id: &str,
     path: Option<&str>,
     root: Option<&Path>,
+) -> FsListResponsePayload {
+    list_entries(request_id, path, root, &ListOptions::default())
+}
+
+pub fn list_entries(
+    request_id: &str,
+    path: Option<&str>,
+    root: Option<&Path>,
+    opts: &ListOptions,
 ) -> FsListResponsePayload {
     let requested = path.map(str::trim).filter(|p| !p.is_empty());
     let target = match requested {
@@ -52,6 +83,7 @@ pub fn list_dirs(
         path: shown.clone(),
         parent: None,
         dirs: Vec::new(),
+        files: Vec::new(),
         truncated: false,
         error: Some(message),
     };
@@ -72,30 +104,73 @@ pub fn list_dirs(
             ));
         }
     }
+    if let Some(view_root) = opts.view_root.as_deref() {
+        match std::fs::canonicalize(view_root).map(strip_verbatim) {
+            Ok(view_root) if canonical.starts_with(&view_root) => {}
+            Ok(view_root) => {
+                return fail(format!(
+                    "目录 {abs} 超出查看目录 {}（可能经符号链接指向目录外）",
+                    view_root.display()
+                ))
+            }
+            Err(error) => {
+                return fail(format!(
+                    "查看目录不存在或不可访问：{}（{error}）",
+                    view_root.display()
+                ))
+            }
+        }
+    }
     let read = match std::fs::read_dir(&canonical) {
         Ok(read) => read,
         Err(error) => return fail(format!("无权限读取目录：{abs}（{error}）")),
     };
 
     let mut names: Vec<String> = Vec::new();
+    let mut files: Vec<FsFileEntry> = Vec::new();
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') {
+        let hidden = if opts.include_files {
+            name == ".git"
+        } else {
+            name.starts_with('.')
+        };
+        if hidden {
             continue;
         }
-        // `Path::is_dir` 跟随符号链接；读不到元信息的条目直接跳过，不让单个坏条目拖垮整次浏览
-        if entry.path().is_dir() {
+        // `Path::metadata` 跟随符号链接；读不到元信息的条目直接跳过，不让单个坏条目拖垮整次浏览
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        if meta.is_dir() {
             names.push(name);
+        } else if opts.include_files && meta.is_file() {
+            let symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+            files.push(FsFileEntry {
+                name,
+                size: meta.len(),
+                symlink,
+            });
         }
     }
     names.sort();
-    let truncated = names.len() > MAX_DIR_ENTRIES;
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    // 目录与文件合计不超过上限，目录优先保留
+    let truncated = names.len() + files.len() > MAX_DIR_ENTRIES;
     names.truncate(MAX_DIR_ENTRIES);
+    files.truncate(MAX_DIR_ENTRIES.saturating_sub(names.len()));
 
     // 已在可浏览根目录或文件系统根时没有"上一级"
     let parent = canonical
         .parent()
         .filter(|p| root.is_none_or(|r| p.starts_with(r)))
+        .filter(|p| {
+            opts.view_root
+                .as_deref()
+                .and_then(|v| std::fs::canonicalize(v).ok())
+                .map(strip_verbatim)
+                .is_none_or(|v| p.starts_with(v))
+        })
         .map(|p| p.display().to_string());
 
     FsListResponsePayload {
@@ -103,6 +178,7 @@ pub fn list_dirs(
         path: abs,
         parent,
         dirs: names.into_iter().map(|name| FsDirEntry { name }).collect(),
+        files,
         truncated,
         error: None,
     }
@@ -122,7 +198,7 @@ fn default_dir(root: Option<&Path>) -> PathBuf {
 }
 
 /// Windows 的 `canonicalize` 会返回 `\\?\C:\...`，对用户展示/回传时去掉该前缀。
-fn strip_verbatim(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let text = path.display().to_string();
@@ -246,5 +322,66 @@ mod tests {
         let res = list_dirs("r1", None, None);
         assert!(res.error.is_none(), "{:?}", res.error);
         assert!(!res.path.is_empty());
+    }
+
+    #[test]
+    fn include_files_lists_files_with_size_and_hides_only_dot_git() {
+        let tmp = TempDir::new();
+        std::fs::create_dir(tmp.0.join("src")).unwrap();
+        std::fs::create_dir(tmp.0.join(".git")).unwrap();
+        std::fs::create_dir(tmp.0.join(".github")).unwrap();
+        std::fs::write(tmp.0.join("b.txt"), "hello").unwrap();
+        std::fs::write(tmp.0.join(".env"), "A=1").unwrap();
+        let opts = ListOptions {
+            include_files: true,
+            view_root: Some(tmp.0.clone()),
+        };
+        let res = list_entries("r1", tmp.0.to_str(), None, &opts);
+        assert!(res.error.is_none(), "{:?}", res.error);
+        let dirs: Vec<&str> = res.dirs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(dirs, vec![".github", "src"]);
+        let files: Vec<(&str, u64)> = res
+            .files
+            .iter()
+            .map(|f| (f.name.as_str(), f.size))
+            .collect();
+        assert_eq!(files, vec![(".env", 3), ("b.txt", 5)]);
+        // 不带 include_files 时行为不变：只有非隐藏目录
+        let plain = list_dirs("r1", tmp.0.to_str(), None);
+        assert!(plain.files.is_empty());
+        assert_eq!(plain.dirs.len(), 1);
+    }
+
+    #[test]
+    fn view_root_blocks_outside_path() {
+        let tmp = TempDir::new();
+        let inside = tmp.0.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let opts = ListOptions {
+            include_files: true,
+            view_root: Some(inside.clone()),
+        };
+        let res = list_entries("r1", tmp.0.to_str(), None, &opts);
+        assert!(res.error.expect("error").contains("超出查看目录"));
+        // 根目录自身没有上一级
+        let at_root = list_entries("r1", inside.to_str(), None, &opts);
+        assert!(at_root.error.is_none() && at_root.parent.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_dir_pointing_outside_view_root_is_rejected() {
+        let tmp = TempDir::new();
+        let inside = tmp.0.join("inside");
+        let outside = tmp.0.join("outside");
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, inside.join("link")).unwrap();
+        let opts = ListOptions {
+            include_files: true,
+            view_root: Some(inside.clone()),
+        };
+        let res = list_entries("r1", inside.join("link").to_str(), None, &opts);
+        assert!(res.error.is_some());
     }
 }

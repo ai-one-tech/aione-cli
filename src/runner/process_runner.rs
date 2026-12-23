@@ -319,7 +319,7 @@ fn signal_group(pid: u32, signal: libc::c_int) {
 
 /// 终止子进程及其全部子进程：Unix 先 SIGTERM 进程组，宽限期后 SIGKILL；
 /// Windows 用 `taskkill /T /F` 终止整棵进程树。
-async fn terminate_tree(child: &Arc<Mutex<Child>>, pid: Option<u32>) {
+pub(super) async fn terminate_tree(child: &Arc<Mutex<Child>>, pid: Option<u32>) {
     #[cfg(unix)]
     {
         let Some(pid) = pid else {
