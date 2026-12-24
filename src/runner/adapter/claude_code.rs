@@ -342,6 +342,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             "--output-format".to_string(),
             "stream-json".to_string(),
             "--verbose".to_string(),
+            "--include-partial-messages".to_string(),
         ];
         args.extend(common_args(ctx));
         args
@@ -359,6 +360,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             "--output-format".to_string(),
             "stream-json".to_string(),
             "--verbose".to_string(),
+            "--include-partial-messages".to_string(),
         ];
         args.extend(common_args(ctx));
         if let Some(id) = resume.map(str::trim).filter(|v| !v.is_empty()) {
@@ -378,8 +380,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
         match value.get("type").and_then(Value::as_str) {
             // 启动/钩子等会话元信息，对用户无意义。
             Some("system") => Vec::new(),
-            Some("assistant") => parse_content_blocks(&value, false),
-            Some("user") => parse_content_blocks(&value, true),
+            // 逐字增量（`--include-partial-messages`）：只取文本增量，其余流事件无需上报。
+            Some("stream_event") => parse_stream_event(&value),
+            Some("assistant") => {
+                // 主会话的文本已由增量事件上报，完整消息里的文本不再重复；
+                // 子 agent（parent_tool_use_id 非空）没有增量，保留文本。
+                let streamed = value.get("parent_tool_use_id").is_some_and(Value::is_null);
+                parse_content_blocks(&value, false, streamed)
+            }
+            Some("user") => parse_content_blocks(&value, true, false),
             Some("result") => {
                 let text = value
                     .get("result")
@@ -403,13 +412,41 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 }
 
-fn parse_content_blocks(value: &Value, from_user: bool) -> Vec<AgentEvent> {
+/// `stream_event`：仅主会话的 `text_delta` 转为文本事件。
+fn parse_stream_event(value: &Value) -> Vec<AgentEvent> {
+    if value
+        .get("parent_tool_use_id")
+        .is_some_and(|v| !v.is_null())
+    {
+        return Vec::new();
+    }
+    let event = value.get("event");
+    let is_text_delta = event.and_then(|e| e.get("type")).and_then(Value::as_str)
+        == Some("content_block_delta")
+        && event
+            .and_then(|e| e.pointer("/delta/type"))
+            .and_then(Value::as_str)
+            == Some("text_delta");
+    if !is_text_delta {
+        return Vec::new();
+    }
+    match event
+        .and_then(|e| e.pointer("/delta/text"))
+        .and_then(Value::as_str)
+    {
+        Some(text) if !text.is_empty() => vec![AgentEvent::Text(text.to_string())],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_content_blocks(value: &Value, from_user: bool, skip_text: bool) -> Vec<AgentEvent> {
     let Some(blocks) = value.pointer("/message/content").and_then(Value::as_array) else {
         return vec![AgentEvent::Raw(value.to_string())];
     };
     let mut events = Vec::new();
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
+            Some("text") if !from_user && skip_text => {}
             Some("text") if !from_user => {
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                     if !text.is_empty() {
@@ -586,12 +623,21 @@ mod tests {
     fn builds_command_with_model_only_when_given() {
         let adapter = ClaudeCodeAdapter;
         let args = adapter.build_command(&ExecContext::default());
-        assert_eq!(args, ["-p", "--output-format", "stream-json", "--verbose"]);
+        assert_eq!(
+            args,
+            [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages"
+            ]
+        );
         let args = adapter.build_command(&ExecContext {
             model: Some("opus".into()),
             ..Default::default()
         });
-        assert_eq!(&args[4..], ["--model", "opus"]);
+        assert_eq!(&args[5..], ["--model", "opus"]);
     }
 
     #[test]
@@ -623,8 +669,42 @@ mod tests {
         // 没有任务工具时命令与原来完全一致
         assert_eq!(
             adapter.build_command(&ExecContext::default()),
-            ["-p", "--output-format", "stream-json", "--verbose"]
+            [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages"
+            ]
         );
+    }
+
+    #[test]
+    fn partial_messages_stream_text_once_and_keep_tool_calls() {
+        let a = ClaudeCodeAdapter;
+        let delta = r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"月亮"}}}"#;
+        assert_eq!(a.parse_output(delta), vec![AgentEvent::Text("月亮".into())]);
+        // 其他流事件（开始/结束/思考/工具入参增量）不上报
+        for line in [
+            r#"{"type":"stream_event","event":{"type":"message_start"}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"x"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}}"#,
+        ] {
+            assert!(a.parse_output(line).is_empty(), "{line}");
+        }
+        // 子 agent 的增量忽略；其完整消息仍上报文本
+        let sub_delta = r#"{"type":"stream_event","parent_tool_use_id":"t1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"子"}}}"#;
+        assert!(a.parse_output(sub_delta).is_empty());
+        let sub_msg = r#"{"type":"assistant","parent_tool_use_id":"t1","message":{"content":[{"type":"text","text":"子回答"}]}}"#;
+        assert_eq!(
+            a.parse_output(sub_msg),
+            vec![AgentEvent::Text("子回答".into())]
+        );
+        // 主会话完整消息：文本已由增量上报，只保留工具调用
+        let msg = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"月亮"},{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}"#;
+        let events = a.parse_output(msg);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], AgentEvent::ToolCall(c) if c.contains("Bash")));
     }
 
     // ---- 会话（stream）codec ----

@@ -1127,6 +1127,7 @@ fn build_register_envelope(
             super::protocol::CAP_TASK_TOOLS.to_string(),
             super::protocol::CAP_TASK_INPUT.to_string(),
             super::protocol::CAP_TASK_RICH_INPUT.to_string(),
+            super::protocol::CAP_TASK_FRESH_SESSION.to_string(),
         ]),
         code_root: super::prepare_code::code_root(),
     };

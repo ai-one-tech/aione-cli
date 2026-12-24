@@ -74,6 +74,8 @@ pub const CAP_TASK_TOOLS: &str = "task_tools";
 pub const CAP_TASK_INPUT: &str = "task_input";
 /// 支持图片、额外目录与展示文本（`display_text` / `images` / `extra_dirs`）。
 pub const CAP_TASK_RICH_INPUT: &str = "task_rich_input";
+/// 续聊支持 `fresh_session`（清除记忆：同一执行记录内开新 CLI 会话）。
+pub const CAP_TASK_FRESH_SESSION: &str = "task_fresh_session";
 /// 单条 `AgentExecutionLog` 消息的最大分片数 / 单分片最大字节数（与服务端一致）。
 pub const MAX_LOG_CHUNKS_PER_MESSAGE: usize = 20;
 pub const MAX_LOG_CHUNK_BYTES: usize = 16 * 1024;
@@ -151,6 +153,9 @@ pub struct AgentTaskDispatchPayload {
     /// 本轮额外可访问的应用代码目录。旧服务端不下发。
     #[serde(default)]
     pub extra_dirs: Vec<ExtraDir>,
+    /// 清除记忆后的续聊：关闭存活的会话进程，以全新 CLI 会话执行本轮（不 resume）。旧服务端不下发。
+    #[serde(default)]
+    pub fresh_session: bool,
 }
 
 /// 内联图片：落到临时文件后以路径形式交给智能体。
@@ -168,6 +173,68 @@ pub struct ExtraDir {
     pub name: String,
     pub dir: String,
     pub access: String,
+    /// 服务端对该应用准备代码目录的结果；Runner 据此把「检出 / 更新仓库」步骤记入执行日志。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<ExtraDirPrepare>,
+}
+
+/// 应用代码目录的准备结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtraDirPrepare {
+    pub branch: String,
+    /// 本次是否首次克隆
+    #[serde(default)]
+    pub cloned: bool,
+    /// `synced` / `skipped_dirty` / `update_failed`
+    #[serde(default)]
+    pub sync: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
+}
+
+impl ExtraDirPrepare {
+    /// 转成执行日志里的「检出 / 更新仓库」步骤：复用 `tool_call` 日志，
+    /// 内容 `{name, input}` 之外带 `step_kind`（checkout / update）与 `status`（done / failed）。
+    pub fn to_step_log(&self, app_name: &str) -> (&'static str, String) {
+        let branch = &self.branch;
+        let notice = self.notice.clone().unwrap_or_default();
+        let (step_kind, status, title, detail) = match self.sync.as_deref() {
+            Some("update_failed") => (
+                "update",
+                "failed",
+                format!("更新仓库失败：{app_name}（分支 {branch}）"),
+                notice,
+            ),
+            Some("skipped_dirty") => (
+                "update",
+                "done",
+                format!("更新仓库：{app_name}（分支 {branch}）"),
+                notice,
+            ),
+            _ if self.cloned => (
+                "checkout",
+                "done",
+                format!("检出仓库：{app_name}（分支 {branch}）"),
+                "首次检出".to_string(),
+            ),
+            _ => (
+                "update",
+                "done",
+                format!("更新仓库：{app_name}（分支 {branch}）"),
+                "已更新到最新".to_string(),
+            ),
+        };
+        (
+            "tool_call",
+            serde_json::json!({
+                "name": title,
+                "input": detail,
+                "step_kind": step_kind,
+                "status": status,
+            })
+            .to_string(),
+        )
+    }
 }
 
 /// 追加输入载荷：只在轮进行中有效。
@@ -315,8 +382,12 @@ pub struct PrepareCodeRequestPayload {
 pub struct PrepareCodeAppResult {
     pub app_id: String,
     pub dir: Option<String>,
+    /// `synced` / `skipped_dirty` / `update_failed`（已有目录更新失败，沿用上次更新成功的代码）
     pub sync: Option<String>,
     pub notice: Option<String>,
+    /// 本次是否首次克隆（首次检出失败整体报错，不会走到「更新失败」）
+    #[serde(default)]
+    pub cloned: bool,
     pub temp_branch: Option<String>,
     pub error: Option<String>,
 }
@@ -483,6 +554,7 @@ mod tests {
             display_text: None,
             images: vec![],
             extra_dirs: vec![],
+            fresh_session: false,
         };
         let value = serde_json::to_value(&payload).expect("serialize");
         let parsed: AgentTaskDispatchPayload = serde_json::from_value(value).expect("deserialize");

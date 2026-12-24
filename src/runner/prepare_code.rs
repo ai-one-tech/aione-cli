@@ -1,6 +1,8 @@
 //! 流水线代码目录准备（`PrepareCodeRequest` → `PrepareCodeResponse`）。
 //!
 //! - `prepare`：在应用基础目录里克隆（不存在时）、`fetch`、切到开发分支并快进；
+//!   首次克隆/检出失败整体报错；已有目录更新失败（网络、远端分支缺失等）不报错，
+//!   沿用本地上次更新成功的分支并返回 `sync = update_failed`；
 //!   工作区有未提交改动时不拉取、不重置，只给出提示；`worktree` 模式再为节点建独立 worktree，
 //!   开发分支已被占用时用以节点 id 命名的临时分支。
 //! - `cleanup`：节点成功结束后移除 worktree。
@@ -184,7 +186,8 @@ fn prepare_app(app: &PrepareCodeApp, mode: &str, node_id: &str) -> PrepareCodeAp
         result.error = Some(ctx("校验节点标识", format!("节点标识不合法：{node_id}")));
         return result;
     }
-    if !base.join(".git").exists() {
+    let fresh = !base.join(".git").exists();
+    if fresh {
         if let Some(parent) = base.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 result.error = Some(ctx("创建上级目录", e.to_string()));
@@ -203,6 +206,7 @@ fn prepare_app(app: &PrepareCodeApp, mode: &str, node_id: &str) -> PrepareCodeAp
             result.error = Some(ctx("克隆仓库", e));
             return result;
         }
+        result.cloned = true;
     }
     // 应用的仓库地址可能被修改：保证 origin 指向服务端下发的当前地址（不动工作区）
     match git(base, &["remote", "get-url", "origin"]) {
@@ -230,13 +234,29 @@ fn prepare_app(app: &PrepareCodeApp, mode: &str, node_id: &str) -> PrepareCodeAp
                 app.base_dir
             ));
         }
-        Ok(_) => {
-            if let Err(e) = sync_branch(base, &app.branch) {
+        Ok(_) => match sync_branch(base, &app.branch) {
+            Ok(()) => result.sync = Some("synced".into()),
+            // 首次检出失败：没有可用代码，直接失败
+            Err(e) if fresh => {
                 result.error = Some(ctx(&e.0, e.1));
                 return result;
             }
-            result.sync = Some("synced".into());
-        }
+            // 更新失败：本地已有该分支时沿用上次更新成功的代码，由服务端展示「更新失败」
+            Err(e) => {
+                let local_ref = format!("refs/heads/{}", app.branch);
+                let usable = git(base, &["rev-parse", "--verify", "--quiet", &local_ref]).is_ok()
+                    && git(base, &["checkout", &app.branch]).is_ok();
+                if !usable {
+                    result.error = Some(ctx(&e.0, e.1));
+                    return result;
+                }
+                result.sync = Some("update_failed".into());
+                result.notice = Some(format!(
+                    "更新失败，使用上次更新成功的代码继续：{}",
+                    ctx(&e.0, e.1)
+                ));
+            }
+        },
     }
     cleanup_stale_branch_dirs(base);
     if mode == "worktree" {
@@ -482,6 +502,44 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(Path::new(&a.base_dir).join("a.txt")).unwrap(),
             "local"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_checkout_reports_cloned_and_failure_is_fatal() {
+        let (root, bare, _seed) = setup();
+        let a = app(&root, &bare);
+        let r = prepare_app(&a, "shared", "n1");
+        assert!(r.cloned && r.error.is_none());
+        // 再次准备同一目录：不是首次检出
+        assert!(!prepare_app(&a, "shared", "n1").cloned);
+
+        // 仓库不可达且目录不存在：首次检出失败，整体报错
+        let mut broken = app(&root, &bare);
+        broken.base_dir = root.join("apps/b").display().to_string();
+        broken.repository_url = root.join("not-exist.git").display().to_string();
+        let r = prepare_app(&broken, "shared", "n1");
+        assert!(r.error.unwrap().contains("克隆仓库失败"));
+        assert!(r.dir.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_failure_keeps_last_good_code_and_continues() {
+        let (root, bare, _seed) = setup();
+        let a = app(&root, &bare);
+        assert_eq!(prepare_app(&a, "shared", "n1").error, None);
+        // 远端不可达：已有目录更新失败，沿用上次更新成功的代码
+        std::fs::rename(&bare, root.join("moved.git")).unwrap();
+        let r = prepare_app(&a, "shared", "n1");
+        assert_eq!(r.error, None);
+        assert_eq!(r.sync.as_deref(), Some("update_failed"));
+        assert_eq!(r.dir.as_deref(), Some(a.base_dir.as_str()));
+        assert!(r.notice.unwrap().contains("使用上次更新成功的代码继续"));
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&a.base_dir).join("a.txt")).unwrap(),
+            "v1"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

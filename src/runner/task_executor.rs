@@ -256,6 +256,13 @@ struct SessionEntry {
 }
 
 /// 额外目录集合（排序去重），用于判断存活会话能否复用。
+/// 本轮应用代码目录的准备结果 → 执行日志条目（检出 / 更新仓库步骤）。
+fn repo_step_entries(dirs: &[super::protocol::ExtraDir]) -> Vec<(&'static str, String)> {
+    dirs.iter()
+        .filter_map(|d| d.prepare.as_ref().map(|p| p.to_step_log(&d.name)))
+        .collect()
+}
+
 fn normalized_dirs(dirs: &[super::protocol::ExtraDir]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = dirs.iter().map(|d| PathBuf::from(&d.dir)).collect();
     out.sort();
@@ -565,6 +572,14 @@ impl TaskExecutor {
             task_tools: payload.task_tools.clone(),
             extra_dirs: normalized_dirs(&payload.extra_dirs),
         };
+        // 清除记忆：丢弃存活的会话进程，下面按「无 resume」新开一个 CLI 会话
+        if payload.fresh_session {
+            let stale = self.sessions.lock().await.remove(execution_id);
+            if let Some(entry) = stale {
+                pipeline.send("raw", "已清除记忆，关闭旧会话进程并开启新会话");
+                entry.session.close().await;
+            }
+        }
         let live = {
             let mut sessions = self.sessions.lock().await;
             match sessions.get(execution_id) {
@@ -591,13 +606,16 @@ impl TaskExecutor {
         let (session, args) = match live {
             Some(session) => (session, vec!["（复用存活会话）".to_string()]),
             None => {
-                if payload.session_id.is_some() {
+                // 清除记忆时不 resume 旧会话
+                let resume = if payload.fresh_session {
+                    None
+                } else {
+                    payload.session_id.as_deref()
+                };
+                if resume.is_some() {
                     pipeline.send("raw", "会话进程已结束，按 CLI 会话续接");
                 }
-                match self
-                    .cli_invoker
-                    .open_agent_session(&invocation, payload.session_id.as_deref())
-                {
+                match self.cli_invoker.open_agent_session(&invocation, resume) {
                     Ok(opened) => opened,
                     Err(outcome) => return outcome,
                 }
@@ -610,6 +628,10 @@ impl TaskExecutor {
                 .as_deref()
                 .unwrap_or(&payload.resolved_prompt);
             pipeline.send("user", shown);
+        }
+        // 紧跟在用户输入之后，归入本轮的执行过程
+        for (kind, content) in repo_step_entries(&payload.extra_dirs) {
+            pipeline.send(kind, &content);
         }
         // 轮开始前先登记会话，进行中追加输入才能找到它（含新开会话的首轮）
         self.sessions.lock().await.insert(
@@ -680,7 +702,11 @@ impl TaskExecutor {
             .await
             .get(execution_id)
             .and_then(|entry| entry.session.session_id());
-        // 进程已不在时沿用下发时带来的会话 id，保证后续仍可续接
+        // 进程已不在时沿用下发时带来的会话 id，保证后续仍可续接；
+        // 开了新会话（清除记忆）就不能回退到旧会话 id，否则旧记忆会在下一轮复活
+        if payload.fresh_session {
+            return live;
+        }
         live.or_else(|| payload.session_id.clone())
     }
 
@@ -774,8 +800,9 @@ impl TaskExecutor {
             .display_text
             .clone()
             .unwrap_or_else(|| payload.text.clone());
-        self.append_logs(&execution_id, vec![("user", shown)], false)
-            .await;
+        let mut entries = vec![("user", shown)];
+        entries.extend(repo_step_entries(&payload.extra_dirs));
+        self.append_logs(&execution_id, entries, false).await;
         if !session.steer(&text) {
             self.append_logs(
                 &execution_id,
@@ -1199,10 +1226,7 @@ impl LogPipeline {
                         Err(_) => break,
                     }
                 }
-                let entries = drafts
-                    .into_iter()
-                    .map(|(kind, content)| (kind, content))
-                    .collect();
+                let entries = merge_adjacent_text(drafts);
                 executor.append_logs(&execution_id, entries, false).await;
                 if closed {
                     break;
@@ -1230,6 +1254,21 @@ impl LogPipeline {
         drop(self.tx);
         let _ = self.task.await;
     }
+}
+
+/// 聚合窗口内相邻的 `text` 草稿合并为一条：逐字增量不会让分片数暴涨，
+/// 前端按序号拼接后的内容不变。
+fn merge_adjacent_text(drafts: Vec<LogDraft>) -> Vec<LogDraft> {
+    let mut merged: Vec<LogDraft> = Vec::with_capacity(drafts.len());
+    for (kind, content) in drafts {
+        match merged.last_mut() {
+            Some((last_kind, last_content)) if kind == "text" && *last_kind == "text" => {
+                last_content.push_str(&content);
+            }
+            _ => merged.push((kind, content)),
+        }
+    }
+    merged
 }
 
 /// 构造输出行回调：stdout 经适配器解析为统一事件，stderr 原样作为 `raw`。
@@ -1384,6 +1423,26 @@ fn prepare_prompt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merges_only_adjacent_text_drafts() {
+        let merged = merge_adjacent_text(vec![
+            ("text", "月".into()),
+            ("text", "亮".into()),
+            ("tool_call", "{}".into()),
+            ("text", "好".into()),
+            ("done", String::new()),
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                ("text", "月亮".to_string()),
+                ("tool_call", "{}".to_string()),
+                ("text", "好".to_string()),
+                ("done", String::new()),
+            ]
+        );
+    }
+
     use super::*;
 
     fn finished_result() -> ExecutionResult {
@@ -1455,6 +1514,7 @@ mod tests {
             display_text: None,
             images: vec![],
             extra_dirs: vec![],
+            fresh_session: false,
         }
     }
 
